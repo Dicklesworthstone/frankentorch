@@ -14291,10 +14291,104 @@ fn validate_recurrent_initial_state(
             || session.tensor_device(state)? != session.tensor_device(input)?)
     {
         return Err(incompatible_error(
-            "recurrent initial state must match [layers * directions, batch, hidden_size], input dtype, and device",
+            "recurrent initial state must match input layout, layer count, hidden size, dtype, and device",
         ));
     }
     Ok(())
+}
+
+/// Dense recurrent kernels consume time-major batches. Preserve the distinction
+/// between an unbatched sequence and a caller-supplied batch of size one.
+struct DenseRecurrentBatch<const N: usize> {
+    input: TensorNodeId,
+    states: [TensorNodeId; N],
+    seq_len: usize,
+    unbatched: bool,
+    batch_first: bool,
+}
+
+impl<const N: usize> DenseRecurrentBatch<N> {
+    fn prepare(
+        session: &mut FrankenTorchSession,
+        input: TensorNodeId,
+        initial_states: [Option<TensorNodeId>; N],
+        input_size: usize,
+        hidden_size: usize,
+        total_layers: usize,
+        batch_first: bool,
+    ) -> Result<Self, AutogradError> {
+        let shape = session.tensor_shape(input)?;
+        let (seq_len, batch, features, unbatched) = match *shape.as_slice() {
+            [seq, features] => (seq, 1, features, true),
+            [batch, seq, features] if batch_first => (seq, batch, features, false),
+            [seq, batch, features] => (seq, batch, features, false),
+            _ => return Err(incompatible_error("recurrent input must have rank 2 or 3")),
+        };
+        if features != input_size || seq_len == 0 {
+            return Err(incompatible_error(
+                "recurrent input must have at least one timestep and match input_size",
+            ));
+        }
+        let state_shape = [total_layers, batch, hidden_size];
+        let unbatched_shape = [total_layers, hidden_size];
+        let expected = if unbatched {
+            &unbatched_shape[..]
+        } else {
+            &state_shape[..]
+        };
+        for state in initial_states {
+            validate_recurrent_initial_state(session, input, state, expected)?;
+        }
+
+        let input = if unbatched {
+            session.tensor_unsqueeze(input, 1)?
+        } else if batch_first {
+            session.tensor_transpose(input, 0, 1)?
+        } else {
+            input
+        };
+        let mut states = [input; N];
+        for (slot, state) in states.iter_mut().zip(initial_states) {
+            *slot = match state {
+                Some(id) if unbatched => session.tensor_unsqueeze(id, 1)?,
+                Some(id) => id,
+                None => recurrent_zero_state(session, input, state_shape.to_vec())?,
+            };
+        }
+        Ok(Self {
+            input,
+            states,
+            seq_len,
+            unbatched,
+            batch_first,
+        })
+    }
+
+    fn restore_output(
+        &self,
+        session: &mut FrankenTorchSession,
+        id: TensorNodeId,
+    ) -> Result<TensorNodeId, AutogradError> {
+        if self.unbatched {
+            session.tensor_squeeze(id, 1)
+        } else if self.batch_first {
+            session.tensor_transpose(id, 0, 1)
+        } else {
+            Ok(id)
+        }
+    }
+
+    fn restore_state(
+        &self,
+        session: &mut FrankenTorchSession,
+        id: TensorNodeId,
+    ) -> Result<TensorNodeId, AutogradError> {
+        if self.unbatched {
+            session.tensor_squeeze(id, 1)
+        } else {
+            Ok(id)
+        }
+    }
 }
 
 fn recurrent_zero_state(
@@ -15490,6 +15584,10 @@ impl LSTM {
 
     /// Run the full LSTM forward pass.
     ///
+    /// Single sequences use `[seq_len, input_size]` and initial states use
+    /// `[layers * directions, hidden_size]`. The results then omit the batch
+    /// dimension, regardless of `batch_first`.
+    ///
     /// * `input` - input tensor `[seq_len, batch, input_size]` (or `[batch, seq_len, input_size]` if `batch_first`)
     /// * `h_0` - optional initial hidden state `[num_layers * num_directions, batch, hidden_size]`
     /// * `c_0` - optional initial cell state `[num_layers * num_directions, batch, hidden_size]`
@@ -15504,51 +15602,20 @@ impl LSTM {
     ) -> Result<LSTMOutput, AutogradError> {
         let num_directions: usize = if self.bidirectional { 2 } else { 1 };
 
-        // Validate the original input and both states before recording a layout
-        // transform or allocating either default state.
-        let input_shape = session.tensor_shape(input)?;
-        if input_shape.len() != 3 {
-            return Err(AutogradError::Dispatch(DispatchError::Key(
-                DispatchKeyError::IncompatibleSet {
-                    reason: "LSTM expects 3D input [seq_len, batch, input_size]",
-                },
-            )));
-        }
-        let (seq_len, batch_size) = if self.batch_first {
-            (input_shape[1], input_shape[0])
-        } else {
-            (input_shape[0], input_shape[1])
-        };
-
-        if input_shape[2] != self.input_size {
-            return Err(AutogradError::Dispatch(DispatchError::Key(
-                DispatchKeyError::IncompatibleSet {
-                    reason: "LSTM input feature size does not match input_size",
-                },
-            )));
-        }
-
-        // Initialize hidden/cell states: [num_layers * num_directions, batch, hidden_size]
         let total_layers =
             checked_mul(self.num_layers, num_directions, "LSTM state size overflow")?;
-        let state_shape = vec![total_layers, batch_size, self.hidden_size];
-        validate_recurrent_initial_state(session, input, h_0, &state_shape)?;
-        validate_recurrent_initial_state(session, input, c_0, &state_shape)?;
-
-        let working_input = if self.batch_first {
-            session.tensor_transpose(input, 0, 1)?
-        } else {
-            input
-        };
-
-        let h_init = match h_0 {
-            Some(h) => h,
-            None => recurrent_zero_state(session, input, state_shape.clone())?,
-        };
-        let c_init = match c_0 {
-            Some(c) => c,
-            None => recurrent_zero_state(session, input, state_shape)?,
-        };
+        let batch = DenseRecurrentBatch::prepare(
+            session,
+            input,
+            [h_0, c_0],
+            self.input_size,
+            self.hidden_size,
+            total_layers,
+            self.batch_first,
+        )?;
+        let seq_len = batch.seq_len;
+        let working_input = batch.input;
+        let [h_init, c_init] = batch.states;
 
         // Unbind initial states along dim=0 to get per-layer-direction states
         let h_states = session.tensor_unbind(h_init, 0)?;
@@ -15637,14 +15704,11 @@ impl LSTM {
         let h_n = session.tensor_stack(&h_n_list, 0)?;
         let c_n = session.tensor_stack(&c_n_list, 0)?;
 
-        // Transpose output back if batch_first
-        let output = if self.batch_first {
-            session.tensor_transpose(output, 0, 1)?
-        } else {
-            output
-        };
-
-        Ok(LSTMOutput { output, h_n, c_n })
+        Ok(LSTMOutput {
+            output: batch.restore_output(session, output)?,
+            h_n: batch.restore_state(session, h_n)?,
+            c_n: batch.restore_state(session, c_n)?,
+        })
     }
 
     /// Run one direction of one layer over all time steps.
@@ -16089,6 +16153,10 @@ impl GRU {
 
     /// Run the full GRU forward pass.
     ///
+    /// Single sequences use `[seq_len, input_size]` and initial states use
+    /// `[layers * directions, hidden_size]`. The results then omit the batch
+    /// dimension, regardless of `batch_first`.
+    ///
     /// * `input` - input tensor `[seq_len, batch, input_size]` (or batch_first variant)
     /// * `h_0` - optional initial hidden state `[num_layers * num_directions, batch, hidden_size]`
     ///
@@ -16101,42 +16169,19 @@ impl GRU {
     ) -> Result<GRUOutput, AutogradError> {
         let num_directions: usize = if self.bidirectional { 2 } else { 1 };
 
-        let input_shape = session.tensor_shape(input)?;
-        if input_shape.len() != 3 {
-            return Err(AutogradError::Dispatch(DispatchError::Key(
-                DispatchKeyError::IncompatibleSet {
-                    reason: "GRU expects 3D input [seq_len, batch, input_size]",
-                },
-            )));
-        }
-        let (seq_len, batch_size) = if self.batch_first {
-            (input_shape[1], input_shape[0])
-        } else {
-            (input_shape[0], input_shape[1])
-        };
-
-        if input_shape[2] != self.input_size {
-            return Err(AutogradError::Dispatch(DispatchError::Key(
-                DispatchKeyError::IncompatibleSet {
-                    reason: "GRU input feature size does not match input_size",
-                },
-            )));
-        }
-
         let total_layers = checked_mul(self.num_layers, num_directions, "GRU state size overflow")?;
-        let state_shape = vec![total_layers, batch_size, self.hidden_size];
-        validate_recurrent_initial_state(session, input, h_0, &state_shape)?;
-
-        let working_input = if self.batch_first {
-            session.tensor_transpose(input, 0, 1)?
-        } else {
-            input
-        };
-
-        let h_init = match h_0 {
-            Some(h) => h,
-            None => recurrent_zero_state(session, input, state_shape)?,
-        };
+        let batch = DenseRecurrentBatch::prepare(
+            session,
+            input,
+            [h_0],
+            self.input_size,
+            self.hidden_size,
+            total_layers,
+            self.batch_first,
+        )?;
+        let seq_len = batch.seq_len;
+        let working_input = batch.input;
+        let [h_init] = batch.states;
 
         let h_states = session.tensor_unbind(h_init, 0)?;
         let time_steps = session.tensor_unbind(working_input, 0)?;
@@ -16197,13 +16242,10 @@ impl GRU {
         let output = session.tensor_stack(&layer_input, 0)?;
         let h_n = session.tensor_stack(&h_n_list, 0)?;
 
-        let output = if self.batch_first {
-            session.tensor_transpose(output, 0, 1)?
-        } else {
-            output
-        };
-
-        Ok(GRUOutput { output, h_n })
+        Ok(GRUOutput {
+            output: batch.restore_output(session, output)?,
+            h_n: batch.restore_state(session, h_n)?,
+        })
     }
 
     /// Run one direction of one layer over all time steps.
@@ -16627,6 +16669,10 @@ impl RNN {
 
     /// Run the full RNN forward pass.
     ///
+    /// Single sequences use `[seq_len, input_size]` and initial states use
+    /// `[layers * directions, hidden_size]`. The results then omit the batch
+    /// dimension, regardless of `batch_first`.
+    ///
     /// * `input` - input tensor `[seq_len, batch, input_size]` (or batch_first variant)
     /// * `h_0` - optional initial hidden state `[num_layers * num_directions, batch, hidden_size]`
     ///
@@ -16639,42 +16685,19 @@ impl RNN {
     ) -> Result<RNNOutput, AutogradError> {
         let num_directions: usize = if self.bidirectional { 2 } else { 1 };
 
-        let input_shape = session.tensor_shape(input)?;
-        if input_shape.len() != 3 {
-            return Err(AutogradError::Dispatch(DispatchError::Key(
-                DispatchKeyError::IncompatibleSet {
-                    reason: "RNN expects 3D input [seq_len, batch, input_size]",
-                },
-            )));
-        }
-        let (seq_len, batch_size) = if self.batch_first {
-            (input_shape[1], input_shape[0])
-        } else {
-            (input_shape[0], input_shape[1])
-        };
-
-        if input_shape[2] != self.input_size {
-            return Err(AutogradError::Dispatch(DispatchError::Key(
-                DispatchKeyError::IncompatibleSet {
-                    reason: "RNN input feature size does not match input_size",
-                },
-            )));
-        }
-
         let total_layers = checked_mul(self.num_layers, num_directions, "RNN state size overflow")?;
-        let state_shape = vec![total_layers, batch_size, self.hidden_size];
-        validate_recurrent_initial_state(session, input, h_0, &state_shape)?;
-
-        let working_input = if self.batch_first {
-            session.tensor_transpose(input, 0, 1)?
-        } else {
-            input
-        };
-
-        let h_init = match h_0 {
-            Some(h) => h,
-            None => recurrent_zero_state(session, input, state_shape)?,
-        };
+        let batch = DenseRecurrentBatch::prepare(
+            session,
+            input,
+            [h_0],
+            self.input_size,
+            self.hidden_size,
+            total_layers,
+            self.batch_first,
+        )?;
+        let seq_len = batch.seq_len;
+        let working_input = batch.input;
+        let [h_init] = batch.states;
 
         let h_states = session.tensor_unbind(h_init, 0)?;
         let time_steps = session.tensor_unbind(working_input, 0)?;
@@ -16735,13 +16758,10 @@ impl RNN {
         let output = session.tensor_stack(&layer_input, 0)?;
         let h_n = session.tensor_stack(&h_n_list, 0)?;
 
-        let output = if self.batch_first {
-            session.tensor_transpose(output, 0, 1)?
-        } else {
-            output
-        };
-
-        Ok(RNNOutput { output, h_n })
+        Ok(RNNOutput {
+            output: batch.restore_output(session, output)?,
+            h_n: batch.restore_state(session, h_n)?,
+        })
     }
 
     /// Run one direction of one layer over all time steps.
@@ -40413,9 +40433,8 @@ mod tests {
         let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
         let lstm = LSTM::new(&mut session, 3, 4, 1, false, 0.0, false).expect("lstm");
 
-        // 2D input should fail
         let input = session
-            .tensor_variable(vec![0.1; 6], vec![2, 3], false)
+            .tensor_variable(vec![0.1; 3], vec![3], false)
             .expect("input");
 
         let err = lstm.forward_lstm(&mut session, input, None, None);
@@ -40778,7 +40797,7 @@ mod tests {
         let gru = GRU::new(&mut session, 3, 4, 1, false, 0.0, false).expect("gru");
 
         let input = session
-            .tensor_variable(vec![0.1; 6], vec![2, 3], false)
+            .tensor_variable(vec![0.1; 3], vec![3], false)
             .expect("input");
 
         assert!(gru.forward_gru(&mut session, input, None).is_err());
@@ -48039,7 +48058,14 @@ mod tests {
                             } else {
                                 vec![3, 2, 3]
                             };
-                            for shape in [vec![], vec![2, 2], vec![1, 3, 2, 2], wrong_features] {
+                            for shape in [
+                                vec![],
+                                vec![2],
+                                vec![2, 3],
+                                vec![0, 2],
+                                vec![1, 3, 2, 2],
+                                wrong_features,
+                            ] {
                                 let count = shape.iter().product();
                                 let bad_input = packed_recurrent_test_leaf(
                                     &mut session,
@@ -48105,6 +48131,113 @@ mod tests {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dense_recurrent_unbatched_matches_singleton_batch_training_and_inference() {
+        for kind in 0..4 {
+            for dtype in [DType::F32, DType::F64] {
+                for batch_first in [false, true] {
+                    let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+                    let mut model =
+                        PackedRecurrentTestModel::new(&mut session, kind, dtype, true, 0.25);
+                    model.set_batch_first(batch_first);
+                    let input = packed_recurrent_test_leaf(
+                        &mut session,
+                        vec![0.2, -0.1, 0.5, 0.8, -0.6, 0.3],
+                        vec![3, 2],
+                        dtype,
+                        true,
+                    );
+                    let h0 = packed_recurrent_test_leaf(
+                        &mut session,
+                        (0..8).map(|i| i as f64 * 0.06 - 0.1).collect(),
+                        vec![4, 2],
+                        dtype,
+                        true,
+                    );
+                    let c0 = packed_recurrent_test_leaf(
+                        &mut session,
+                        (0..8).map(|i| i as f64 * -0.03 + 0.2).collect(),
+                        vec![4, 2],
+                        dtype,
+                        true,
+                    );
+                    let batch_axis = usize::from(!batch_first);
+                    let mut reference = session.clone();
+                    let xb = reference.tensor_unsqueeze(input, batch_axis).unwrap();
+                    let hb = reference.tensor_unsqueeze(h0, 1).unwrap();
+                    let cb = reference.tensor_unsqueeze(c0, 1).unwrap();
+                    let expected = model
+                        .forward_dense(&mut reference, xb, Some(hb), Some(cb))
+                        .unwrap();
+                    let actual = model
+                        .forward_dense(&mut session, input, Some(h0), Some(c0))
+                        .unwrap();
+                    for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+                        let shape = if i == 0 { [3, 4] } else { [4, 2] };
+                        assert_eq!(session.tensor_shape(a).unwrap(), shape);
+                        assert_eq!(session.tensor_dtype(a).unwrap(), dtype);
+                        assert_eq!(
+                            session.tensor_values_lossy_f64(a).unwrap(),
+                            reference.tensor_values_lossy_f64(b).unwrap()
+                        );
+                    }
+                    let backward = |s: &mut FrankenTorchSession, ids: &[TensorNodeId]| {
+                        let mut loss = s.tensor_sum(ids[0]).unwrap();
+                        for &state in &ids[1..] {
+                            let part = s.tensor_sum(state).unwrap();
+                            loss = s.tensor_add(loss, part).unwrap();
+                        }
+                        s.tensor_backward(loss).unwrap()
+                    };
+                    let a = backward(&mut session, &actual);
+                    let b = backward(&mut reference, &expected);
+                    let mut leaves = vec![input, h0];
+                    if kind == 0 {
+                        leaves.push(c0);
+                    }
+                    leaves.extend(model.module().parameters());
+                    for leaf in leaves {
+                        assert_eq!(
+                            session.tensor_gradient(&a, leaf).unwrap(),
+                            reference.tensor_gradient(&b, leaf).unwrap()
+                        );
+                    }
+
+                    // Unbatched callers must also supply unbatched states.
+                    let wrong = session.tensor_unsqueeze(h0, 1).unwrap();
+                    let before = session.autograd_graph_node_count();
+                    assert!(
+                        model
+                            .forward_dense(&mut session, input, Some(wrong), None)
+                            .is_err()
+                    );
+                    if kind == 0 {
+                        assert!(
+                            model
+                                .forward_dense(&mut session, input, None, Some(wrong))
+                                .is_err()
+                        );
+                    }
+                    assert_eq!(before, session.autograd_graph_node_count());
+
+                    model.module().eval();
+                    let output = session
+                        .with_no_grad(|s| model.module().forward(s, input))
+                        .unwrap();
+                    let batched = reference
+                        .with_no_grad(|s| model.module().forward(s, xb))
+                        .unwrap();
+                    assert_eq!(session.tensor_shape(output).unwrap(), [3, 4]);
+                    assert!(!session.tensor_requires_grad(output).unwrap());
+                    assert_eq!(
+                        session.tensor_values_lossy_f64(output).unwrap(),
+                        reference.tensor_values_lossy_f64(batched).unwrap()
+                    );
                 }
             }
         }
