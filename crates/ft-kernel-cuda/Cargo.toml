@@ -1,0 +1,13 @@
+[package]
+name = "ft-kernel-cuda"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+description = "Dynamically loaded CUDA Driver API compute gateway for FrankenTorch"
+repository = "https://github.com/Dicklesworthstone/frankentorch"
+
+[dependencies]
+libloading = "0.8"
+
+[lints]
+workspace = true
