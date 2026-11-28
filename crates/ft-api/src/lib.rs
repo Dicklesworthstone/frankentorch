@@ -18740,6 +18740,14 @@ impl FrankenTorchSession {
         eps: f64,
         reduction: &str,
     ) -> Result<TensorNodeId, AutogradError> {
+        if !matches!(reduction, "none" | "mean" | "sum") {
+            return Err(Self::incompatible_tensor_args(
+                "poisson_nll_loss: reduction must be 'none', 'mean', or 'sum'",
+            ));
+        }
+        Self::broadcast_shape(&self.tensor_shape(input)?, &self.tensor_shape(target)?)?;
+        let input = self.maybe_autocast_fp32(input)?;
+        let target = self.maybe_autocast_fp32(target)?;
         // No-grad fused fast path (full=false, mean/sum): the compose materialises 3-5 full-size
         // tensors (measured 2.61x SLOWER than torch). Compute the per-element loss in ONE parallel
         // pass — NATIVELY in f32 for f32 input (f32 expf/lnf, matching the f32 compose) — then
@@ -18824,29 +18832,48 @@ impl FrankenTorchSession {
             }
         }
 
+        // Multiplication by floating predictions promotes integer counts to
+        // the prediction dtype. ATen evaluates log(integer counts) in F32.
+        let integer_counts = self.tensor_dtype(target)?.is_integer();
+        let counts = if integer_counts && self.tensor_dtype(input)?.is_floating_point() {
+            self.tensor_to_dtype(target, self.tensor_dtype(input)?)?
+        } else {
+            target
+        };
         let loss = if log_input {
             let exp_input = self.tensor_exp(input)?;
-            let target_times_input = self.tensor_mul(target, input)?;
+            let target_times_input = self.tensor_mul(counts, input)?;
             self.tensor_sub(exp_input, target_times_input)?
         } else {
-            let shape = self.tensor_shape(input)?;
-            let eps_t = self.full(shape, eps, false)?;
+            let eps_t = self.full_like(input, eps, false)?;
             let input_plus_eps = self.tensor_add(input, eps_t)?;
             let log_input_eps = self.tensor_log(input_plus_eps)?;
-            let target_log = self.tensor_mul(target, log_input_eps)?;
+            let target_log = self.tensor_mul(counts, log_input_eps)?;
             self.tensor_sub(input, target_log)?
         };
         let loss = if full {
-            let shape = self.tensor_shape(target)?;
-            let ones = self.full(shape.clone(), 1.0, false)?;
-            let half = self.full(shape.clone(), 0.5, false)?;
-            let log_2pi = self.full(shape, (2.0 * std::f64::consts::PI).ln(), false)?;
-            let target_plus_1 = self.tensor_add(target, ones)?;
-            let log_target_p1 = self.tensor_log(target_plus_1)?;
-            let target_log_t = self.tensor_mul(target, log_target_p1)?;
-            let stirling_1 = self.tensor_sub(target_log_t, target)?;
-            let half_log_2pi_t = self.tensor_mul(half, log_2pi)?;
-            let stirling = self.tensor_add(stirling_1, half_log_2pi_t)?;
+            let target = if integer_counts {
+                self.tensor_to_dtype(target, DType::F32)?
+            } else {
+                target
+            };
+            // ATen computes t*log(t) - t + 0.5*log(2*pi*t), then
+            // masks t <= 1. Keep this order for its boundary derivatives.
+            let log_target = self.tensor_log(target)?;
+            let t_log_t = self.tensor_mul(target, log_target)?;
+            let leading = self.tensor_sub(t_log_t, target)?;
+            let tau = self.full_like(target, std::f64::consts::TAU, false)?;
+            let tau_t = self.tensor_mul(target, tau)?;
+            let log_tau_t = self.tensor_log(tau_t)?;
+            let half = self.full_like(log_tau_t, 0.5, false)?;
+            let correction = self.tensor_mul(log_tau_t, half)?;
+            let stirling = self.tensor_add(leading, correction)?;
+            let one = self.full_like(target, 1.0, false)?;
+            let mask = self.tensor_le(target, one)?;
+            let mask = self.tensor_to_dtype(mask, self.tensor_dtype(stirling)?)?;
+            let zero = self.full_like(stirling, 0.0, false)?;
+            let stirling = self.tensor_where(mask, zero, stirling)?;
+            let stirling = self.tensor_to_dtype(stirling, self.tensor_dtype(loss)?)?;
             self.tensor_add(loss, stirling)?
         } else {
             loss
@@ -18854,12 +18881,7 @@ impl FrankenTorchSession {
         match reduction {
             "none" => Ok(loss),
             "mean" => self.tensor_mean(loss),
-            "sum" => self.tensor_sum(loss),
-            _ => Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                ft_dispatch::DispatchKeyError::IncompatibleSet {
-                    reason: "poisson_nll_loss: reduction must be 'none', 'mean', or 'sum'",
-                },
-            ))),
+            _ => self.tensor_sum(loss),
         }
     }
 
@@ -67319,60 +67341,7 @@ impl FrankenTorchSession {
         full: bool,
         eps: f64,
     ) -> Result<TensorNodeId, AutogradError> {
-        let shape = self.tensor_shape(input)?;
-        // Compose through autograd primitives so gradients flow to
-        // input (and target — though target is typically constant
-        // labels, the formula is differentiable wrt both). Tracked
-        // under frankentorch-zl3n (child of frankentorch-2med).
-        // Previously this body extracted values, computed the
-        // per-element loss in plain f64, built a non-grad leaf,
-        // then took tensor_mean — the tensor_mean preserved the tape
-        // from there but the prior leaf had already severed it.
-        //
-        // Math:
-        //   log_input=True:   loss_i = exp(input_i) - target_i * input_i
-        //   log_input=False:  loss_i = input_i - target_i * log(input_i + eps)
-        // Stirling correction (full=true) is a function of target
-        // only; it shifts the loss by a target-dependent constant
-        // and doesn't affect input gradient.
-        let per_elem = if log_input {
-            let exp_inp = self.tensor_exp(input)?;
-            let tgt_times_inp = self.tensor_mul(target, input)?;
-            self.tensor_sub(exp_inp, tgt_times_inp)?
-        } else {
-            let eps_t = self.full(shape.clone(), eps, false)?;
-            let inp_plus_eps = self.tensor_add(input, eps_t)?;
-            let log_term = self.tensor_log(inp_plus_eps)?;
-            let tgt_times_log = self.tensor_mul(target, log_term)?;
-            self.tensor_sub(input, tgt_times_log)?
-        };
-
-        let main = self.tensor_mean(per_elem)?;
-
-        if full {
-            // Stirling correction depends only on target — compute
-            // as a non-grad constant scalar and add to the loss.
-            // PyTorch only adds when target > 1 (since for target
-            // <= 1 the Stirling approximation is poor; PyTorch uses
-            // 0 there). We replicate that.
-            let target_vals = self.tensor_values_lossy_f64(target)?;
-            let n = target_vals.len() as f64;
-            let stirling: f64 = target_vals
-                .iter()
-                .map(|&t| {
-                    if t > 1.0 {
-                        t * t.ln() - t + 0.5 * (2.0 * std::f64::consts::PI * t).ln()
-                    } else {
-                        0.0
-                    }
-                })
-                .sum::<f64>()
-                / n;
-            let stirling_t = self.full(vec![1], stirling, false)?;
-            self.tensor_add(main, stirling_t)
-        } else {
-            Ok(main)
-        }
+        self.tensor_poisson_nll_loss(input, target, log_input, full, eps, "mean")
     }
 
     /// Gaussian negative log likelihood loss.
@@ -144379,6 +144348,75 @@ mod tests {
             (val - expected).abs() < 1e-8,
             "poisson_nll={val}, expected={expected}"
         );
+    }
+
+    #[test]
+    fn poisson_nll_full_mean_trains_broadcast_rates_and_targets() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F32, DType::F64] {
+                for log_input in [false, true] {
+                    let mut s = FrankenTorchSession::new(mode);
+                    let rates = [0.25_f64, 0.75];
+                    let counts = [0.5_f64, 1.0, 2.0, 5.0];
+                    let eps = 0.125;
+                    let x = probability_bce_tensor(&mut s, &rates, vec![2, 1], dtype, true);
+                    let t = probability_bce_tensor(&mut s, &counts, vec![1, 4], dtype, true);
+                    let loss = s.poisson_nll_loss(x, t, log_input, true, eps).unwrap();
+                    assert_eq!(s.tensor_dtype(loss).unwrap(), dtype);
+                    let mut expected = 0.0;
+                    let mut dx = [0.0; 2];
+                    let mut dt = [0.0; 4];
+                    for (i, rate) in rates.into_iter().enumerate() {
+                        for (j, count) in counts.into_iter().enumerate() {
+                            let log_rate = if log_input { rate } else { (rate + eps).ln() };
+                            expected += if log_input { rate.exp() } else { rate };
+                            expected -= count * log_rate;
+                            dx[i] += if log_input {
+                                rate.exp() - count
+                            } else {
+                                1.0 - count / (rate + eps)
+                            };
+                            dt[j] -= log_rate;
+                            if count > 1.0 {
+                                expected += (count + 0.5) * count.ln() - count
+                                    + 0.5 * std::f64::consts::TAU.ln();
+                                dt[j] += count.ln() + 0.5 / count;
+                            }
+                        }
+                    }
+                    let tolerance = if dtype == DType::F32 { 2e-6 } else { 1e-12 };
+                    let value = s.tensor_values_lossy_f64(loss).unwrap()[0];
+                    assert!((value - expected / 8.0).abs() < tolerance);
+                    let report = s.tensor_backward(loss).unwrap();
+                    for (node, derivative) in [(x, dx.as_slice()), (t, dt.as_slice())] {
+                        let actual = report.gradient(node).unwrap();
+                        assert_eq!(actual.len(), derivative.len());
+                        for (got, expected) in actual.iter().zip(derivative) {
+                            assert!((got - expected / 8.0).abs() < tolerance);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn poisson_nll_accepts_integer_counts_and_rejects_invalid_reduction_before_dispatch() {
+        let mut s = FrankenTorchSession::new(ExecutionMode::Strict);
+        let x = s.tensor_variable_f32(vec![0.0; 3], vec![3], false).unwrap();
+        let t = probability_bce_tensor(&mut s, &[0.0, 1.0, 2.0], vec![3], DType::I64, false);
+        let loss = s
+            .poisson_nll_loss_tensor(x, t, true, true, 1e-8, "none")
+            .unwrap();
+        assert_eq!(s.tensor_shape(loss).unwrap(), [3]);
+        assert_eq!(s.tensor_dtype(loss).unwrap(), DType::F32);
+        let values = s.tensor_values_f32(loss).unwrap();
+        assert_eq!(values[..2], [1.0, 1.0]);
+        assert!((values[2] - 1.6518065).abs() < 1e-6);
+
+        let before = s.autograd_graph_node_count();
+        assert!(s.tensor_poisson_nll_loss(x, x, true, false, 1e-8, "bad").is_err());
+        assert_eq!(s.autograd_graph_node_count(), before);
     }
 
     #[test]
