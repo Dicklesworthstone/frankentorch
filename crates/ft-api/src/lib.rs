@@ -62789,7 +62789,7 @@ impl FrankenTorchSession {
     ///
     /// Equivalent to a focal variant of BCE: `FL(p_t) = -alpha_t * (1 - p_t)^gamma * log(p_t)`.
     /// `input` contains logits, `target` contains binary labels (0 or 1).
-    /// Returns the mean focal loss.
+    /// A weight of -1 disables class weighting. Returns the mean focal loss.
     pub fn focal_loss(
         &mut self,
         input: TensorNodeId,
@@ -62797,63 +62797,45 @@ impl FrankenTorchSession {
         alpha: f64,
         gamma: f64,
     ) -> Result<TensorNodeId, AutogradError> {
-        let in_shape = self.tensor_shape(input)?;
-        let tgt_shape = self.tensor_shape(target)?;
-        if in_shape != tgt_shape {
-            // Migrate to ShapeMismatch (frankentorch-c991).
-            return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Kernel(
-                ft_kernel_cpu::KernelError::ShapeMismatch {
-                    lhs: in_shape,
-                    rhs: tgt_shape,
-                },
-            )));
+        if alpha != -1.0 && !(0.0..=1.0).contains(&alpha) {
+            return Err(Self::incompatible_tensor_args(
+                "focal_loss: alpha must be in [0, 1], or -1 to disable weighting",
+            ));
         }
-        // Compose through autograd-aware primitives. Tracked under
-        // frankentorch-m6uk (child of frankentorch-2med).
-        // Math:
-        //   p          = sigmoid(input)
-        //   p_t        = target * p + (1 - target) * (1 - p)
-        //   alpha_t    = target * alpha + (1 - target) * (1 - alpha)
-        //   inner      = (1 - p_t)^gamma * log(clamp_min(p_t, 1e-15))
-        //   per_elem   = -alpha_t * inner
-        //   loss       = mean(per_elem)
-        // target is treated as a {0, 1} mask (binary labels).
-        // Single ones tensor shared across all three (1 - x) sub
-        // call sites (frankentorch-4w7g): tensor_sub only reads its
-        // operands. Saves 2 full() allocations + 2 tape nodes per
-        // focal_loss call.
-        let p = self.tensor_sigmoid(input)?;
-        // Constants must match the INPUT dtype: `self.full` is always F64, so on f32 input the
-        // tensor_sub/mul below (p, target, p_t are all F32) hit a dtype mismatch and ERROR
-        // (torch.ops focal-style loss on f32 -> f32). `full_like(input, ..)` builds the constant
-        // in input's dtype + shape -> native-f32 compose, bit-identical for f64. frankentorch-fk5l.
-        let ones = self.full_like(input, 1.0, false)?;
-        let one_minus_p = self.tensor_sub(ones, p)?;
-        let one_minus_target = self.tensor_sub(ones, target)?;
-
-        // p_t = target * p + (1 - target) * (1 - p)
-        let term_pos = self.tensor_mul(target, p)?;
-        let term_neg = self.tensor_mul(one_minus_target, one_minus_p)?;
-        let p_t = self.tensor_add(term_pos, term_neg)?;
-
-        // alpha_t = target * alpha + (1 - target) * (1 - alpha)
-        let alpha_t_pos = self.full_like(input, alpha, false)?;
-        let alpha_t_neg = self.full_like(input, 1.0 - alpha, false)?;
-        let alpha_pos_term = self.tensor_mul(target, alpha_t_pos)?;
-        let alpha_neg_term = self.tensor_mul(one_minus_target, alpha_t_neg)?;
-        let alpha_t = self.tensor_add(alpha_pos_term, alpha_neg_term)?;
-
-        // inner = (1 - p_t)^gamma * log(clamp_min(p_t, 1e-15))
-        let one_minus_p_t = self.tensor_sub(ones, p_t)?;
-        let focal_factor = self.tensor_pow(one_minus_p_t, gamma)?;
-        let p_t_clamped = self.tensor_clamp_min(p_t, 1e-15)?;
-        let log_p_t = self.tensor_log(p_t_clamped)?;
-        let inner = self.tensor_mul(focal_factor, log_p_t)?;
-
-        // per_elem = -alpha_t * inner
-        let alpha_inner = self.tensor_mul(alpha_t, inner)?;
-        let per_elem = self.tensor_neg(alpha_inner)?;
-        self.tensor_mean(per_elem)
+        // The per-example BCE must come directly from logits. Taking
+        // log(clamp(sigmoid(x))) caps the loss on confidently wrong examples
+        // and discards their logit gradient.
+        let ce = self.tensor_bce_with_logits_loss(input, target, "none")?;
+        if alpha == -1.0 && gamma == 0.0 {
+            return self.tensor_mean(ce);
+        }
+        let target = self.maybe_autocast_fp32(target)?;
+        let one = self.full_like(target, 1.0, false)?;
+        let negative = self.tensor_sub(one, target)?;
+        let loss = if gamma == 0.0 {
+            ce
+        } else {
+            let input = self.maybe_autocast_fp32(input)?;
+            let p = self.tensor_sigmoid(input)?;
+            let one_minus_p = self.tensor_sub(one, p)?;
+            let pos_prob = self.tensor_mul(target, p)?;
+            let neg_prob = self.tensor_mul(negative, one_minus_p)?;
+            let pt = self.tensor_add(pos_prob, neg_prob)?;
+            let one_minus_pt = self.tensor_sub(one, pt)?;
+            let factor = self.tensor_pow(one_minus_pt, gamma)?;
+            self.tensor_mul(ce, factor)?
+        };
+        let loss = if alpha == -1.0 {
+            loss
+        } else {
+            let pos_weight = self.full_like(target, alpha, false)?;
+            let neg_weight = self.full_like(target, 1.0 - alpha, false)?;
+            let pos = self.tensor_mul(target, pos_weight)?;
+            let neg = self.tensor_mul(negative, neg_weight)?;
+            let weight = self.tensor_add(pos, neg)?;
+            self.tensor_mul(loss, weight)?
+        };
+        self.tensor_mean(loss)
     }
 
     /// Dice loss for segmentation tasks.
@@ -143067,6 +143049,42 @@ mod tests {
     }
 
     // ── Loss function tests ─────────────────────────────────────────────
+
+    #[test]
+    fn focal_loss_saturated_mistakes_keep_their_logit_gradients() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F32, DType::F64] {
+                for gamma in [0.0, 2.0] {
+                    for (alpha, expected_loss, dx) in [
+                        (0.25, 25.0, [-0.0625, 0.1875, 0.0, 0.0]),
+                        (-1.0, 50.0, [-0.25, 0.25, 0.0, 0.0]),
+                    ] {
+                        let mut s = FrankenTorchSession::new(mode);
+                        let x = probability_bce_tensor(
+                            &mut s, &[-100.0, 100.0, 100.0, -100.0], vec![4], dtype, true,
+                        );
+                        let t = probability_bce_tensor(
+                            &mut s, &[1.0, 0.0, 1.0, 0.0], vec![4], dtype, false,
+                        );
+                        let loss = s.focal_loss(x, t, alpha, gamma).unwrap();
+                        assert_eq!(s.tensor_dtype(loss).unwrap(), dtype);
+                        assert!((s.tensor_values_lossy_f64(loss).unwrap()[0] - expected_loss).abs() < 1e-6);
+                        let report = s.tensor_backward(loss).unwrap();
+                        for (value, expected) in report.gradient(x).unwrap().iter().zip(dx) {
+                            assert!((value - expected).abs() < 1e-6);
+                        }
+                        let before = s.autograd_graph_node_count();
+                        assert!(s.focal_loss(x, t, -0.5, gamma).is_err());
+                        assert_eq!(s.autograd_graph_node_count(), before);
+                        let short = s.tensor_narrow(t, 0, 0, 2).unwrap();
+                        let before = s.autograd_graph_node_count();
+                        assert!(s.focal_loss(x, short, alpha, gamma).is_err());
+                        assert_eq!(s.autograd_graph_node_count(), before);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn focal_loss_basic() {
