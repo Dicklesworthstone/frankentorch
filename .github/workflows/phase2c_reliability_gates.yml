@@ -170,9 +170,10 @@ jobs:
           cargo test -j 1 -p frankentorch-api
           --test complex_fft_autograd_parity --test autocast_training
           --test einsum_training_parity
+          --test vision_rearrangement_training --test rotary_embedding_training
 
-      - name: BatchNorm and Bilinear training regressions
-        run: cargo test -j 1 -p ft-nn --lib -- batchnorm_ tests::bilinear_
+      - name: Neural-network training regressions
+        run: cargo test -j 1 -p ft-nn --lib -- batchnorm_ tests::bilinear_ lazy_ adaptive_
 
   gate-topology:
     name: G1..G8 gate topology

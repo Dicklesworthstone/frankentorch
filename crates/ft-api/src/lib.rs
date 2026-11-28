@@ -9216,14 +9216,10 @@ impl FrankenTorchSession {
 
     /// Extract non-overlapping patches from images (Vision Transformer).
     ///
-    /// Converts image into sequence of flattened patch embeddings.
-    /// For ViT: image [B, C, H, W] -> patches [B, num_patches, patch_dim]
-    ///
-    /// Args:
-    /// - images: [B, C, H, W] input images
-    /// - patch_size: size of each square patch
-    ///
-    /// Returns: [B, num_patches, C * patch_size * patch_size]
+    /// Converts [B, C, H, W] images to [B, num_patches, C * patch_size * patch_size].
+    /// Patches follow row-major image order, with channels followed by rows and
+    /// columns inside each patch. Preserves dtype, device, and autograd history,
+    /// including higher-order derivatives.
     pub fn patch_embed(
         &mut self,
         images: TensorNodeId,
@@ -9235,6 +9231,11 @@ impl FrankenTorchSession {
                 "patch_embed: images must be [B, C, H, W]",
             ));
         }
+        if patch_size == 0 {
+            return Err(Self::incompatible_tensor_args(
+                "patch_embed: patch_size must be positive",
+            ));
+        }
         let (b, c, h, w) = (shape[0], shape[1], shape[2], shape[3]);
         if h % patch_size != 0 || w % patch_size != 0 {
             return Err(Self::incompatible_tensor_args(
@@ -9243,48 +9244,38 @@ impl FrankenTorchSession {
         }
         let nh = h / patch_size;
         let nw = w / patch_size;
-        let num_patches = nh * nw;
-        let patch_dim = c * patch_size * patch_size;
-        // lossy_f64 so f32 images work (tensor_values is F64-only -> UnsupportedDType(F32)).
-        let data = self.tensor_values_lossy_f64(images)?;
-        let mut patches = vec![0.0; b * num_patches * patch_dim];
-        for bi in 0..b {
-            for ph in 0..nh {
-                for pw in 0..nw {
-                    let patch_idx = ph * nw + pw;
-                    for ch in 0..c {
-                        for py in 0..patch_size {
-                            for px in 0..patch_size {
-                                let ih = ph * patch_size + py;
-                                let iw = pw * patch_size + px;
-                                let src_idx = bi * c * h * w + ch * h * w + ih * w + iw;
-                                let dst_idx = bi * num_patches * patch_dim
-                                    + patch_idx * patch_dim
-                                    + ch * patch_size * patch_size
-                                    + py * patch_size
-                                    + px;
-                                patches[dst_idx] = data[src_idx];
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let out = self.tensor_variable(patches, vec![b, num_patches, patch_dim], false)?;
-        // Pure rearrange -> preserve the input dtype (f32 images -> f32 patches).
-        match self.tensor_dtype(images)? {
-            dt @ (DType::F32 | DType::F16 | DType::BF16) => self.tensor_tape.to_dtype(out, dt),
-            _ => Ok(out),
-        }
+        let num_patches = Self::checked_mul(nh, nw, "patch_embed: patch count overflow")?;
+        let patch_area = Self::checked_mul(
+            patch_size,
+            patch_size,
+            "patch_embed: patch area overflow",
+        )?;
+        let patch_dim = Self::checked_mul(c, patch_area, "patch_embed: patch dimension overflow")?;
+        let sample_len = Self::checked_mul(
+            num_patches,
+            patch_dim,
+            "patch_embed: sample size overflow",
+        )?;
+        Self::checked_mul(b, sample_len, "patch_embed: output size overflow")?;
+
+        // A logical contiguous copy handles strided/offset image storage while
+        // keeping a differentiable edge to the original image.
+        let images = self.tensor_contiguous(images)?;
+        let images = if self.is_grad_enabled() {
+            images
+        } else {
+            self.tensor_detach(images)?
+        };
+        let split = self.tensor_reshape(images, vec![b, c, nh, patch_size, nw, patch_size])?;
+        let patches = self.tensor_permute(split, vec![0, 2, 4, 1, 3, 5])?;
+        self.tensor_reshape(patches, vec![b, num_patches, patch_dim])
     }
 
-    /// Partition tensor into non-overlapping windows (Swin Transformer).
+    /// Partition [B, H, W, C] features into non-overlapping square windows.
     ///
-    /// Args:
-    /// - x: [B, H, W, C] input features
-    /// - window_size: size of each square window
-    ///
-    /// Returns: [num_windows * B, window_size, window_size, C]
+    /// Returns [B * num_windows, window_size, window_size, C], ordered by
+    /// batch, window row, and window column. Preserves dtype, device, and
+    /// autograd history, including higher-order derivatives.
     pub fn window_partition(
         &mut self,
         x: TensorNodeId,
@@ -9296,6 +9287,11 @@ impl FrankenTorchSession {
                 "window_partition: x must be [B, H, W, C]",
             ));
         }
+        if window_size == 0 {
+            return Err(Self::incompatible_tensor_args(
+                "window_partition: window_size must be positive",
+            ));
+        }
         let (b, h, w, c) = (shape[0], shape[1], shape[2], shape[3]);
         if h % window_size != 0 || w % window_size != 0 {
             return Err(Self::incompatible_tensor_args(
@@ -9304,51 +9300,37 @@ impl FrankenTorchSession {
         }
         let nh = h / window_size;
         let nw = w / window_size;
-        let num_windows = nh * nw;
-        // lossy_f64 so f32 inputs work (tensor_values is F64-only -> UnsupportedDType(F32)).
-        let data = self.tensor_values_lossy_f64(x)?;
-        let mut windows = vec![0.0; b * num_windows * window_size * window_size * c];
-        for bi in 0..b {
-            for wh in 0..nh {
-                for ww in 0..nw {
-                    let win_idx = bi * num_windows + wh * nw + ww;
-                    for wy in 0..window_size {
-                        for wx in 0..window_size {
-                            let ih = wh * window_size + wy;
-                            let iw = ww * window_size + wx;
-                            for ch in 0..c {
-                                let src_idx = bi * h * w * c + ih * w * c + iw * c + ch;
-                                let dst_idx = win_idx * window_size * window_size * c
-                                    + wy * window_size * c
-                                    + wx * c
-                                    + ch;
-                                windows[dst_idx] = data[src_idx];
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let out = self.tensor_variable(
-            windows,
-            vec![b * num_windows, window_size, window_size, c],
-            false,
+        let num_windows = Self::checked_mul(nh, nw, "window_partition: window count overflow")?;
+        let total_windows = Self::checked_mul(b, num_windows, "window_partition: batch size overflow")?;
+        let window_area = Self::checked_mul(
+            window_size,
+            window_size,
+            "window_partition: window area overflow",
         )?;
-        // Pure rearrange -> preserve the input dtype (f32 -> f32).
-        match self.tensor_dtype(x)? {
-            dt @ (DType::F32 | DType::F16 | DType::BF16) => self.tensor_tape.to_dtype(out, dt),
-            _ => Ok(out),
-        }
+        let window_len = Self::checked_mul(c, window_area, "window_partition: window size overflow")?;
+        let sample_len = Self::checked_mul(
+            num_windows,
+            window_len,
+            "window_partition: sample size overflow",
+        )?;
+        Self::checked_mul(b, sample_len, "window_partition: output size overflow")?;
+
+        let x = self.tensor_contiguous(x)?;
+        let x = if self.is_grad_enabled() {
+            x
+        } else {
+            self.tensor_detach(x)?
+        };
+        let split = self.tensor_reshape(x, vec![b, nh, window_size, nw, window_size, c])?;
+        let windows = self.tensor_permute(split, vec![0, 1, 3, 2, 4, 5])?;
+        self.tensor_reshape(windows, vec![total_windows, window_size, window_size, c])
     }
 
-    /// Reverse window_partition operation (Swin Transformer).
+    /// Reverse window_partition, preserving dtype, device, and autograd history.
     ///
-    /// Args:
-    /// - windows: [num_windows * B, window_size, window_size, C]
-    /// - window_size: size of each square window
-    /// - h, w: original height and width
-    ///
-    /// Returns: [B, H, W, C]
+    /// Input is [B * num_windows, window_size, window_size, C]; output is
+    /// [B, H, W, C]. H and W must be positive multiples of window_size so the
+    /// batch size can be inferred unambiguously. Empty batches are supported.
     pub fn window_reverse(
         &mut self,
         windows: TensorNodeId,
@@ -9357,46 +9339,47 @@ impl FrankenTorchSession {
         w: usize,
     ) -> Result<TensorNodeId, AutogradError> {
         let shape = self.tensor_shape(windows)?;
+        if window_size == 0 || h == 0 || w == 0 {
+            return Err(Self::incompatible_tensor_args(
+                "window_reverse: window_size, H, and W must be positive",
+            ));
+        }
         if shape.len() != 4 || shape[1] != window_size || shape[2] != window_size {
             return Err(Self::incompatible_tensor_args(
                 "window_reverse: windows must be [N, window_size, window_size, C]",
             ));
         }
+        if h % window_size != 0 || w % window_size != 0 {
+            return Err(Self::incompatible_tensor_args(
+                "window_reverse: H and W must be divisible by window_size",
+            ));
+        }
         let c = shape[3];
         let nh = h / window_size;
         let nw = w / window_size;
-        let num_windows = nh * nw;
+        let num_windows = Self::checked_mul(nh, nw, "window_reverse: window count overflow")?;
+        if shape[0] % num_windows != 0 {
+            return Err(Self::incompatible_tensor_args(
+                "window_reverse: window count must contain complete images",
+            ));
+        }
         let b = shape[0] / num_windows;
-        // lossy_f64 so f32 inputs work (tensor_values is F64-only -> UnsupportedDType(F32)).
-        let data = self.tensor_values_lossy_f64(windows)?;
-        let mut output = vec![0.0; b * h * w * c];
-        for bi in 0..b {
-            for wh in 0..nh {
-                for ww in 0..nw {
-                    let win_idx = bi * num_windows + wh * nw + ww;
-                    for wy in 0..window_size {
-                        for wx in 0..window_size {
-                            let ih = wh * window_size + wy;
-                            let iw = ww * window_size + wx;
-                            for ch in 0..c {
-                                let src_idx = win_idx * window_size * window_size * c
-                                    + wy * window_size * c
-                                    + wx * c
-                                    + ch;
-                                let dst_idx = bi * h * w * c + ih * w * c + iw * c + ch;
-                                output[dst_idx] = data[src_idx];
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let out = self.tensor_variable(output, vec![b, h, w, c], false)?;
-        // Pure rearrange -> preserve the input dtype (f32 -> f32).
-        match self.tensor_dtype(windows)? {
-            dt @ (DType::F32 | DType::F16 | DType::BF16) => self.tensor_tape.to_dtype(out, dt),
-            _ => Ok(out),
-        }
+        let area = Self::checked_mul(h, w, "window_reverse: image area overflow")?;
+        let sample_len = Self::checked_mul(area, c, "window_reverse: sample size overflow")?;
+        Self::checked_mul(b, sample_len, "window_reverse: output size overflow")?;
+
+        let windows = self.tensor_contiguous(windows)?;
+        let windows = if self.is_grad_enabled() {
+            windows
+        } else {
+            self.tensor_detach(windows)?
+        };
+        let split = self.tensor_reshape(
+            windows,
+            vec![b, nh, nw, window_size, window_size, c],
+        )?;
+        let images = self.tensor_permute(split, vec![0, 1, 3, 2, 4, 5])?;
+        self.tensor_reshape(images, vec![b, h, w, c])
     }
 
     /// Alias for `multi_head_attention_forward`.
@@ -9488,16 +9471,20 @@ impl FrankenTorchSession {
 
     /// Apply Rotary Position Embedding (RoPE) to query and key tensors.
     ///
-    /// RoPE encodes position information through rotation matrices applied to
-    /// pairs of dimensions. Used in LLaMA, GPT-NeoX, and many modern LLMs.
+    /// Query and key have shape [..., seq_len, head_dim], with a positive even
+    /// head_dim; their leading dimensions (including head counts) may differ.
+    /// A single [head_dim] vector is also supported for a one-position sequence.
+    /// Caches have shape [max_seq, head_dim / 2] or [max_seq, head_dim]. Half-width
+    /// caches from precompute_rope_freqs are repeated across the two rotary halves.
+    /// Full-width caches retain their independent coefficients for each half.
     ///
-    /// - `q`: query tensor `[..., seq_len, head_dim]`
-    /// - `k`: key tensor `[..., seq_len, head_dim]`
-    /// - `cos_cached`: precomputed cos values `[seq_len, head_dim/2]` or `[max_seq, head_dim/2]`
-    /// - `sin_cached`: precomputed sin values, same shape
-    /// - `position_ids`: optional position indices `[batch, seq_len]`
+    /// Without position_ids, the first seq_len cache rows are used. Positions may
+    /// be [seq_len] (shared) or [batch, seq_len] (broadcast over all head axes).
+    /// A [1, seq_len] position tensor is shared across batches. Indices must be
+    /// finite nonnegative integers within the cache. Real floating cache values
+    /// are differentiably converted to the query/key dtype.
     ///
-    /// Returns `(rotated_q, rotated_k)`.
+    /// Returns (rotated_q, rotated_k), preserving their shapes and gradients.
     pub fn apply_rotary_pos_emb(
         &mut self,
         q: TensorNodeId,
@@ -9507,158 +9494,258 @@ impl FrankenTorchSession {
         position_ids: Option<TensorNodeId>,
     ) -> Result<(TensorNodeId, TensorNodeId), AutogradError> {
         let q_shape = self.tensor_shape(q)?;
-        let head_dim =
-            *q_shape
-                .last()
-                .ok_or(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                    ft_dispatch::DispatchKeyError::IncompatibleSet {
-                        reason: "apply_rotary_pos_emb: q must have at least 1 dimension",
-                    },
-                )))?;
-        if !head_dim.is_multiple_of(2) {
-            return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                ft_dispatch::DispatchKeyError::IncompatibleSet {
-                    reason: "apply_rotary_pos_emb: head_dim must be even for RoPE",
-                },
-            )));
+        let k_shape = self.tensor_shape(k)?;
+        let Some(&head_dim) = q_shape.last() else {
+            return Err(Self::incompatible_tensor_args(
+                "apply_rotary_pos_emb: q must have at least one dimension",
+            ));
+        };
+        if head_dim == 0 || !head_dim.is_multiple_of(2) {
+            return Err(Self::incompatible_tensor_args(
+                "apply_rotary_pos_emb: head_dim must be positive and even",
+            ));
         }
-        let cos = if let Some(pos_ids) = position_ids {
-            self.tensor_index_select(cos_cached, 0, pos_ids)?
-        } else {
-            cos_cached
-        };
-        let sin = if let Some(pos_ids) = position_ids {
-            self.tensor_index_select(sin_cached, 0, pos_ids)?
-        } else {
-            sin_cached
-        };
-        // No-grad fused F64 fast path: the compose below runs ~6 tape ops PER q/k (narrow x2 + neg +
-        // cat for rotate_half, then mul x2 + add), each materializing a full-size intermediate. When
-        // q/k/cos/sin are all no-grad contiguous F64 and cos/sin are a trailing [seq, head_dim] tile
-        // broadcasting over q/k's leading dims, fuse each into ONE parallel pass:
-        //   out[f] = q[f]*cos[f%tile] + rot[f]*sin[f%tile],  rot[f] = (i<half) ? -q[f+half] : q[f-half]
-        // BIT-IDENTICAL to the compose (mul-then-add, NO FMA; same rotate_half = cat(-x2,x1); same
-        // trailing-tile broadcast tensor_mul does). Grad / non-F64 / non-contiguous / non-tile-broadcast
-        // fall through unchanged. frankentorch (BlackThrush).
+        let seq_len = if q_shape.len() == 1 { 1 } else { q_shape[q_shape.len() - 2] };
+        let k_seq_len = if k_shape.len() < 2 { 1 } else { k_shape[k_shape.len() - 2] };
+        if k_shape.last() != Some(&head_dim) || k_seq_len != seq_len {
+            return Err(Self::incompatible_tensor_args(
+                "apply_rotary_pos_emb: q and k must have matching sequence and head dimensions",
+            ));
+        }
+        let dtype = self.tensor_dtype(q)?;
+        let device = self.tensor_device(q)?;
+        if !matches!(dtype, DType::F64 | DType::F32 | DType::F16 | DType::BF16)
+            || self.tensor_dtype(k)? != dtype
         {
-            let ndim = q_shape.len();
-            let k_shape = self.tensor_shape(k)?;
-            let kdim = k_shape.len();
-            let tile = if ndim >= 2 {
-                q_shape[ndim - 2] * head_dim
-            } else {
-                head_dim
-            };
-            if ndim >= 2
-                && kdim >= 2
-                && k_shape[kdim - 1] == head_dim
-                && k_shape[kdim - 2] == q_shape[ndim - 2]
-                && !self.tensor_requires_grad(q)?
-                && !self.tensor_requires_grad(k)?
-                && !self.tensor_requires_grad(cos)?
-                && !self.tensor_requires_grad(sin)?
-                && self.tensor_dtype(q)? == DType::F64
-                && self.tensor_dtype(k)? == DType::F64
-                && self.tensor_dtype(cos)? == DType::F64
-                && self.tensor_dtype(sin)? == DType::F64
-            {
-                let built = {
-                    let qt = self.tensor_tape.tensor(q)?;
-                    let kt = self.tensor_tape.tensor(k)?;
-                    let ct = self.tensor_tape.tensor(cos)?;
-                    let st = self.tensor_tape.tensor(sin)?;
-                    if qt.meta().is_contiguous()
-                        && kt.meta().is_contiguous()
-                        && ct.meta().is_contiguous()
-                        && st.meta().is_contiguous()
-                    {
-                        let qv = qt.contiguous_values()?;
-                        let kv = kt.contiguous_values()?;
-                        let cv = ct.contiguous_values()?;
-                        let sv = st.contiguous_values()?;
-                        if cv.len() == tile
-                            && sv.len() == tile
-                            && !qv.is_empty()
-                            && qv.len() % tile == 0
-                            && kv.len() % tile == 0
-                        {
-                            use rayon::prelude::*;
-                            let half = head_dim / 2;
-                            let fuse = |x: &[f64]| -> Vec<f64> {
-                                x.par_iter()
-                                    .enumerate()
-                                    .map(|(f, &xf)| {
-                                        let inner = f % tile;
-                                        let i = f % head_dim;
-                                        let rot = if i < half { -x[f + half] } else { x[f - half] };
-                                        xf * cv[inner] + rot * sv[inner]
-                                    })
-                                    .collect()
-                            };
-                            Some((fuse(qv), fuse(kv)))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-                if let Some((qe, ke)) = built {
-                    let q_out = self.tensor_variable(qe, q_shape.clone(), false)?;
-                    let k_out = self.tensor_variable(ke, k_shape.clone(), false)?;
-                    return Ok((q_out, k_out));
-                }
+            return Err(Self::incompatible_tensor_args(
+                "apply_rotary_pos_emb: q and k must have the same real floating dtype",
+            ));
+        }
+        if device != Device::Cpu
+            || self.tensor_device(k)? != device
+            || self.tensor_device(cos_cached)? != device
+            || self.tensor_device(sin_cached)? != device
+        {
+            return Err(Self::incompatible_tensor_args(
+                "apply_rotary_pos_emb: q, k, and caches must be on the CPU",
+            ));
+        }
+        for cache in [cos_cached, sin_cached] {
+            if !matches!(self.tensor_dtype(cache)?, DType::F64 | DType::F32 | DType::F16 | DType::BF16) {
+                return Err(Self::incompatible_tensor_args(
+                    "apply_rotary_pos_emb: caches must have real floating dtypes",
+                ));
             }
         }
-        let rotate_half =
-            |sess: &mut Self, x: TensorNodeId| -> Result<TensorNodeId, AutogradError> {
-                let shape = sess.tensor_shape(x)?;
-                let ndim = shape.len();
-                let half = head_dim / 2;
-                let x1 = sess.tensor_narrow(x, ndim - 1, 0, half)?;
-                let x2 = sess.tensor_narrow(x, ndim - 1, half, half)?;
-                let x2_neg = sess.tensor_neg(x2)?;
-                sess.tensor_cat(&[x2_neg, x1], ndim - 1)
+        let cache_shape = self.tensor_shape(cos_cached)?;
+        if cache_shape != self.tensor_shape(sin_cached)? {
+            return Err(Self::incompatible_tensor_args(
+                "apply_rotary_pos_emb: cosine and sine caches must have the same shape",
+            ));
+        }
+        let (cache_rows, cache_width) = match cache_shape.as_slice() {
+            [width] if seq_len == 1 => (1, *width),
+            [rows, width] => (*rows, *width),
+            _ => return Err(Self::incompatible_tensor_args(
+                "apply_rotary_pos_emb: caches must be [max_seq, head_dim/2] or [max_seq, head_dim]",
+            )),
+        };
+        if cache_width != head_dim / 2 && cache_width != head_dim {
+            return Err(Self::incompatible_tensor_args(
+                "apply_rotary_pos_emb: cache width must be head_dim/2 or head_dim",
+            ));
+        }
+        let tile = Self::checked_mul(seq_len, head_dim, "apply_rotary_pos_emb: sequence size overflow")?;
+        let (position_values, position_batch) = if let Some(ids) = position_ids {
+            if self.tensor_device(ids)? != device
+                || !matches!(self.tensor_dtype(ids)?, DType::F64 | DType::F32 | DType::F16 | DType::BF16)
+            {
+                return Err(Self::incompatible_tensor_args(
+                    "apply_rotary_pos_emb: position_ids must be real floating index storage on the same device",
+                ));
+            }
+            let shape = self.tensor_shape(ids)?;
+            let batch = match shape.as_slice() {
+                [length] if *length == seq_len => None,
+                [1, length] if *length == seq_len => None,
+                [batch, length] if *length == seq_len => Some(*batch),
+                _ => return Err(Self::incompatible_tensor_args(
+                    "apply_rotary_pos_emb: position_ids must be [seq_len] or [batch, seq_len]",
+                )),
             };
-        let q_embed = {
-            let q_cos = self.tensor_mul(q, cos)?;
-            let q_rot = rotate_half(self, q)?;
-            let q_sin = self.tensor_mul(q_rot, sin)?;
-            self.tensor_add(q_cos, q_sin)?
+            if let Some(batch) = batch {
+                if q_shape.len() < 3 || k_shape.len() < 3
+                    || q_shape[0] != batch || k_shape[0] != batch
+                {
+                    return Err(Self::incompatible_tensor_args(
+                        "apply_rotary_pos_emb: position batch must match q and k",
+                    ));
+                }
+            }
+            let values = self.tensor_tape.tensor(ids)?.to_contiguous()?.contiguous_values_as_f64()?;
+            Self::validate_index_tensor_values(&[cache_rows, cache_width], 0, &values)?;
+            if values.iter().any(|&position| position < 0.0) {
+                return Err(Self::incompatible_tensor_args(
+                    "apply_rotary_pos_emb: positions must be nonnegative",
+                ));
+            }
+            Self::checked_mul(values.len(), head_dim, "apply_rotary_pos_emb: selected cache size overflow")?;
+            (Some(values), batch)
+        } else {
+            if cache_rows < seq_len {
+                return Err(Self::incompatible_tensor_args(
+                    "apply_rotary_pos_emb: cache is shorter than the sequence",
+                ));
+            }
+            (None, None)
         };
-        let k_embed = {
-            let k_cos = self.tensor_mul(k, cos)?;
-            let k_rot = rotate_half(self, k)?;
-            let k_sin = self.tensor_mul(k_rot, sin)?;
-            self.tensor_add(k_cos, k_sin)?
+
+        // All request validation precedes graph construction. Logical copies keep
+        // strided/offset operands connected to their original trainable storage.
+        let q = self.tensor_contiguous(q)?;
+        let k = self.tensor_contiguous(k)?;
+        let prepare_cache = |session: &mut Self, cache: TensorNodeId| -> Result<TensorNodeId, AutogradError> {
+            let cache = session.tensor_contiguous(cache)?;
+            let cache = if cache_shape.len() == 1 {
+                session.tensor_reshape(cache, vec![cache_rows, cache_width])?
+            } else {
+                cache
+            };
+            let cache = if let Some(values) = &position_values {
+                session.tensor_tape.index_select(cache, 0, values)?
+            } else if cache_rows != seq_len {
+                session.tensor_narrow(cache, 0, 0, seq_len)?
+            } else {
+                cache
+            };
+            let cache = if cache_width == head_dim / 2 {
+                session.tensor_cat(&[cache, cache], 1)?
+            } else {
+                cache
+            };
+            session.tensor_to_dtype(cache, dtype)
         };
-        Ok((q_embed, k_embed))
+        let cos = prepare_cache(self, cos_cached)?;
+        let sin = prepare_cache(self, sin_cached)?;
+
+        // Preserve the fused full-width F64 inference path. Selected half-width
+        // caches now also reach it after differentiable preparation above.
+        if q_shape.len() >= 2 && k_shape.len() >= 2
+            && position_batch.is_none() && tile > 0
+            && dtype == DType::F64
+            && !self.tensor_requires_grad(q)? && !self.tensor_requires_grad(k)?
+            && !self.tensor_requires_grad(cos)? && !self.tensor_requires_grad(sin)?
+        {
+            let built = {
+                let qv = self.tensor_tape.tensor(q)?.contiguous_values()?;
+                let kv = self.tensor_tape.tensor(k)?.contiguous_values()?;
+                let cv = self.tensor_tape.tensor(cos)?.contiguous_values()?;
+                let sv = self.tensor_tape.tensor(sin)?.contiguous_values()?;
+                if cv.len() == tile && sv.len() == tile {
+                    use rayon::prelude::*;
+                    let half = head_dim / 2;
+                    let fuse = |x: &[f64]| -> Vec<f64> {
+                        x.par_iter().enumerate().map(|(f, &xf)| {
+                            let inner = f % tile;
+                            let i = f % head_dim;
+                            let rot = if i < half { -x[f + half] } else { x[f - half] };
+                            xf * cv[inner] + rot * sv[inner]
+                        }).collect()
+                    };
+                    Some((fuse(qv), fuse(kv)))
+                } else {
+                    None
+                }
+            };
+            if let Some((qe, ke)) = built {
+                let q_out = self.tensor_variable(qe, q_shape.clone(), false)?;
+                let k_out = self.tensor_variable(ke, k_shape.clone(), false)?;
+                return Ok((q_out, k_out));
+            }
+        }
+        let cache_for = |session: &mut Self, cache: TensorNodeId, shape: &[usize]| -> Result<TensorNodeId, AutogradError> {
+            let target = if let Some(batch) = position_batch {
+                let mut target = vec![1; shape.len()];
+                target[0] = batch;
+                target[shape.len() - 2] = seq_len;
+                target[shape.len() - 1] = head_dim;
+                target
+            } else if shape.len() == 1 {
+                vec![head_dim]
+            } else {
+                vec![seq_len, head_dim]
+            };
+            if session.tensor_shape(cache)? == target {
+                Ok(cache)
+            } else {
+                session.tensor_reshape(cache, target)
+            }
+        };
+        let rotate = |session: &mut Self, input: TensorNodeId, shape: &[usize]| -> Result<TensorNodeId, AutogradError> {
+            let cos = cache_for(session, cos, shape)?;
+            let sin = cache_for(session, sin, shape)?;
+            let dim = shape.len() - 1;
+            let half = head_dim / 2;
+            let first = session.tensor_narrow(input, dim, 0, half)?;
+            let second = session.tensor_narrow(input, dim, half, half)?;
+            let neg_second = session.tensor_neg(second)?;
+            let rotated = session.tensor_cat(&[neg_second, first], dim)?;
+            let scaled = session.tensor_mul(input, cos)?;
+            let rotated = session.tensor_mul(rotated, sin)?;
+            session.tensor_add(scaled, rotated)
+        };
+        Ok((rotate(self, q, &q_shape)?, rotate(self, k, &k_shape)?))
     }
 
     /// Precompute RoPE frequencies for given max_seq_len and head_dim.
     ///
-    /// Returns `(cos_cached, sin_cached)` both of shape `[max_seq_len, head_dim/2]`.
-    /// These can be reused across batches and passed to `apply_rotary_pos_emb`.
+    /// Returns (cos_cached, sin_cached), both [max_seq_len, head_dim/2].
+    /// These can be reused across batches and passed to apply_rotary_pos_emb.
+    /// head_dim must be positive and even; base must be finite and positive.
     pub fn precompute_rope_freqs(
         &mut self,
         max_seq_len: usize,
         head_dim: usize,
         base: f64,
     ) -> Result<(TensorNodeId, TensorNodeId), AutogradError> {
-        if head_dim % 2 != 0 {
-            return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                ft_dispatch::DispatchKeyError::IncompatibleSet {
-                    reason: "precompute_rope_freqs: head_dim must be even",
-                },
-            )));
+        if head_dim == 0 || !head_dim.is_multiple_of(2) {
+            return Err(Self::incompatible_tensor_args(
+                "precompute_rope_freqs: head_dim must be positive and even",
+            ));
+        }
+        if !base.is_finite() || base <= 0.0 {
+            return Err(Self::incompatible_tensor_args(
+                "precompute_rope_freqs: base must be finite and positive",
+            ));
         }
         let half_dim = head_dim / 2;
+        let table_len = Self::checked_mul(
+            max_seq_len, half_dim, "precompute_rope_freqs: table size overflow",
+        )?;
+        let table_bytes = Self::checked_mul(
+            table_len, std::mem::size_of::<f64>(), "precompute_rope_freqs: allocation size overflow",
+        )?;
+        if table_bytes > isize::MAX as usize {
+            return Err(Self::incompatible_tensor_args(
+                "precompute_rope_freqs: table exceeds the maximum allocation size",
+            ));
+        }
+        if max_seq_len == 0 {
+            let cos = self.tensor_variable(vec![], vec![0, half_dim], false)?;
+            let sin = self.tensor_variable(vec![], vec![0, half_dim], false)?;
+            return Ok((cos, sin));
+        }
         let mut freqs = vec![0.0_f64; half_dim];
         for (i, freq) in freqs.iter_mut().enumerate().take(half_dim) {
             *freq = 1.0 / base.powf((2 * i) as f64 / head_dim as f64);
         }
-        let mut cos_data = vec![0.0_f64; max_seq_len * half_dim];
-        let mut sin_data = vec![0.0_f64; max_seq_len * half_dim];
+        if freqs.iter().any(|frequency| !frequency.is_finite()) {
+            return Err(Self::incompatible_tensor_args(
+                "precompute_rope_freqs: base produces nonfinite frequencies",
+            ));
+        }
+        let mut cos_data = vec![0.0_f64; table_len];
+        let mut sin_data = vec![0.0_f64; table_len];
         // Each position owns a contiguous half_dim row of both tables and every
         // element is an independent cos/sin (compute-bound), so distribute the
         // positions across Rayon workers. The per-element formula and the linear
@@ -9671,7 +9758,7 @@ impl FrankenTorchSession {
                 *s = angle.sin();
             }
         };
-        if max_seq_len >= 2 && max_seq_len * half_dim >= PARALLEL_ELEMENTWISE_MIN {
+        if max_seq_len >= 2 && table_len >= PARALLEL_ELEMENTWISE_MIN {
             use rayon::prelude::*;
             cos_data
                 .par_chunks_mut(half_dim)
@@ -61551,14 +61638,19 @@ impl FrankenTorchSession {
 
     /// Extract a single scalar value from a 0-d or 1-element tensor.
     pub fn tensor_item(&self, node: TensorNodeId) -> Result<f64, AutogradError> {
-        let values = self.tensor_tape.values(node)?;
-        if values.len() != 1 {
+        let dtype = self.tensor_dtype(node)?;
+        if !dtype.is_floating_point() {
+            return Err(ft_core::DenseTensorError::UnsupportedDType(dtype).into());
+        }
+        if self.tensor_numel(node)? != 1 {
             return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
                 ft_dispatch::DispatchKeyError::IncompatibleSet {
                     reason: "tensor_item requires exactly 1 element",
                 },
             )));
         }
+        let tensor = self.tensor_tape.compact_tensor(node)?;
+        let values = tensor.contiguous_values_as_f64()?;
         Ok(values[0])
     }
 
@@ -96336,12 +96428,7 @@ impl FrankenTorchSession {
 
     /// Extract scalar value from single-element tensor.
     pub fn item(&mut self, input: TensorNodeId) -> Result<f64, AutogradError> {
-        let numel = self.tensor_numel(input)?;
-        if numel != 1 {
-            return Err(Self::incompatible_tensor_args("not a scalar"));
-        }
-        let vals = self.tensor_values(input)?;
-        Ok(vals[0])
+        self.tensor_item(input)
     }
 
     /// Extract all values as Vec.
