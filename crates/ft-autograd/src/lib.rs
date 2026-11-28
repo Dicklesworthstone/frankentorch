@@ -7808,53 +7808,7 @@ impl TensorTape {
         rhs: TensorNodeId,
         mode: ExecutionMode,
     ) -> Result<(TensorNodeId, TensorOperationEvent), AutogradError> {
-        let (requires_grad, output_shape, output_dtype, output_device, outcome) = {
-            let lhs_node = self.node(lhs)?;
-            let rhs_node = self.node(rhs)?;
-            let requires_grad =
-                (lhs_node.requires_grad || rhs_node.requires_grad) && self.grad_enabled;
-            let meta_l = lhs_node.tensor.meta().clone();
-            let meta_r = rhs_node.tensor.meta().clone();
-            let outcome = dispatch_tensor_binary_contiguous_typed(
-                BinaryOp::Min,
-                mode,
-                lhs_node.tensor.typed_storage(),
-                rhs_node.tensor.typed_storage(),
-                &meta_l,
-                &meta_r,
-                requires_grad,
-            )
-            .map_err(AutogradError::Dispatch)?;
-            let result_dtype = outcome.storage.dtype();
-            (
-                requires_grad,
-                meta_l.shape().to_vec(),
-                result_dtype,
-                meta_l.device(),
-                outcome,
-            )
-        };
-
-        let out = TensorNodeId(self.nodes.len());
-        self.nodes.push(TensorNode {
-            tensor: DenseTensor::from_typed_storage(
-                ft_core::TensorMeta::from_shape(output_shape, output_dtype, output_device),
-                outcome.storage,
-            )?,
-            requires_grad,
-            op: TensorNodeOp::Min { lhs, rhs },
-        });
-
-        Ok((
-            out,
-            TensorOperationEvent {
-                op: BinaryOp::Min,
-                lhs,
-                rhs,
-                out,
-                decision: outcome.decision,
-            },
-        ))
+        self.binary(BinaryOp::Min, lhs, rhs, mode)
     }
 
     pub fn tensor_max(
@@ -7863,53 +7817,7 @@ impl TensorTape {
         rhs: TensorNodeId,
         mode: ExecutionMode,
     ) -> Result<(TensorNodeId, TensorOperationEvent), AutogradError> {
-        let (requires_grad, output_shape, output_dtype, output_device, outcome) = {
-            let lhs_node = self.node(lhs)?;
-            let rhs_node = self.node(rhs)?;
-            let requires_grad =
-                (lhs_node.requires_grad || rhs_node.requires_grad) && self.grad_enabled;
-            let meta_l = lhs_node.tensor.meta().clone();
-            let meta_r = rhs_node.tensor.meta().clone();
-            let outcome = dispatch_tensor_binary_contiguous_typed(
-                BinaryOp::Max,
-                mode,
-                lhs_node.tensor.typed_storage(),
-                rhs_node.tensor.typed_storage(),
-                &meta_l,
-                &meta_r,
-                requires_grad,
-            )
-            .map_err(AutogradError::Dispatch)?;
-            let result_dtype = outcome.storage.dtype();
-            (
-                requires_grad,
-                meta_l.shape().to_vec(),
-                result_dtype,
-                meta_l.device(),
-                outcome,
-            )
-        };
-
-        let out = TensorNodeId(self.nodes.len());
-        self.nodes.push(TensorNode {
-            tensor: DenseTensor::from_typed_storage(
-                ft_core::TensorMeta::from_shape(output_shape, output_dtype, output_device),
-                outcome.storage,
-            )?,
-            requires_grad,
-            op: TensorNodeOp::Max { lhs, rhs },
-        });
-
-        Ok((
-            out,
-            TensorOperationEvent {
-                op: BinaryOp::Max,
-                lhs,
-                rhs,
-                out,
-                decision: outcome.decision,
-            },
-        ))
+        self.binary(BinaryOp::Max, lhs, rhs, mode)
     }
 
     pub fn tensor_atan2(
@@ -7918,53 +7826,7 @@ impl TensorTape {
         rhs: TensorNodeId,
         mode: ExecutionMode,
     ) -> Result<(TensorNodeId, TensorOperationEvent), AutogradError> {
-        let (requires_grad, output_shape, output_dtype, output_device, outcome) = {
-            let lhs_node = self.node(lhs)?;
-            let rhs_node = self.node(rhs)?;
-            let requires_grad =
-                (lhs_node.requires_grad || rhs_node.requires_grad) && self.grad_enabled;
-            let meta_l = lhs_node.tensor.meta().clone();
-            let meta_r = rhs_node.tensor.meta().clone();
-            let outcome = dispatch_tensor_binary_contiguous_typed(
-                BinaryOp::Atan2,
-                mode,
-                lhs_node.tensor.typed_storage(),
-                rhs_node.tensor.typed_storage(),
-                &meta_l,
-                &meta_r,
-                requires_grad,
-            )
-            .map_err(AutogradError::Dispatch)?;
-            let result_dtype = outcome.storage.dtype();
-            (
-                requires_grad,
-                meta_l.shape().to_vec(),
-                result_dtype,
-                meta_l.device(),
-                outcome,
-            )
-        };
-
-        let out = TensorNodeId(self.nodes.len());
-        self.nodes.push(TensorNode {
-            tensor: DenseTensor::from_typed_storage(
-                ft_core::TensorMeta::from_shape(output_shape, output_dtype, output_device),
-                outcome.storage,
-            )?,
-            requires_grad,
-            op: TensorNodeOp::Atan2 { lhs, rhs },
-        });
-
-        Ok((
-            out,
-            TensorOperationEvent {
-                op: BinaryOp::Atan2,
-                lhs,
-                rhs,
-                out,
-                decision: outcome.decision,
-            },
-        ))
+        self.binary(BinaryOp::Atan2, lhs, rhs, mode)
     }
 
     pub fn tensor_fmod(
@@ -7973,53 +7835,7 @@ impl TensorTape {
         rhs: TensorNodeId,
         mode: ExecutionMode,
     ) -> Result<(TensorNodeId, TensorOperationEvent), AutogradError> {
-        let (requires_grad, output_shape, output_dtype, output_device, outcome) = {
-            let lhs_node = self.node(lhs)?;
-            let rhs_node = self.node(rhs)?;
-            let requires_grad =
-                (lhs_node.requires_grad || rhs_node.requires_grad) && self.grad_enabled;
-            let meta_l = lhs_node.tensor.meta().clone();
-            let meta_r = rhs_node.tensor.meta().clone();
-            let outcome = dispatch_tensor_binary_contiguous_typed(
-                BinaryOp::Fmod,
-                mode,
-                lhs_node.tensor.typed_storage(),
-                rhs_node.tensor.typed_storage(),
-                &meta_l,
-                &meta_r,
-                requires_grad,
-            )
-            .map_err(AutogradError::Dispatch)?;
-            let result_dtype = outcome.storage.dtype();
-            (
-                requires_grad,
-                meta_l.shape().to_vec(),
-                result_dtype,
-                meta_l.device(),
-                outcome,
-            )
-        };
-
-        let out = TensorNodeId(self.nodes.len());
-        self.nodes.push(TensorNode {
-            tensor: DenseTensor::from_typed_storage(
-                ft_core::TensorMeta::from_shape(output_shape, output_dtype, output_device),
-                outcome.storage,
-            )?,
-            requires_grad,
-            op: TensorNodeOp::Fmod { lhs, rhs },
-        });
-
-        Ok((
-            out,
-            TensorOperationEvent {
-                op: BinaryOp::Fmod,
-                lhs,
-                rhs,
-                out,
-                decision: outcome.decision,
-            },
-        ))
+        self.binary(BinaryOp::Fmod, lhs, rhs, mode)
     }
 
     pub fn tensor_remainder(
@@ -8028,53 +7844,7 @@ impl TensorTape {
         rhs: TensorNodeId,
         mode: ExecutionMode,
     ) -> Result<(TensorNodeId, TensorOperationEvent), AutogradError> {
-        let (requires_grad, output_shape, output_dtype, output_device, outcome) = {
-            let lhs_node = self.node(lhs)?;
-            let rhs_node = self.node(rhs)?;
-            let requires_grad =
-                (lhs_node.requires_grad || rhs_node.requires_grad) && self.grad_enabled;
-            let meta_l = lhs_node.tensor.meta().clone();
-            let meta_r = rhs_node.tensor.meta().clone();
-            let outcome = dispatch_tensor_binary_contiguous_typed(
-                BinaryOp::Remainder,
-                mode,
-                lhs_node.tensor.typed_storage(),
-                rhs_node.tensor.typed_storage(),
-                &meta_l,
-                &meta_r,
-                requires_grad,
-            )
-            .map_err(AutogradError::Dispatch)?;
-            let result_dtype = outcome.storage.dtype();
-            (
-                requires_grad,
-                meta_l.shape().to_vec(),
-                result_dtype,
-                meta_l.device(),
-                outcome,
-            )
-        };
-
-        let out = TensorNodeId(self.nodes.len());
-        self.nodes.push(TensorNode {
-            tensor: DenseTensor::from_typed_storage(
-                ft_core::TensorMeta::from_shape(output_shape, output_dtype, output_device),
-                outcome.storage,
-            )?,
-            requires_grad,
-            op: TensorNodeOp::Remainder { lhs, rhs },
-        });
-
-        Ok((
-            out,
-            TensorOperationEvent {
-                op: BinaryOp::Remainder,
-                lhs,
-                rhs,
-                out,
-                decision: outcome.decision,
-            },
-        ))
+        self.binary(BinaryOp::Remainder, lhs, rhs, mode)
     }
 
     pub fn tensor_clamp(
@@ -12682,33 +12452,32 @@ impl TensorTape {
         lhs: TensorNodeId,
         rhs: TensorNodeId,
     ) -> Result<(), AutogradError> {
-        if !matches!(
-            op,
-            BinaryOp::Mul | BinaryOp::Div | BinaryOp::MatMul | BinaryOp::Bmm
-        ) || !self.node(output)?.requires_grad
-        {
+        if !self.node(output)?.requires_grad {
             return Ok(());
         }
         let lhs_needs_grad = self.node(lhs)?.requires_grad;
         let rhs_needs_grad = self.node(rhs)?.requires_grad;
-        let mut inputs = Vec::with_capacity(4);
-        // Both rhs derivatives use lhs. A frozen lhs must still be saved
-        // when it determines the gradient of a trainable rhs.
-        if rhs_needs_grad {
-            inputs.push(lhs);
-            if let TensorNodeOp::CastF64 { input: orig } = self.node(lhs)?.op
-                && !inputs.contains(&orig)
-            {
-                inputs.push(orig);
+        // Save the forward values used by the requested derivatives. A frozen
+        // operand can determine its trainable partner's gradient.
+        let (save_lhs, save_rhs) = match op {
+            BinaryOp::Add | BinaryOp::Sub => return Ok(()),
+            BinaryOp::Mul | BinaryOp::MatMul | BinaryOp::Bmm | BinaryOp::Dot | BinaryOp::Outer => {
+                (rhs_needs_grad, lhs_needs_grad)
             }
-        }
-        // Mul/MatMul/Bmm's lhs derivatives use rhs; both Div derivatives use rhs.
-        if (lhs_needs_grad || (op == BinaryOp::Div && rhs_needs_grad)) && !inputs.contains(&rhs) {
-            inputs.push(rhs);
-            if let TensorNodeOp::CastF64 { input: orig } = self.node(rhs)?.op
-                && !inputs.contains(&orig)
-            {
-                inputs.push(orig);
+            BinaryOp::Div => (rhs_needs_grad, true),
+            BinaryOp::Min | BinaryOp::Max | BinaryOp::Atan2 => (true, true),
+            // d(out)/d(lhs) is one. Only d(out)/d(rhs) uses the quotient.
+            BinaryOp::Fmod | BinaryOp::Remainder => (rhs_needs_grad, rhs_needs_grad),
+        };
+        let mut inputs = Vec::with_capacity(4);
+        for (operand, needed) in [(lhs, save_lhs), (rhs, save_rhs)] {
+            if needed && !inputs.contains(&operand) {
+                inputs.push(operand);
+                if let TensorNodeOp::CastF64 { input: orig } = self.node(operand)?.op
+                    && !inputs.contains(&orig)
+                {
+                    inputs.push(orig);
+                }
             }
         }
         if !inputs.is_empty() {
@@ -35295,6 +35064,75 @@ mod tests {
                 assert_eq!(report.gradient(b), Some(expected_b.as_slice()));
             } else {
                 assert!(report.gradient(b).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn native_binary_versions_validate_each_required_forward_value() {
+        use ft_dispatch::BinaryOp;
+        for op in [
+            BinaryOp::Dot,
+            BinaryOp::Outer,
+            BinaryOp::Min,
+            BinaryOp::Max,
+            BinaryOp::Atan2,
+            BinaryOp::Fmod,
+            BinaryOp::Remainder,
+        ] {
+            for train_rhs in [false, true] {
+                for change_rhs in [false, true] {
+                    for create_graph in [false, true] {
+                        let mut tape = TensorTape::new();
+                        let a = tape.leaf(vec![3.0, 7.0], vec![2], !train_rhs).unwrap();
+                        let b = tape.leaf(vec![2.0, 5.0], vec![2], train_rhs).unwrap();
+                        let mode = ExecutionMode::Strict;
+                        let (out, _) = match op {
+                            BinaryOp::Dot => tape.dot(a, b, mode),
+                            BinaryOp::Outer => tape.outer(a, b, mode),
+                            BinaryOp::Min => tape.tensor_min(a, b, mode),
+                            BinaryOp::Max => tape.tensor_max(a, b, mode),
+                            BinaryOp::Atan2 => tape.tensor_atan2(a, b, mode),
+                            BinaryOp::Fmod => tape.tensor_fmod(a, b, mode),
+                            BinaryOp::Remainder => tape.tensor_remainder(a, b, mode),
+                            _ => unreachable!(),
+                        }
+                        .unwrap();
+                        let (loss, _) = tape.sum(out, ExecutionMode::Strict).unwrap();
+                        let changed = if change_rhs { b } else { a };
+                        tape.update_tensor_values(changed, vec![13.0, 19.0]).unwrap();
+                        let result = tape.backward_with_options(
+                            loss,
+                            BackwardOptions {
+                                create_graph,
+                                ..BackwardOptions::strict_default()
+                            },
+                        );
+                        let required = match op {
+                            BinaryOp::Dot | BinaryOp::Outer => train_rhs != change_rhs,
+                            BinaryOp::Fmod | BinaryOp::Remainder => train_rhs,
+                            _ => true,
+                        };
+                        if required {
+                            assert!(
+                                matches!(result, Err(AutogradError::BorrowedInputVersionMismatch {
+                                    node, recorded: 0, observed: 1
+                                }) if node == changed),
+                                "{op:?}, train_rhs={train_rhs}, change_rhs={change_rhs}, create_graph={create_graph}"
+                            );
+                        } else {
+                            let expected: &[f64] = match (op, train_rhs) {
+                                (BinaryOp::Dot, false) => &[2.0, 5.0],
+                                (BinaryOp::Dot, true) => &[3.0, 7.0],
+                                (BinaryOp::Outer, false) => &[7.0, 7.0],
+                                (BinaryOp::Outer, true) => &[10.0, 10.0],
+                                _ => &[1.0, 1.0],
+                            };
+                            let trained = if train_rhs { b } else { a };
+                            assert_eq!(result.unwrap().gradient(trained).unwrap(), expected);
+                        }
+                    }
+                }
             }
         }
     }
