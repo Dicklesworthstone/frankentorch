@@ -1269,12 +1269,13 @@ impl Module for Linear {
 
 /// Lazy linear layer that defers weight initialization until first forward.
 ///
-/// Equivalent to `torch.nn.LazyLinear(out_features)`. Infers `in_features`
-/// from the input tensor shape on the first `forward` call.
+/// Infers `in_features` and the F32/F64 parameter dtype from the first valid
+/// input. Once materialized, the layer keeps its parameter identities and can
+/// participate in ordinary module traversal and checkpointing.
 pub struct LazyLinear {
     out_features: usize,
     use_bias: bool,
-    materialized: Option<Linear>,
+    materialized: std::cell::RefCell<Option<Linear>>,
 }
 
 impl LazyLinear {
@@ -1283,12 +1284,12 @@ impl LazyLinear {
         Self {
             out_features,
             use_bias,
-            materialized: None,
+            materialized: std::cell::RefCell::new(None),
         }
     }
 
     pub fn is_materialized(&self) -> bool {
-        self.materialized.is_some()
+        self.materialized.borrow().is_some()
     }
 
     pub fn materialize(
@@ -1296,12 +1297,36 @@ impl LazyLinear {
         session: &mut FrankenTorchSession,
         in_features: usize,
     ) -> Result<(), AutogradError> {
-        if self.materialized.is_none() {
-            self.materialized = Some(Linear::new(
+        self.materialize_with_dtype(session, in_features, DType::F64)
+    }
+
+    /// Explicitly initialize F32 or F64 parameters without a forward pass.
+    /// Repeated requests must agree with the existing shape and dtype.
+    pub fn materialize_with_dtype(
+        &mut self,
+        session: &mut FrankenTorchSession,
+        in_features: usize,
+        dtype: DType,
+    ) -> Result<(), AutogradError> {
+        validate_parameter_dtype(dtype)?;
+        if in_features == 0 {
+            return Err(incompatible_error("LazyLinear requires in_features > 0"));
+        }
+        checked_mul(in_features, self.out_features, "LazyLinear weight size overflow")?;
+        let materialized = self.materialized.get_mut();
+        if let Some(layer) = materialized.as_ref() {
+            if layer.in_features != in_features || session.tensor_dtype(layer.weight)? != dtype {
+                return Err(incompatible_error(
+                    "LazyLinear materialization must match its existing shape and dtype",
+                ));
+            }
+        } else {
+            *materialized = Some(Linear::new_with_dtype(
                 session,
                 in_features,
                 self.out_features,
                 self.use_bias,
+                dtype,
             )?);
         }
         Ok(())
@@ -1312,19 +1337,73 @@ impl LazyLinear {
         session: &mut FrankenTorchSession,
         input: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        let shape = session.tensor_shape(input)?;
-        if shape.is_empty() {
-            return Err(incompatible_error("LazyLinear: empty input shape"));
-        }
-        let in_features = *shape.last().unwrap();
-        self.materialize(session, in_features)?;
-        self.materialized.as_ref().unwrap().forward(session, input)
+        self.forward(session, input)
     }
 
     pub fn parameters(&self) -> Vec<TensorNodeId> {
         self.materialized
+            .borrow()
             .as_ref()
             .map(|m| m.parameters())
+            .unwrap_or_default()
+    }
+}
+
+impl Module for LazyLinear {
+    fn forward(
+        &self,
+        session: &mut FrankenTorchSession,
+        input: TensorNodeId,
+    ) -> Result<TensorNodeId, AutogradError> {
+        let shape = session.tensor_shape(input)?;
+        let Some((&in_features, leading_shape)) = shape.split_last() else {
+            return Err(incompatible_error("LazyLinear requires at least one input dimension"));
+        };
+        if in_features == 0 {
+            return Err(incompatible_error("LazyLinear requires in_features > 0"));
+        }
+        let dtype = session.tensor_dtype(input)?;
+        validate_parameter_dtype(dtype)?;
+        if session.tensor_device(input)? != Device::Cpu {
+            return Err(incompatible_error("LazyLinear initialization requires a CPU input"));
+        }
+        checked_mul(in_features, self.out_features, "LazyLinear weight size overflow")?;
+        let rows = checked_shape_numel(leading_shape, "LazyLinear input size overflow")?;
+        checked_mul(rows, self.out_features, "LazyLinear output size overflow")?;
+
+        let mut materialized = self.materialized.borrow_mut();
+        if let Some(layer) = materialized.as_ref() {
+            if layer.in_features != in_features
+                || session.tensor_dtype(layer.weight)? != dtype
+                || session.tensor_device(layer.weight)? != Device::Cpu
+            {
+                return Err(incompatible_error(
+                    "LazyLinear input must match its materialized feature size, dtype and device",
+                ));
+            }
+            return layer.forward(session, input);
+        }
+        let layer = Linear::new_with_dtype(
+            session,
+            in_features,
+            self.out_features,
+            self.use_bias,
+            dtype,
+        )?;
+        let output = layer.forward(session, input)?;
+        *materialized = Some(layer);
+        Ok(output)
+    }
+
+    fn parameters(&self) -> Vec<TensorNodeId> {
+        LazyLinear::parameters(self)
+    }
+
+    fn named_parameters_own(&self) -> Vec<(&'static str, TensorNodeId)> {
+        self.materialized
+            .borrow()
+            .as_ref()
+            .map(|m| m.named_parameters_own())
             .unwrap_or_default()
     }
 }
@@ -4910,17 +4989,82 @@ impl Module for Conv1d {
     }
 }
 
+/// Validate a lazy convolution before its first random parameter is created.
+/// The eager layer's preflight also needs the weight tensor, which does not yet
+/// exist here. Keep this check entirely in metadata and checked arithmetic.
+fn validate_lazy_convolution_input<const D: usize>(
+    session: &FrankenTorchSession,
+    input: TensorNodeId,
+    out_channels: usize,
+    kernel: [usize; D],
+    stride: [usize; D],
+    padding: [usize; D],
+) -> Result<(usize, DType), AutogradError> {
+    let shape = session.tensor_shape(input)?;
+    if shape.len() != D + 1 && shape.len() != D + 2 {
+        return Err(incompatible_error(
+            "lazy convolution requires channel and spatial dimensions, with an optional batch",
+        ));
+    }
+    let channel_dim = usize::from(shape.len() == D + 2);
+    let in_channels = shape[channel_dim];
+    if in_channels == 0 || out_channels == 0 {
+        return Err(incompatible_error("lazy convolution channels must be positive"));
+    }
+    let dtype = session.tensor_dtype(input)?;
+    validate_parameter_dtype(dtype)?;
+    if session.tensor_device(input)? != Device::Cpu {
+        return Err(incompatible_error("lazy convolution initialization requires a CPU input"));
+    }
+
+    let mut kernel_volume = 1usize;
+    let mut padded_volume = 1usize;
+    let mut output_volume = 1usize;
+    for axis in 0..D {
+        let spatial = shape[channel_dim + 1 + axis];
+        if spatial == 0 || kernel[axis] == 0 || stride[axis] == 0 {
+            return Err(incompatible_error(
+                "lazy convolution spatial dimensions, kernel and stride must be positive",
+            ));
+        }
+        let padded = checked_add(
+            spatial,
+            checked_mul(padding[axis], 2, "lazy convolution padding overflow")?,
+            "lazy convolution padded extent overflow",
+        )?;
+        if padded < kernel[axis] {
+            return Err(incompatible_error("lazy convolution kernel exceeds the padded input"));
+        }
+        let output = checked_add(
+            (padded - kernel[axis]) / stride[axis],
+            1,
+            "lazy convolution output extent overflow",
+        )?;
+        kernel_volume = checked_mul(kernel_volume, kernel[axis], "lazy convolution kernel size overflow")?;
+        padded_volume = checked_mul(padded_volume, padded, "lazy convolution padded size overflow")?;
+        output_volume = checked_mul(output_volume, output, "lazy convolution output size overflow")?;
+    }
+    let batch = if channel_dim == 1 { shape[0] } else { 1 };
+    let padded_plane = checked_mul(in_channels, padded_volume, "lazy convolution padded size overflow")?;
+    checked_mul(batch, padded_plane, "lazy convolution padded size overflow")?;
+    let output_plane = checked_mul(out_channels, output_volume, "lazy convolution output size overflow")?;
+    checked_mul(batch, output_plane, "lazy convolution output size overflow")?;
+    let fan_in = checked_mul(in_channels, kernel_volume, "lazy convolution fan-in overflow")?;
+    checked_mul(out_channels, fan_in, "lazy convolution weight size overflow")?;
+    Ok((in_channels, dtype))
+}
+
 /// Lazy 1D convolution that defers weight initialization until first forward.
 ///
-/// Equivalent to `torch.nn.LazyConv1d(out_channels, kernel_size, ...)`.
-/// Infers `in_channels` from the input tensor shape on first forward call.
+/// Infers `in_channels` and F32/F64 parameter dtype from the first valid input.
+/// Accepts batched `[N, C, L]` or unbatched `[C, L]` CPU tensors.
 pub struct LazyConv1d {
     out_channels: usize,
     kernel_size: usize,
     stride: usize,
     padding: usize,
     use_bias: bool,
-    materialized: Option<Conv1d>,
+    materialized: std::cell::RefCell<Option<Conv1d>>,
 }
 
 impl LazyConv1d {
@@ -4938,12 +5082,12 @@ impl LazyConv1d {
             stride,
             padding,
             use_bias,
-            materialized: None,
+            materialized: std::cell::RefCell::new(None),
         }
     }
 
     pub fn is_materialized(&self) -> bool {
-        self.materialized.is_some()
+        self.materialized.borrow().is_some()
     }
 
     pub fn forward_lazy(
@@ -4951,43 +5095,66 @@ impl LazyConv1d {
         session: &mut FrankenTorchSession,
         input: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        let shape = session.tensor_shape(input)?;
-        if shape.len() != 3 {
-            return Err(incompatible_error("LazyConv1d expects 3D input [N, C, L]"));
-        }
-        let in_channels = shape[1];
-        if self.materialized.is_none() {
-            self.materialized = Some(Conv1d::new(
-                session,
-                in_channels,
-                self.out_channels,
-                self.kernel_size,
-                self.stride,
-                self.padding,
-                self.use_bias,
-            )?);
-        }
-        self.materialized.as_ref().unwrap().forward(session, input)
+        self.forward(session, input)
     }
 
     pub fn parameters(&self) -> Vec<TensorNodeId> {
         self.materialized
+            .borrow()
             .as_ref()
             .map(|m| m.parameters())
             .unwrap_or_default()
     }
 }
 
+impl Module for LazyConv1d {
+    fn forward(
+        &self,
+        session: &mut FrankenTorchSession,
+        input: TensorNodeId,
+    ) -> Result<TensorNodeId, AutogradError> {
+        let (in_channels, dtype) = validate_lazy_convolution_input(
+            session, input, self.out_channels, [self.kernel_size], [self.stride], [self.padding],
+        )?;
+        let mut materialized = self.materialized.borrow_mut();
+        if let Some(layer) = materialized.as_ref() {
+            return layer.forward(session, input);
+        }
+        let layer = Conv1d::new_with_dtype(
+            session,
+            in_channels,
+            self.out_channels,
+            self.kernel_size,
+            self.stride,
+            self.padding,
+            self.use_bias,
+            dtype,
+        )?;
+        let output = layer.forward(session, input)?;
+        *materialized = Some(layer);
+        Ok(output)
+    }
+
+    fn parameters(&self) -> Vec<TensorNodeId> {
+        LazyConv1d::parameters(self)
+    }
+
+    fn named_parameters_own(&self) -> Vec<(&'static str, TensorNodeId)> {
+        self.materialized.borrow().as_ref().map(|m| m.named_parameters_own()).unwrap_or_default()
+    }
+}
+
 /// Lazy 2D convolution that defers weight initialization until first forward.
 ///
-/// Equivalent to `torch.nn.LazyConv2d(out_channels, kernel_size, ...)`.
+/// Infers channels and F32/F64 dtype from a valid batched `[N, C, H, W]` or
+/// unbatched `[C, H, W]` CPU input.
 pub struct LazyConv2d {
     out_channels: usize,
     kernel_size: (usize, usize),
     stride: (usize, usize),
     padding: (usize, usize),
     use_bias: bool,
-    materialized: Option<Conv2d>,
+    materialized: std::cell::RefCell<Option<Conv2d>>,
 }
 
 impl LazyConv2d {
@@ -5005,12 +5172,12 @@ impl LazyConv2d {
             stride,
             padding,
             use_bias,
-            materialized: None,
+            materialized: std::cell::RefCell::new(None),
         }
     }
 
     pub fn is_materialized(&self) -> bool {
-        self.materialized.is_some()
+        self.materialized.borrow().is_some()
     }
 
     pub fn forward_lazy(
@@ -5018,45 +5185,71 @@ impl LazyConv2d {
         session: &mut FrankenTorchSession,
         input: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        let shape = session.tensor_shape(input)?;
-        if shape.len() != 4 {
-            return Err(incompatible_error(
-                "LazyConv2d expects 4D input [N, C, H, W]",
-            ));
-        }
-        let in_channels = shape[1];
-        if self.materialized.is_none() {
-            self.materialized = Some(Conv2d::new(
-                session,
-                in_channels,
-                self.out_channels,
-                self.kernel_size,
-                self.stride,
-                self.padding,
-                self.use_bias,
-            )?);
-        }
-        self.materialized.as_ref().unwrap().forward(session, input)
+        self.forward(session, input)
     }
 
     pub fn parameters(&self) -> Vec<TensorNodeId> {
         self.materialized
+            .borrow()
             .as_ref()
             .map(|m| m.parameters())
             .unwrap_or_default()
     }
 }
 
+impl Module for LazyConv2d {
+    fn forward(
+        &self,
+        session: &mut FrankenTorchSession,
+        input: TensorNodeId,
+    ) -> Result<TensorNodeId, AutogradError> {
+        let (in_channels, dtype) = validate_lazy_convolution_input(
+            session,
+            input,
+            self.out_channels,
+            [self.kernel_size.0, self.kernel_size.1],
+            [self.stride.0, self.stride.1],
+            [self.padding.0, self.padding.1],
+        )?;
+        let mut materialized = self.materialized.borrow_mut();
+        if let Some(layer) = materialized.as_ref() {
+            return layer.forward(session, input);
+        }
+        let layer = Conv2d::new_with_dtype(
+            session,
+            in_channels,
+            self.out_channels,
+            self.kernel_size,
+            self.stride,
+            self.padding,
+            self.use_bias,
+            dtype,
+        )?;
+        let output = layer.forward(session, input)?;
+        *materialized = Some(layer);
+        Ok(output)
+    }
+
+    fn parameters(&self) -> Vec<TensorNodeId> {
+        LazyConv2d::parameters(self)
+    }
+
+    fn named_parameters_own(&self) -> Vec<(&'static str, TensorNodeId)> {
+        self.materialized.borrow().as_ref().map(|m| m.named_parameters_own()).unwrap_or_default()
+    }
+}
+
 /// Lazy 3D convolution that defers weight initialization until first forward.
 ///
-/// Equivalent to `torch.nn.LazyConv3d(out_channels, kernel_size, ...)`.
+/// Infers channels and F32/F64 dtype from a valid batched `[N, C, D, H, W]` or
+/// unbatched `[C, D, H, W]` CPU input.
 pub struct LazyConv3d {
     out_channels: usize,
     kernel_size: (usize, usize, usize),
     stride: (usize, usize, usize),
     padding: (usize, usize, usize),
     use_bias: bool,
-    materialized: Option<Conv3d>,
+    materialized: std::cell::RefCell<Option<Conv3d>>,
 }
 
 impl LazyConv3d {
@@ -5074,12 +5267,12 @@ impl LazyConv3d {
             stride,
             padding,
             use_bias,
-            materialized: None,
+            materialized: std::cell::RefCell::new(None),
         }
     }
 
     pub fn is_materialized(&self) -> bool {
-        self.materialized.is_some()
+        self.materialized.borrow().is_some()
     }
 
     pub fn forward_lazy(
@@ -5087,32 +5280,57 @@ impl LazyConv3d {
         session: &mut FrankenTorchSession,
         input: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        let shape = session.tensor_shape(input)?;
-        if shape.len() != 5 {
-            return Err(incompatible_error(
-                "LazyConv3d expects 5D input [N, C, D, H, W]",
-            ));
-        }
-        let in_channels = shape[1];
-        if self.materialized.is_none() {
-            self.materialized = Some(Conv3d::new(
-                session,
-                in_channels,
-                self.out_channels,
-                self.kernel_size,
-                self.stride,
-                self.padding,
-                self.use_bias,
-            )?);
-        }
-        self.materialized.as_ref().unwrap().forward(session, input)
+        self.forward(session, input)
     }
 
     pub fn parameters(&self) -> Vec<TensorNodeId> {
         self.materialized
+            .borrow()
             .as_ref()
             .map(|m| m.parameters())
             .unwrap_or_default()
+    }
+}
+
+impl Module for LazyConv3d {
+    fn forward(
+        &self,
+        session: &mut FrankenTorchSession,
+        input: TensorNodeId,
+    ) -> Result<TensorNodeId, AutogradError> {
+        let (in_channels, dtype) = validate_lazy_convolution_input(
+            session,
+            input,
+            self.out_channels,
+            [self.kernel_size.0, self.kernel_size.1, self.kernel_size.2],
+            [self.stride.0, self.stride.1, self.stride.2],
+            [self.padding.0, self.padding.1, self.padding.2],
+        )?;
+        let mut materialized = self.materialized.borrow_mut();
+        if let Some(layer) = materialized.as_ref() {
+            return layer.forward(session, input);
+        }
+        let layer = Conv3d::new_with_dtype(
+            session,
+            in_channels,
+            self.out_channels,
+            self.kernel_size,
+            self.stride,
+            self.padding,
+            self.use_bias,
+            dtype,
+        )?;
+        let output = layer.forward(session, input)?;
+        *materialized = Some(layer);
+        Ok(output)
+    }
+
+    fn parameters(&self) -> Vec<TensorNodeId> {
+        LazyConv3d::parameters(self)
+    }
+
+    fn named_parameters_own(&self) -> Vec<(&'static str, TensorNodeId)> {
+        self.materialized.borrow().as_ref().map(|m| m.named_parameters_own()).unwrap_or_default()
     }
 }
 
@@ -6017,6 +6235,33 @@ impl AdaptiveLogSoftmaxWithLoss {
         div_value: f64,
         head_bias: bool,
     ) -> Result<Self, AutogradError> {
+        Self::new_with_dtype(
+            session,
+            in_features,
+            n_classes,
+            cutoffs,
+            div_value,
+            head_bias,
+            DType::F64,
+        )
+    }
+
+    /// Create adaptive softmax with trainable F32 or F64 parameters.
+    ///
+    /// Every projection is validated before initialization records nodes or
+    /// consumes randomness. The default F64 initialization stream is preserved,
+    /// and parameters remain trainable leaves when constructed under no-grad.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_dtype(
+        session: &mut FrankenTorchSession,
+        in_features: usize,
+        n_classes: usize,
+        cutoffs: &[usize],
+        div_value: f64,
+        head_bias: bool,
+        dtype: DType,
+    ) -> Result<Self, AutogradError> {
+        validate_parameter_dtype(dtype)?;
         let cutoffs_ok = !cutoffs.is_empty()
             && cutoffs[0] >= 1
             && cutoffs.windows(2).all(|w| w[0] < w[1])
@@ -6029,27 +6274,61 @@ impl AdaptiveLogSoftmaxWithLoss {
                 },
             )));
         }
+        validate_positive_finite(
+            div_value,
+            "AdaptiveLogSoftmaxWithLoss: div_value must be finite and greater than zero",
+        )?;
         let mut full = cutoffs.to_vec();
         full.push(n_classes);
         let shortlist_size = full[0];
         let n_clusters = full.len() - 1;
-        let head_size = shortlist_size + n_clusters;
-        let head = Linear::new(session, in_features, head_size, head_bias)?;
-        let mut tail = Vec::with_capacity(n_clusters);
+        let head_size = checked_add(
+            shortlist_size,
+            n_clusters,
+            "AdaptiveLogSoftmaxWithLoss: head size overflow",
+        )?;
+        // Linear initializes through F64 scratch tensors for both storage
+        // dtypes, so check that every allocation fits that element size too.
+        let check_projection_size = |rows, cols| -> Result<(), AutogradError> {
+            let count = checked_mul(
+                rows,
+                cols,
+                "AdaptiveLogSoftmaxWithLoss: projection size overflow",
+            )?;
+            if count > isize::MAX as usize / std::mem::size_of::<f64>() {
+                return Err(incompatible_error(
+                    "AdaptiveLogSoftmaxWithLoss: projection allocation is too large",
+                ));
+            }
+            Ok(())
+        };
+        check_projection_size(head_size, in_features)?;
+        let mut tail_sizes = Vec::with_capacity(n_clusters);
         for i in 0..n_clusters {
             let osz = full[i + 1] - full[i];
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let hsz = (in_features as f64 / div_value.powi((i + 1) as i32)) as usize;
-            if hsz == 0 {
+            let exponent = i32::try_from(i + 1).map_err(|_| {
+                incompatible_error("AdaptiveLogSoftmaxWithLoss: too many tail clusters")
+            })?;
+            let projected = in_features as f64 / div_value.powi(exponent);
+            if !projected.is_finite() || projected < 1.0 || projected >= usize::MAX as f64 {
                 return Err(AutogradError::Dispatch(DispatchError::Key(
                     DispatchKeyError::IncompatibleSet {
-                        reason: "AdaptiveLogSoftmaxWithLoss: div_value too large for \
-                                 in_features (a cluster projection floored to size 0)",
+                        reason: "AdaptiveLogSoftmaxWithLoss: cluster projection must \
+                                 have a positive representable size",
                     },
                 )));
             }
-            let l0 = Linear::new(session, in_features, hsz, false)?;
-            let l1 = Linear::new(session, hsz, osz, false)?;
+            let hsz = projected as usize;
+            check_projection_size(hsz, in_features)?;
+            check_projection_size(osz, hsz)?;
+            tail_sizes.push((hsz, osz));
+        }
+
+        let head = Linear::new_with_dtype(session, in_features, head_size, head_bias, dtype)?;
+        let mut tail = Vec::with_capacity(n_clusters);
+        for (hsz, osz) in tail_sizes {
+            let l0 = Linear::new_with_dtype(session, in_features, hsz, false, dtype)?;
+            let l1 = Linear::new_with_dtype(session, hsz, osz, false, dtype)?;
             tail.push((l0, l1));
         }
         Ok(Self {
@@ -6081,56 +6360,97 @@ impl AdaptiveLogSoftmaxWithLoss {
         self.n_classes
     }
 
-    fn check_input_2d(
+    fn check_input(
         &self,
-        session: &mut FrankenTorchSession,
+        session: &FrankenTorchSession,
         input: TensorNodeId,
-    ) -> Result<usize, AutogradError> {
+        allow_unbatched: bool,
+    ) -> Result<(usize, bool), AutogradError> {
         let shape = session.tensor_shape(input)?;
-        if shape.len() != 2 || shape[1] != self.in_features {
-            return Err(AutogradError::Dispatch(DispatchError::Key(
-                DispatchKeyError::IncompatibleSet {
-                    reason: "AdaptiveLogSoftmaxWithLoss: input must be [N, in_features]",
-                },
-            )));
+        let (batch, unbatched) = match shape.as_slice() {
+            [features] if allow_unbatched && *features == self.in_features => (1, true),
+            [batch, features] if *features == self.in_features => (*batch, false),
+            _ => {
+                return Err(incompatible_error(
+                    "AdaptiveLogSoftmaxWithLoss: input must have the configured feature dimension",
+                ));
+            }
+        };
+        let dtype = session.tensor_dtype(input)?;
+        let device = session.tensor_device(input)?;
+        validate_parameter_dtype(dtype)?;
+        // Preflight unused clusters as well: a malformed checkpoint must not
+        // fail only after the head or an earlier selected tail has run.
+        let linears = std::iter::once(&self.head)
+            .chain(self.tail.iter().flat_map(|(first, second)| [first, second]));
+        for linear in linears {
+            if session.tensor_shape(linear.weight)? != [linear.out_features, linear.in_features]
+                || session.tensor_dtype(linear.weight)? != dtype
+                || session.tensor_device(linear.weight)? != device
+            {
+                return Err(incompatible_error(
+                    "AdaptiveLogSoftmaxWithLoss: weights must match input dtype, device, and projection shape",
+                ));
+            }
+            if let Some(bias) = linear.bias
+                && (session.tensor_shape(bias)? != [linear.out_features]
+                    || session.tensor_dtype(bias)? != dtype
+                    || session.tensor_device(bias)? != device)
+            {
+                return Err(incompatible_error(
+                    "AdaptiveLogSoftmaxWithLoss: bias must match input dtype, device, and projection shape",
+                ));
+            }
+            checked_mul(
+                batch,
+                linear.out_features,
+                "AdaptiveLogSoftmaxWithLoss: projection output size overflow",
+            )?;
         }
-        Ok(shape[0])
+        Ok((batch, unbatched))
     }
 
     /// Forward pass. Returns `(output, loss)` where `output[n]` is the
     /// log-probability of `target[n]` and `loss` is the mean negative
     /// log-likelihood, matching `torch.nn.AdaptiveLogSoftmaxWithLoss.forward`.
+    /// An unbatched `[in_features]` input takes a scalar target and returns a
+    /// scalar output. Targets use the session's F64 integer-index convention.
     pub fn forward(
         &self,
         session: &mut FrankenTorchSession,
         input: TensorNodeId,
         target: TensorNodeId,
     ) -> Result<(TensorNodeId, TensorNodeId), AutogradError> {
-        let n = self.check_input_2d(session, input)?;
+        let (n, unbatched) = self.check_input(session, input, true)?;
         let tgt_shape = session.tensor_shape(target)?;
-        if tgt_shape.len() != 1 || tgt_shape[0] != n {
+        if (unbatched && !tgt_shape.is_empty()) || (!unbatched && tgt_shape != [n]) {
             return Err(AutogradError::Dispatch(DispatchError::Key(
                 DispatchKeyError::IncompatibleSet {
-                    reason: "AdaptiveLogSoftmaxWithLoss: target must be 1-D [N]",
+                    reason: "AdaptiveLogSoftmaxWithLoss: target must match the input batch shape",
                 },
             )));
         }
-        let tgt = session.tensor_values(target)?;
+        if session.tensor_device(target)? != session.tensor_device(input)? {
+            return Err(incompatible_error(
+                "AdaptiveLogSoftmaxWithLoss: input and target must be on the same device",
+            ));
+        }
+        let target_storage = session.tensor_snapshot(target)?.to_contiguous()?;
+        let tgt = target_storage.contiguous_values()?;
         // Route each row in plain Rust off the (non-grad) integer targets: head
         // rows gather directly; cluster rows record their relative class + row.
         let mut gather_inds = vec![0.0_f64; n];
         let mut cluster_rows: Vec<Vec<f64>> = vec![Vec::new(); self.n_clusters];
         let mut cluster_rel: Vec<Vec<f64>> = vec![Vec::new(); self.n_clusters];
         for (r, &tv) in tgt.iter().enumerate() {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let cls = tv as usize;
-            if cls >= self.n_classes {
+            if !tv.is_finite() || tv < 0.0 || tv.fract() != 0.0 || tv >= self.n_classes as f64 {
                 return Err(AutogradError::Dispatch(DispatchError::Key(
                     DispatchKeyError::IncompatibleSet {
-                        reason: "AdaptiveLogSoftmaxWithLoss: target out of range [0, n_classes)",
+                        reason: "AdaptiveLogSoftmaxWithLoss: targets must be finite integers in [0, n_classes)",
                     },
                 )));
             }
+            let cls = tv as usize;
             if cls < self.shortlist_size {
                 gather_inds[r] = cls as f64;
             } else {
@@ -6144,6 +6464,14 @@ impl AdaptiveLogSoftmaxWithLoss {
                 cluster_rel[c].push((cls - self.cutoffs[c]) as f64);
             }
         }
+        // Keep view gradients while providing logical contiguous rows to the
+        // F64 inference path and to each selected tail projection.
+        let input = session.tensor_contiguous(input)?;
+        let input = if unbatched {
+            session.tensor_unsqueeze(input, 0)?
+        } else {
+            input
+        };
         let head_out = self.head.forward(session, input)?;
         let head_logprob = session.tensor_log_softmax(head_out, 1)?;
         let gi = session.tensor_variable(gather_inds, vec![n, 1], false)?;
@@ -6162,12 +6490,17 @@ impl AdaptiveLogSoftmaxWithLoss {
             let rel_t = session.tensor_variable(cluster_rel[c].clone(), vec![nr, 1], false)?;
             let local = session.tensor_gather(cluster_logprob, 1, rel_t)?;
             let local = session.tensor_reshape(local, vec![nr])?;
-            let zeros = session.tensor_zeros(vec![n], false)?;
+            let zeros = session.zeros_like(output, false)?;
             let contrib = session.tensor_index_add(zeros, 0, rows_t, local)?;
             output = session.tensor_add(output, contrib)?;
         }
         let neg = session.tensor_neg(output)?;
         let loss = session.tensor_mean(neg)?;
+        let output = if unbatched {
+            session.tensor_reshape(output, vec![])?
+        } else {
+            output
+        };
         Ok((output, loss))
     }
 
@@ -6178,7 +6511,13 @@ impl AdaptiveLogSoftmaxWithLoss {
         session: &mut FrankenTorchSession,
         input: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        self.check_input_2d(session, input)?;
+        let (batch, _) = self.check_input(session, input, false)?;
+        checked_mul(
+            batch,
+            self.n_classes,
+            "AdaptiveLogSoftmaxWithLoss: log probability output size overflow",
+        )?;
+        let input = session.tensor_contiguous(input)?;
         let head_out = self.head.forward(session, input)?;
         let head_logprob = session.tensor_log_softmax(head_out, 1)?;
         // Head classes [0, shortlist_size) take their head log-prob directly.
@@ -22610,6 +22949,342 @@ mod tests {
 
     use super::*;
 
+    fn lazy_test_module(
+        dimensions: usize,
+        out_features: usize,
+        kernel: usize,
+        stride: usize,
+        padding: usize,
+        bias: bool,
+    ) -> Box<dyn Module> {
+        match dimensions {
+            0 => Box::new(LazyLinear::new(out_features, bias)),
+            1 => Box::new(LazyConv1d::new(out_features, kernel, stride, padding, bias)),
+            2 => Box::new(LazyConv2d::new(
+                out_features, (kernel, kernel), (stride, stride), (padding, padding), bias,
+            )),
+            3 => Box::new(LazyConv3d::new(
+                out_features,
+                (kernel, kernel, kernel),
+                (stride, stride, stride),
+                (padding, padding, padding),
+                bias,
+            )),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn lazy_linear_typed_initialization_and_weighted_gradients() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F32, DType::F64] {
+                for input_grad in [false, true] {
+                    let mut session = FrankenTorchSession::new(mode);
+                    session.manual_seed(0x1a2b_3c4d);
+                    let values = vec![-1.0, 0.5, 2.0, 0.25, -0.5, 1.5];
+                    let input = packed_recurrent_test_leaf(
+                        &mut session, values.clone(), vec![2, 3], dtype, input_grad,
+                    );
+                    let mut eager_session = session.clone();
+                    let eager = Linear::new_with_dtype(&mut eager_session, 3, 2, true, dtype).unwrap();
+                    let mut lazy = LazyLinear::new(2, true);
+                    assert!(!lazy.is_materialized());
+                    let inference = session.with_no_grad(|s| lazy.forward_lazy(s, input)).unwrap();
+                    assert!(lazy.is_materialized());
+                    assert_eq!(session.tensor_dtype(inference).unwrap(), dtype);
+                    assert!(!session.tensor_requires_grad(inference).unwrap());
+                    let parameters = lazy.parameters();
+                    for (&actual, &expected) in parameters.iter().zip(&eager.parameters()) {
+                        assert_eq!(session.tensor_dtype(actual).unwrap(), dtype);
+                        assert!(session.tensor_is_leaf(actual).unwrap());
+                        assert!(session.tensor_requires_grad(actual).unwrap());
+                        assert_eq!(
+                            session.tensor_values_lossy_f64(actual).unwrap(),
+                            eager_session.tensor_values_lossy_f64(expected).unwrap()
+                        );
+                    }
+                    let next = session.rand(vec![8], false).unwrap();
+                    let expected_next = eager_session.rand(vec![8], false).unwrap();
+                    assert_eq!(session.tensor_values(next).unwrap(), eager_session.tensor_values(expected_next).unwrap());
+
+                    let weight = vec![0.5, -0.25, 1.0, -0.75, 0.5, 0.25];
+                    let bias = vec![0.125, -0.5];
+                    let seed = vec![0.75, -0.5, 2.0, 1.25];
+                    session.tensor_update_param_values(parameters[0], weight.clone()).unwrap();
+                    session.tensor_update_param_values(parameters[1], bias.clone()).unwrap();
+                    let mut expected = vec![0.0; 4];
+                    let mut dx = vec![0.0; 6];
+                    let mut dw = vec![0.0; 6];
+                    let mut db = vec![0.0; 2];
+                    for row in 0..2 {
+                        for out in 0..2 {
+                            expected[row * 2 + out] = bias[out];
+                            db[out] += seed[row * 2 + out];
+                            for feature in 0..3 {
+                                expected[row * 2 + out] += values[row * 3 + feature] * weight[out * 3 + feature];
+                                dx[row * 3 + feature] += seed[row * 2 + out] * weight[out * 3 + feature];
+                                dw[out * 3 + feature] += seed[row * 2 + out] * values[row * 3 + feature];
+                            }
+                        }
+                    }
+                    let output = lazy.forward(&mut session, input).unwrap();
+                    assert_eq!(lazy.parameters(), parameters);
+                    assert_typed_convolution_close(&session.tensor_values_lossy_f64(output).unwrap(), &expected, dtype);
+                    let upstream = packed_recurrent_test_leaf(&mut session, seed, vec![2, 2], dtype, false);
+                    let weighted = session.tensor_mul(output, upstream).unwrap();
+                    let loss = session.tensor_sum(weighted).unwrap();
+                    let report = session.tensor_backward(loss).unwrap();
+                    if input_grad {
+                        assert_typed_convolution_close(report.gradient(input).unwrap(), &dx, dtype);
+                    } else {
+                        assert!(report.gradient(input).is_none());
+                    }
+                    assert_typed_convolution_close(report.gradient(parameters[0]).unwrap(), &dw, dtype);
+                    assert_typed_convolution_close(report.gradient(parameters[1]).unwrap(), &db, dtype);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_convolutions_typed_unbatched_and_strided_training_match_scalar_oracle() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F32, DType::F64] {
+                for dimensions in 1..=3 {
+                    for (unbatched, strided, input_grad, bias) in [
+                        (false, false, false, true),
+                        (true, false, true, false),
+                        (false, true, true, true),
+                    ] {
+                        let mut session = FrankenTorchSession::new(mode);
+                        let mut shape = if unbatched { vec![4] } else { vec![2, 4] };
+                        shape.extend(vec![4; dimensions]);
+                        let values: Vec<_> = (0..shape.iter().product::<usize>())
+                            .map(|i| ((i * 7 % 19) as f64 - 9.0) * 0.125)
+                            .collect();
+                        let base = packed_recurrent_test_leaf(&mut session, values, shape.clone(), dtype, input_grad);
+                        let input = if strided {
+                            session.tensor_transpose(base, shape.len() - 2, shape.len() - 1).unwrap()
+                        } else {
+                            base
+                        };
+                        let values = session.tensor_values_lossy_f64(input).unwrap();
+                        let model = lazy_test_module(dimensions, 4, 2, 1, 1, bias);
+                        let first = session.with_no_grad(|s| model.forward(s, input)).unwrap();
+                        assert!(!session.tensor_requires_grad(first).unwrap());
+                        let parameters = model.parameters();
+                        for &parameter in &parameters {
+                            assert_eq!(session.tensor_dtype(parameter).unwrap(), dtype);
+                            assert!(session.tensor_is_leaf(parameter).unwrap());
+                            assert!(session.tensor_requires_grad(parameter).unwrap());
+                        }
+                        let weight_len: usize = session.tensor_shape(parameters[0]).unwrap().iter().product();
+                        let weight: Vec<_> = (0..weight_len).map(|i| ((i * 3 % 13) as f64 - 6.0) * 0.125).collect();
+                        let bias_values = if bias { vec![-0.25, 0.125, 0.5, -0.375] } else { vec![] };
+                        session.tensor_update_param_values(parameters[0], weight.clone()).unwrap();
+                        if bias {
+                            session.tensor_update_param_values(parameters[1], bias_values.clone()).unwrap();
+                        }
+                        let mut output_shape = if unbatched { vec![4] } else { vec![2, 4] };
+                        output_shape.extend(vec![5; dimensions]);
+                        let seed: Vec<_> = (0..output_shape.iter().product::<usize>())
+                            .map(|i| ((i * 5 % 17) as f64 - 8.0) * 0.125)
+                            .collect();
+                        let case = TypedConvolutionCase {
+                            dimensions, groups: 1, stride: 1, padding: 1, dilation: 1,
+                            padding_mode: PaddingMode::Zeros, bias,
+                        };
+                        let expected = typed_convolution_reference(case, &values, &weight, &bias_values, &seed);
+                        let output = model.forward(&mut session, input).unwrap();
+                        assert_eq!(session.tensor_shape(output).unwrap(), output_shape);
+                        assert_eq!(session.tensor_dtype(output).unwrap(), dtype);
+                        assert_typed_convolution_close(&session.tensor_values_lossy_f64(output).unwrap(), &expected[0], dtype);
+                        let seed = packed_recurrent_test_leaf(&mut session, seed, output_shape, dtype, false);
+                        let weighted = session.tensor_mul(output, seed).unwrap();
+                        let loss = session.tensor_sum(weighted).unwrap();
+                        let report = session.tensor_backward(loss).unwrap();
+                        if input_grad {
+                            assert_typed_convolution_close(report.gradient(input).unwrap(), &expected[1], dtype);
+                        } else {
+                            assert!(report.gradient(input).is_none());
+                        }
+                        for (index, &parameter) in parameters.iter().enumerate() {
+                            assert_typed_convolution_close(report.gradient(parameter).unwrap(), &expected[index + 2], dtype);
+                        }
+                        assert_eq!(model.parameters(), parameters);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_modules_reject_invalid_first_inputs_without_nodes_rng_or_materialization() {
+        for dimensions in 0..=3 {
+            let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+            session.manual_seed(0x1a2b_5678);
+            let mut shape = vec![2, 4];
+            shape.extend(vec![4; dimensions]);
+            let values = vec![1.0; shape.iter().product()];
+            let valid = session.tensor_variable_f32(values.iter().map(|&v| v as f32).collect(), shape.clone(), true).unwrap();
+            let wrong_device = DenseTensor::from_contiguous_values(values.clone(), shape.clone(), Device::Metal).unwrap().to_dtype(DType::F32).unwrap();
+            let wrong_device = session.tensor_variable_from_storage(wrong_device, true);
+            let half = session.tensor_to_dtype(valid, DType::F16).unwrap();
+            let scalar = session.tensor_variable(vec![1.0], vec![], true).unwrap();
+            let mut empty_shape = shape.clone();
+            *empty_shape.last_mut().unwrap() = 0;
+            let empty_spatial = session.tensor_variable(vec![], empty_shape, true).unwrap();
+            let mut zero_channel_shape = shape.clone();
+            zero_channel_shape[1] = 0;
+            let zero_channels = session.tensor_variable(vec![], zero_channel_shape, true).unwrap();
+            let model = lazy_test_module(dimensions, 3, 2, 1, 0, true);
+            let mut untouched = session.clone();
+            let before = session.autograd_graph_node_count();
+            for input in [wrong_device, half, scalar, empty_spatial, zero_channels, TensorNodeId(usize::MAX)] {
+                assert!(model.forward(&mut session, input).is_err(), "dimensions={dimensions}");
+                assert_eq!(session.autograd_graph_node_count(), before);
+                assert!(model.parameters().is_empty());
+            }
+            for (out, kernel, stride, padding) in [
+                (usize::MAX, 2, 1, 0), (3, 0, 1, 0), (3, 2, 0, 0),
+                (3, 2, 1, usize::MAX), (3, 5, 1, 0), (0, 2, 1, 0),
+            ] {
+                if dimensions == 0 && out != usize::MAX {
+                    continue;
+                }
+                let invalid = lazy_test_module(dimensions, out, kernel, stride, padding, true);
+                assert!(invalid.forward(&mut session, valid).is_err(), "dimensions={dimensions}, kernel={kernel}, stride={stride}, padding={padding}");
+                assert!(invalid.parameters().is_empty());
+                assert_eq!(session.autograd_graph_node_count(), before);
+            }
+            let next = session.rand(vec![8], false).unwrap();
+            let expected = untouched.rand(vec![8], false).unwrap();
+            assert_eq!(session.tensor_values(next).unwrap(), untouched.tensor_values(expected).unwrap());
+            model.forward(&mut session, valid).unwrap();
+            let parameters = model.parameters();
+            assert!(!parameters.is_empty());
+            let wrong_dtype = session.tensor_variable(values, shape.clone(), true).unwrap();
+            shape[1] = 5;
+            let changed_features = session.tensor_variable_f32(vec![1.0; shape.iter().product()], shape, true).unwrap();
+            let before = session.autograd_graph_node_count();
+            for input in [wrong_dtype, changed_features] {
+                assert!(model.forward(&mut session, input).is_err());
+                assert_eq!(model.parameters(), parameters);
+                assert_eq!(session.autograd_graph_node_count(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_modules_empty_batches_preserve_typed_gradient_edges() {
+        for dtype in [DType::F32, DType::F64] {
+            for dimensions in 0..=3 {
+                let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+                let mut shape = vec![0, 4];
+                shape.extend(vec![4; dimensions]);
+                let input = packed_recurrent_test_leaf(&mut session, vec![], shape, dtype, true);
+                let model = lazy_test_module(dimensions, 3, 2, 1, 0, true);
+                let output = model.forward(&mut session, input).unwrap();
+                let mut expected_shape = vec![0, 3];
+                expected_shape.extend(vec![3; dimensions]);
+                assert_eq!(session.tensor_shape(output).unwrap(), expected_shape);
+                assert_eq!(session.tensor_dtype(output).unwrap(), dtype);
+                assert!(session.tensor_values_lossy_f64(output).unwrap().is_empty());
+                let loss = session.tensor_sum(output).unwrap();
+                let report = session.tensor_backward(loss).unwrap();
+                assert!(report.gradient(input).unwrap().is_empty());
+                for parameter in model.parameters() {
+                    assert!(report.gradient(parameter).unwrap().iter().all(|&v| v == 0.0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_modules_sequential_checkpoint_roundtrip_restores_training() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F32, DType::F64] {
+                for dimensions in 0..=3 {
+                    let mut session = FrankenTorchSession::new(mode);
+                    session.manual_seed(123);
+                    let mut shape = vec![2, 4];
+                    shape.extend(vec![4; dimensions]);
+                    let values: Vec<_> = (0..shape.iter().product::<usize>()).map(|i| ((i % 11) as f64 - 5.0) * 0.125).collect();
+                    let input = packed_recurrent_test_leaf(&mut session, values.clone(), shape.clone(), dtype, true);
+                    let mut model = Sequential::new();
+                    model.push(lazy_test_module(dimensions, 3, 2, 1, 0, true));
+                    session.with_no_grad(|s| model.forward(s, input)).unwrap();
+                    assert_eq!(named_parameters(&model, "").iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["0.weight", "0.bias"]);
+                    let state = model.state_dict(&session).unwrap();
+                    let typed = state.iter().map(|(name, tensor)| (name.clone(), ft_serialize::TypedStateEntry::Dense(tensor.clone()))).collect();
+                    let bytes = ft_serialize::encode_typed_state_dict_to_bytes(&typed).unwrap();
+                    let checkpoint = ft_serialize::load_state_dict_from_bytes(&bytes).unwrap();
+
+                    let mut resumed = FrankenTorchSession::new(mode);
+                    resumed.manual_seed(456);
+                    resumed.tensor_variable(vec![1.0], vec![1], false).unwrap();
+                    let restored_input = packed_recurrent_test_leaf(&mut resumed, values, shape, dtype, true);
+                    let mut restored = Sequential::new();
+                    restored.push(lazy_test_module(dimensions, 3, 2, 1, 0, true));
+                    assert!(restored.load_state_dict(&mut resumed, &checkpoint, true).is_err());
+                    assert!(restored.parameters().is_empty());
+                    resumed.with_no_grad(|s| restored.forward(s, restored_input)).unwrap();
+                    let restored_parameters = restored.parameters();
+                    assert_ne!(model.parameters(), restored_parameters);
+                    restored.load_state_dict(&mut resumed, &checkpoint, true).unwrap();
+                    assert_eq!(restored.parameters(), restored_parameters);
+                    for &parameter in &restored_parameters {
+                        assert!(resumed.tensor_requires_grad(parameter).unwrap());
+                        assert!(resumed.tensor_is_leaf(parameter).unwrap());
+                        assert_eq!(resumed.tensor_dtype(parameter).unwrap(), dtype);
+                    }
+                    let output = model.forward(&mut session, input).unwrap();
+                    let restored_output = restored.forward(&mut resumed, restored_input).unwrap();
+                    assert_eq!(session.tensor_values_lossy_f64(output).unwrap(), resumed.tensor_values_lossy_f64(restored_output).unwrap());
+                    let square = session.tensor_mul(output, output).unwrap();
+                    let loss = session.tensor_sum(square).unwrap();
+                    let restored_square = resumed.tensor_mul(restored_output, restored_output).unwrap();
+                    let restored_loss = resumed.tensor_sum(restored_square).unwrap();
+                    let report = session.tensor_backward(loss).unwrap();
+                    let restored_report = resumed.tensor_backward(restored_loss).unwrap();
+                    assert_eq!(report.gradient(input), restored_report.gradient(restored_input));
+                    for (&parameter, &restored_parameter) in model.parameters().iter().zip(&restored_parameters) {
+                        assert_eq!(report.gradient(parameter), restored_report.gradient(restored_parameter));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_linear_explicit_materialization_and_unbatched_input() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let mut lazy = LazyLinear::new(2, false);
+        let before = session.autograd_graph_node_count();
+        assert!(lazy.materialize_with_dtype(&mut session, 3, DType::F16).is_err());
+        assert!(lazy.materialize_with_dtype(&mut session, 0, DType::F32).is_err());
+        assert_eq!(session.autograd_graph_node_count(), before);
+        lazy.materialize_with_dtype(&mut session, 3, DType::F32).unwrap();
+        let parameters = lazy.parameters();
+        let before = session.autograd_graph_node_count();
+        lazy.materialize_with_dtype(&mut session, 3, DType::F32).unwrap();
+        assert!(lazy.materialize_with_dtype(&mut session, 4, DType::F32).is_err());
+        assert!(lazy.materialize(&mut session, 3).is_err());
+        assert_eq!(session.autograd_graph_node_count(), before);
+        assert_eq!(lazy.parameters(), parameters);
+        session.tensor_update_param_values(parameters[0], vec![1.0, 2.0, -1.0, -2.0, 0.5, 1.0]).unwrap();
+        let input = session.tensor_variable_f32(vec![1.0, -2.0, 0.5], vec![3], true).unwrap();
+        let output = lazy.forward_lazy(&mut session, input).unwrap();
+        assert_eq!(session.tensor_shape(output).unwrap(), vec![2]);
+        assert_eq!(session.tensor_values_f32(output).unwrap(), vec![-3.5, -2.5]);
+        let loss = session.tensor_sum(output).unwrap();
+        let report = session.tensor_backward(loss).unwrap();
+        assert_eq!(report.gradient(input).unwrap(), &[-1.0, 2.5, 0.0]);
+        let mut legacy = LazyLinear::new(2, false);
+        legacy.materialize(&mut session, 3).unwrap();
+        assert_eq!(session.tensor_dtype(legacy.parameters()[0]).unwrap(), DType::F64);
+    }
+
     fn typed_constructor_parameters(
         session: &mut FrankenTorchSession,
         kind: usize,
@@ -29464,6 +30139,462 @@ mod tests {
                 (row_sum - 1.0).abs() < 1e-9,
                 "weights row {i} sums to {row_sum}"
             );
+        }
+    }
+
+    // Independent scalar model: four input features, seven classes, cutoffs
+    // [2, 4], and tail widths [2, 1]. Data contains input followed by the head
+    // weight/bias and the two pairs of tail weights. No tensor operator or
+    // module forward participates in this reference.
+    fn adaptive_softmax_scalar_log_probs(data: &[Vec<f64>]) -> Vec<f64> {
+        let linear = |input: &[f64], weight: &[f64], bias: Option<&[f64]>| {
+            weight
+                .chunks_exact(input.len())
+                .enumerate()
+                .map(|(row, weight)| {
+                    weight
+                        .iter()
+                        .zip(input)
+                        .map(|(&weight, &input)| weight * input)
+                        .sum::<f64>()
+                        + bias.map_or(0.0, |bias| bias[row])
+                })
+                .collect::<Vec<_>>()
+        };
+        let log_softmax = |logits: &[f64]| {
+            let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let normalizer = logits
+                .iter()
+                .map(|value| (value - max).exp())
+                .sum::<f64>()
+                .ln();
+            logits
+                .iter()
+                .map(|value| value - max - normalizer)
+                .collect::<Vec<_>>()
+        };
+        let mut result = Vec::new();
+        for input in data[0].chunks_exact(4) {
+            let head = log_softmax(&linear(input, &data[1], Some(&data[2])));
+            result.extend_from_slice(&head[..2]);
+            let hidden = linear(input, &data[3], None);
+            let tail = log_softmax(&linear(&hidden, &data[4], None));
+            result.extend(tail.iter().map(|value| value + head[2]));
+            let hidden = linear(input, &data[5], None);
+            let tail = log_softmax(&linear(&hidden, &data[6], None));
+            result.extend(tail.iter().map(|value| value + head[3]));
+        }
+        result
+    }
+
+    fn adaptive_softmax_scalar_objective(data: &[Vec<f64>]) -> f64 {
+        let lp = adaptive_softmax_scalar_log_probs(data);
+        let targets = [0, 3, 4, 6];
+        let weights = [0.75, -0.5, 1.25, -0.25];
+        let selected = targets
+            .iter()
+            .enumerate()
+            .map(|(row, &target)| (weights[row] - 0.25 / 4.0) * lp[row * 7 + target])
+            .sum::<f64>();
+        selected
+            + lp.iter()
+                .enumerate()
+                .map(|(i, value)| ((i % 5) as f64 - 2.0) / 16.0 * value)
+                .sum::<f64>()
+    }
+
+    fn assert_adaptive_softmax_close(actual: &[f64], expected: &[f64], tolerance: f64) {
+        assert_eq!(actual.len(), expected.len());
+        for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (actual - expected).abs() <= tolerance * (1.0 + expected.abs()),
+                "element {index}: actual={actual}, expected={expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_softmax_typed_values_and_weighted_gradients_match_scalar_oracle() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F64, DType::F32] {
+                for input_grad in [false, true] {
+                    let mut session = FrankenTorchSession::new(mode);
+                    let model = session
+                        .with_no_grad(|session| {
+                            AdaptiveLogSoftmaxWithLoss::new_with_dtype(
+                                session, 4, 7, &[2, 4], 2.0, true, dtype,
+                            )
+                        })
+                        .unwrap();
+                    for (p, parameter) in model.parameters().iter().copied().enumerate() {
+                        assert!(session.tensor_is_leaf(parameter).unwrap());
+                        assert!(session.tensor_requires_grad(parameter).unwrap());
+                        assert_eq!(session.tensor_dtype(parameter).unwrap(), dtype);
+                        let values = (0..session.tensor_numel(parameter).unwrap())
+                            .map(|i| ((p * 13 + i * 5) % 23) as f64 / 16.0 - 0.5)
+                            .collect();
+                        session.tensor_update_param_values(parameter, values).unwrap();
+                    }
+                    let base = packed_recurrent_test_leaf(
+                        &mut session,
+                        (0..16).map(|i| (i as f64 - 7.0) / 8.0).collect(),
+                        vec![4, 4],
+                        dtype,
+                        input_grad,
+                    );
+                    let input = session.tensor_transpose(base, 0, 1).unwrap();
+                    let targets = session
+                        .tensor_variable(vec![0.0, 3.0, 4.0, 6.0], vec![4], false)
+                        .unwrap();
+                    let nodes: Vec<_> = std::iter::once(input).chain(model.parameters()).collect();
+                    let mut data: Vec<Vec<f64>> = nodes
+                        .iter()
+                        .map(|&node| {
+                            session
+                                .tensor_snapshot(node)
+                                .unwrap()
+                                .to_contiguous()
+                                .unwrap()
+                                .contiguous_values_as_f64()
+                                .unwrap()
+                        })
+                        .collect();
+                    let reference = adaptive_softmax_scalar_log_probs(&data);
+                    let expected_output: Vec<_> = [0, 3, 4, 6]
+                        .iter()
+                        .enumerate()
+                        .map(|(row, &target)| reference[row * 7 + target])
+                        .collect();
+                    let tolerance = if dtype == DType::F32 { 2e-5 } else { 3e-8 };
+                    let (output, loss) = model.forward(&mut session, input, targets).unwrap();
+                    let lp = model.log_prob(&mut session, input).unwrap();
+                    assert_eq!(session.tensor_dtype(output).unwrap(), dtype);
+                    assert_eq!(session.tensor_dtype(loss).unwrap(), dtype);
+                    assert_eq!(session.tensor_dtype(lp).unwrap(), dtype);
+                    assert_adaptive_softmax_close(
+                        &session.tensor_values_lossy_f64(output).unwrap(),
+                        &expected_output,
+                        tolerance,
+                    );
+                    assert_adaptive_softmax_close(
+                        &session.tensor_values_lossy_f64(lp).unwrap(),
+                        &reference,
+                        tolerance,
+                    );
+                    assert_adaptive_softmax_close(
+                        &session.tensor_values_lossy_f64(loss).unwrap(),
+                        &[-expected_output.iter().sum::<f64>() / 4.0],
+                        tolerance,
+                    );
+                    let predict = model.predict(&mut session, input).unwrap();
+                    let expected_prediction: Vec<_> = reference
+                        .chunks_exact(7)
+                        .map(|row| {
+                            row.iter()
+                                .enumerate()
+                                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                                .unwrap()
+                                .0 as f64
+                        })
+                        .collect();
+                    assert_eq!(session.tensor_values(predict).unwrap(), expected_prediction);
+
+                    let weights = packed_recurrent_test_leaf(
+                        &mut session,
+                        vec![0.75, -0.5, 1.25, -0.25],
+                        vec![4],
+                        dtype,
+                        false,
+                    );
+                    let weighted = session.tensor_mul(output, weights).unwrap();
+                    let selected = session.tensor_sum(weighted).unwrap();
+                    let quarter = session.full_like(loss, 0.25, false).unwrap();
+                    let loss_term = session.tensor_mul(loss, quarter).unwrap();
+                    let selected = session.tensor_add(selected, loss_term).unwrap();
+                    let lp_weights = packed_recurrent_test_leaf(
+                        &mut session,
+                        (0..28).map(|i| ((i % 5) as f64 - 2.0) / 16.0).collect(),
+                        vec![4, 7],
+                        dtype,
+                        false,
+                    );
+                    let lp_weighted = session.tensor_mul(lp, lp_weights).unwrap();
+                    let lp_term = session.tensor_sum(lp_weighted).unwrap();
+                    let objective = session.tensor_add(selected, lp_term).unwrap();
+                    let report = session.tensor_backward(objective).unwrap();
+                    for (operand, &node) in nodes.iter().enumerate() {
+                        if operand == 0 && !input_grad {
+                            assert!(session.tensor_gradient(&report, node).is_none());
+                            continue;
+                        }
+                        let mut expected = Vec::with_capacity(data[operand].len());
+                        for element in 0..data[operand].len() {
+                            let value = data[operand][element];
+                            data[operand][element] = value + 1e-5;
+                            let plus = adaptive_softmax_scalar_objective(&data);
+                            data[operand][element] = value - 1e-5;
+                            let minus = adaptive_softmax_scalar_objective(&data);
+                            data[operand][element] = value;
+                            expected.push((plus - minus) / 2e-5);
+                        }
+                        assert_adaptive_softmax_close(
+                            session.tensor_gradient(&report, node).unwrap(),
+                            &expected,
+                            tolerance,
+                        );
+                        if operand == 0 {
+                            let expected_base: Vec<_> = (0..16)
+                                .map(|index| expected[(index % 4) * 4 + index / 4])
+                                .collect();
+                            assert_adaptive_softmax_close(
+                                session.tensor_gradient(&report, base).unwrap(),
+                                &expected_base,
+                                tolerance,
+                            );
+                        }
+                    }
+                    let (inferred, inferred_loss) = session
+                        .with_no_grad(|session| model.forward(session, input, targets))
+                        .unwrap();
+                    assert!(!session.tensor_requires_grad(inferred).unwrap());
+                    assert!(!session.tensor_requires_grad(inferred_loss).unwrap());
+                    assert_adaptive_softmax_close(
+                        &session.tensor_values_lossy_f64(inferred).unwrap(),
+                        &expected_output,
+                        tolerance,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_softmax_constructor_preserves_rng_and_preflights_all_projections() {
+        for dtype in [DType::F64, DType::F32] {
+            let mut original = FrankenTorchSession::new(ExecutionMode::Strict);
+            let mut typed = original.clone();
+            let expected = AdaptiveLogSoftmaxWithLoss::new(&mut original, 4, 7, &[2, 4], 2.0, true)
+                .unwrap();
+            let actual = AdaptiveLogSoftmaxWithLoss::new_with_dtype(
+                &mut typed, 4, 7, &[2, 4], 2.0, true, dtype,
+            )
+            .unwrap();
+            for (expected, actual) in expected.parameters().into_iter().zip(actual.parameters()) {
+                let expected: Vec<_> = original
+                    .tensor_values(expected)
+                    .unwrap()
+                    .into_iter()
+                    .map(|value| if dtype == DType::F32 { value as f32 as f64 } else { value })
+                    .collect();
+                assert_eq!(typed.tensor_values_lossy_f64(actual).unwrap(), expected);
+            }
+            let a = original.rand(vec![8], false).unwrap();
+            let b = typed.rand(vec![8], false).unwrap();
+            assert_eq!(original.tensor_values(a).unwrap(), typed.tensor_values(b).unwrap());
+        }
+
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let mut untouched = session.clone();
+        let nodes = session.autograd_graph_node_count();
+        for (features, classes, cutoffs, divisor) in [
+            (0, 7, vec![2, 4], 2.0),
+            (4, 7, vec![], 2.0),
+            (4, 7, vec![0, 4], 2.0),
+            (4, 7, vec![2, 2], 2.0),
+            (4, 7, vec![4, 2], 2.0),
+            (4, 7, vec![2, 7], 2.0),
+            (4, 7, vec![2, 4], 0.0),
+            (4, 7, vec![2, 4], -2.0),
+            (4, 7, vec![2, 4], f64::NAN),
+            (4, 7, vec![2, 4], f64::INFINITY),
+            (4, 7, vec![2, 4], 3.0),
+            (4, 7, vec![2, 4], 1e-300),
+            (usize::MAX, 7, vec![2, 4], 2.0),
+            (4, usize::MAX, vec![2, 4], 2.0),
+        ] {
+            assert!(
+                AdaptiveLogSoftmaxWithLoss::new(
+                    &mut session, features, classes, &cutoffs, divisor, true,
+                )
+                .is_err()
+            );
+            assert_eq!(session.autograd_graph_node_count(), nodes);
+        }
+        assert!(
+            AdaptiveLogSoftmaxWithLoss::new_with_dtype(
+                &mut session, 4, 7, &[2, 4], 2.0, true, DType::F16,
+            )
+            .is_err()
+        );
+        assert_eq!(session.autograd_graph_node_count(), nodes);
+        let next = session.rand(vec![8], false).unwrap();
+        let expected = untouched.rand(vec![8], false).unwrap();
+        assert_eq!(session.tensor_values(next).unwrap(), untouched.tensor_values(expected).unwrap());
+    }
+
+    #[test]
+    fn adaptive_softmax_rejects_bad_labels_and_metadata_before_graph_changes() {
+        for dtype in [DType::F32, DType::F64] {
+            let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+            let mut model = AdaptiveLogSoftmaxWithLoss::new_with_dtype(
+                &mut session, 4, 7, &[2, 4], 2.0, true, dtype,
+            )
+            .unwrap();
+            let input = packed_recurrent_test_leaf(&mut session, vec![0.25; 8], vec![2, 4], dtype, true);
+            let target = session.tensor_variable(vec![0.0, 1.0], vec![2], false).unwrap();
+            let mut invalid_targets = Vec::new();
+            for bad in [-1.0, -0.25, 0.5, 7.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                invalid_targets.push(session.tensor_variable(vec![0.0, bad], vec![2], false).unwrap());
+            }
+            invalid_targets.push(session.tensor_variable(vec![0.0; 2], vec![2, 1], false).unwrap());
+            invalid_targets.push(session.tensor_variable(vec![0.0], vec![], false).unwrap());
+            invalid_targets.push(session.tensor_variable_f32(vec![0.0; 2], vec![2], false).unwrap());
+            invalid_targets.push(session.tensor_variable_from_storage(
+                DenseTensor::from_contiguous_values(vec![0.0; 2], vec![2], Device::Metal).unwrap(),
+                false,
+            ));
+            invalid_targets.push(TensorNodeId(usize::MAX));
+            let nodes = session.autograd_graph_node_count();
+            for invalid in invalid_targets {
+                assert!(model.forward(&mut session, input, invalid).is_err());
+                assert_eq!(session.autograd_graph_node_count(), nodes);
+            }
+            let opposite = if dtype == DType::F32 { DType::F64 } else { DType::F32 };
+            let mut invalid_inputs = vec![
+                packed_recurrent_test_leaf(&mut session, vec![0.0; 8], vec![2, 4], opposite, true),
+                packed_recurrent_test_leaf(&mut session, vec![0.0; 10], vec![2, 5], dtype, true),
+                packed_recurrent_test_leaf(&mut session, vec![0.0; 8], vec![1, 2, 4], dtype, true),
+                TensorNodeId(usize::MAX),
+            ];
+            let foreign = DenseTensor::from_contiguous_values(vec![0.0; 8], vec![2, 4], Device::Metal)
+                .unwrap().to_dtype(dtype).unwrap();
+            invalid_inputs.push(session.tensor_variable_from_storage(foreign, true));
+            let nodes = session.autograd_graph_node_count();
+            for invalid in invalid_inputs {
+                assert!(model.forward(&mut session, invalid, target).is_err());
+                assert!(model.log_prob(&mut session, invalid).is_err());
+                assert!(model.predict(&mut session, invalid).is_err());
+                assert_eq!(session.autograd_graph_node_count(), nodes);
+            }
+            // The batch selects only head classes, but an invalid unused tail
+            // still fails before the head can execute.
+            let original = model.tail[1].0.weight;
+            model.tail[1].0.weight = packed_recurrent_test_leaf(
+                &mut session, vec![0.0; 4], vec![1, 4], opposite, true,
+            );
+            let nodes = session.autograd_graph_node_count();
+            assert!(model.forward(&mut session, input, target).is_err());
+            assert!(model.log_prob(&mut session, input).is_err());
+            assert_eq!(session.autograd_graph_node_count(), nodes);
+            model.tail[1].0.weight = original;
+            assert!(model.forward(&mut session, input, target).is_ok());
+        }
+    }
+
+    #[test]
+    fn adaptive_softmax_unbatched_empty_and_unused_clusters_preserve_training_edges() {
+        for dtype in [DType::F64, DType::F32] {
+            let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+            let model = AdaptiveLogSoftmaxWithLoss::new_with_dtype(
+                &mut session, 4, 7, &[2, 4], 2.0, true, dtype,
+            ).unwrap();
+            let input = packed_recurrent_test_leaf(&mut session, vec![0.25, -0.5, 0.75, 1.0], vec![4], dtype, true);
+            let target = session.tensor_variable(vec![6.0], vec![], false).unwrap();
+            let (output, loss) = model.forward(&mut session, input, target).unwrap();
+            assert_eq!(session.tensor_shape(output).unwrap(), Vec::<usize>::new());
+            let mut data = vec![session.tensor_values_lossy_f64(input).unwrap()];
+            data.extend(model.parameters().iter().map(|&p| session.tensor_values_lossy_f64(p).unwrap()));
+            let expected = adaptive_softmax_scalar_log_probs(&data)[6];
+            assert_adaptive_softmax_close(&session.tensor_values_lossy_f64(output).unwrap(), &[expected], 2e-6);
+            assert_adaptive_softmax_close(&session.tensor_values_lossy_f64(loss).unwrap(), &[-expected], 2e-6);
+            let report = session.tensor_backward(loss).unwrap();
+            assert!(session.tensor_gradient(&report, input).unwrap().iter().any(|&g| g != 0.0));
+            assert!(session.tensor_gradient(&report, model.tail[0].0.weight).is_none());
+            assert!(session.tensor_gradient(&report, model.tail[0].1.weight).is_none());
+
+            let empty = packed_recurrent_test_leaf(&mut session, vec![], vec![0, 4], dtype, true);
+            let target = session.tensor_variable(vec![], vec![0], false).unwrap();
+            let (output, loss) = model.forward(&mut session, empty, target).unwrap();
+            assert_eq!(session.tensor_dtype(output).unwrap(), dtype);
+            assert_eq!(session.tensor_shape(output).unwrap(), vec![0]);
+            assert!(session.tensor_values_lossy_f64(loss).unwrap()[0].is_nan());
+            let lp = model.log_prob(&mut session, empty).unwrap();
+            assert_eq!(session.tensor_shape(lp).unwrap(), vec![0, 7]);
+            let sum = session.tensor_sum(output).unwrap();
+            let report = session.tensor_backward(sum).unwrap();
+            assert_eq!(session.tensor_gradient(&report, empty).unwrap(), &[]);
+            assert!(session.tensor_gradient(&report, model.head.weight).unwrap().iter().all(|&g| g == 0.0));
+
+            // Tails with no selected labels must not be executed or receive
+            // gradients, even if their stored values are nonfinite.
+            for (first, second) in model.tail() {
+                for parameter in [first.weight(), second.weight()] {
+                    let count = session.tensor_numel(parameter).unwrap();
+                    session.tensor_update_param_values(parameter, vec![f64::NAN; count]).unwrap();
+                }
+            }
+            let input = packed_recurrent_test_leaf(&mut session, vec![0.25; 8], vec![2, 4], dtype, false);
+            let target = session.tensor_variable(vec![0.0, 1.0], vec![2], false).unwrap();
+            let (_, loss) = model.forward(&mut session, input, target).unwrap();
+            assert!(session.tensor_values_lossy_f64(loss).unwrap()[0].is_finite());
+            let report = session.tensor_backward(loss).unwrap();
+            assert!(session.tensor_gradient(&report, model.head.weight).is_some());
+            for (first, second) in model.tail() {
+                assert!(session.tensor_gradient(&report, first.weight()).is_none());
+                assert!(session.tensor_gradient(&report, second.weight()).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_softmax_typed_checkpoint_resumes_training_with_remapped_parameters() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F32, DType::F64] {
+                let make = |session: &mut FrankenTorchSession| {
+                    AdaptiveLogSoftmaxWithLoss::new_with_dtype(session, 4, 7, &[2, 4], 2.0, true, dtype)
+                };
+                let step = |session: &mut FrankenTorchSession, model: &AdaptiveLogSoftmaxWithLoss| {
+                    let input = packed_recurrent_test_leaf(
+                        session, (0..16).map(|i| i as f64 / 16.0 - 0.5).collect(), vec![4, 4], dtype, false,
+                    );
+                    let target = session.tensor_variable(vec![0.0, 3.0, 4.0, 6.0], vec![4], false).unwrap();
+                    let (output, loss) = model.forward(session, input, target).unwrap();
+                    let values = session.tensor_values_lossy_f64(output).unwrap();
+                    let report = session.tensor_backward(loss).unwrap();
+                    for parameter in model.parameters() {
+                        let gradient = session.tensor_gradient(&report, parameter).unwrap();
+                        let updated = session.tensor_values_lossy_f64(parameter).unwrap()
+                            .iter().zip(gradient).map(|(&value, &gradient)| value - 0.05 * gradient).collect();
+                        session.tensor_update_param_values(parameter, updated).unwrap();
+                    }
+                    values
+                };
+                let mut session = FrankenTorchSession::new(mode);
+                let model = session.with_no_grad(make).unwrap();
+                step(&mut session, &model);
+                let state = model.state_dict(&session).unwrap();
+                assert!(state.contains_key("head.weight"));
+                assert!(state.contains_key("tail.1.1.weight"));
+                let typed = state.iter().map(|(name, tensor)| {
+                    (name.clone(), ft_serialize::TypedStateEntry::Dense(tensor.clone()))
+                }).collect();
+                let bytes = ft_serialize::encode_typed_state_dict_to_bytes(&typed).unwrap();
+                let saved = ft_serialize::load_state_dict_from_bytes(&bytes).unwrap();
+                let mut resumed = FrankenTorchSession::new(mode);
+                resumed.tensor_variable(vec![0.0], vec![1], false).unwrap();
+                let restored = resumed.with_no_grad(make).unwrap();
+                let parameters = restored.parameters();
+                assert_ne!(parameters, model.parameters());
+                restored.load_state_dict(&mut resumed, &saved, true).unwrap();
+                assert_eq!(parameters, restored.parameters());
+                for _ in 0..2 {
+                    assert_eq!(step(&mut session, &model), step(&mut resumed, &restored));
+                    assert_batchnorm_test_state_equal(
+                        &model.state_dict(&session).unwrap(),
+                        &restored.state_dict(&resumed).unwrap(),
+                    );
+                }
+            }
         }
     }
 
