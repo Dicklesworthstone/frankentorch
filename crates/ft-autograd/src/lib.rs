@@ -10768,22 +10768,30 @@ impl TensorTape {
                 )));
             }
             let original_shape = meta.shape().to_vec();
-            let tensor = if meta.is_contiguous() {
+            let is_view = meta.is_contiguous();
+            let tensor = if is_view {
                 Self::view_reshaped_sharing_storage(&input_node.tensor, new_shape)?
             } else {
                 let compact = input_node.tensor.to_contiguous()?;
                 Self::view_reshaped_sharing_storage(&compact, new_shape)?
             };
-            (input_node.requires_grad, tensor, original_shape)
+            // A materializing reshape is an operation, so no_grad detaches
+            // the copy. Contiguous reshapes retain the existing view semantics.
+            let requires_grad = input_node.requires_grad && (is_view || self.grad_enabled);
+            (requires_grad, tensor, original_shape)
         };
 
         let out = TensorNodeId(self.nodes.len());
         self.nodes.push(TensorNode {
             tensor,
             requires_grad,
-            op: TensorNodeOp::Reshape {
-                input,
-                original_shape,
+            op: if requires_grad {
+                TensorNodeOp::Reshape {
+                    input,
+                    original_shape,
+                }
+            } else {
+                TensorNodeOp::Leaf
             },
         });
         Ok(out)
@@ -12555,18 +12563,16 @@ impl TensorTape {
             // Bmm kernels consume compact storage. Materialize logical
             // forward values locally while retaining the original graph
             // operands for strided backward and saved-version validation.
-            let lhs_compact =
-                if op == BinaryOp::Bmm && !lhs_node.tensor.meta().is_contiguous() {
-                    Some(lhs_node.tensor.to_contiguous()?)
-                } else {
-                    None
-                };
-            let rhs_compact =
-                if op == BinaryOp::Bmm && !rhs_node.tensor.meta().is_contiguous() {
-                    Some(rhs_node.tensor.to_contiguous()?)
-                } else {
-                    None
-                };
+            let lhs_compact = if op == BinaryOp::Bmm && !lhs_node.tensor.meta().is_contiguous() {
+                Some(lhs_node.tensor.to_contiguous()?)
+            } else {
+                None
+            };
+            let rhs_compact = if op == BinaryOp::Bmm && !rhs_node.tensor.meta().is_contiguous() {
+                Some(rhs_node.tensor.to_contiguous()?)
+            } else {
+                None
+            };
             let lhs_tensor = lhs_compact.as_ref().unwrap_or(&lhs_node.tensor);
             let rhs_tensor = rhs_compact.as_ref().unwrap_or(&rhs_node.tensor);
             let lhs_meta = lhs_tensor.meta().clone();
@@ -23682,8 +23688,8 @@ mod tests {
 
     use super::{
         AutogradError, BackwardOptions, NodeId, ReentrantPolicy, SchedulerTelemetry, Tape,
-        TensorBackwardReport, TensorBackwardStep, TensorHookHandle, TensorNode, TensorNodeId,
-        TensorNodeOp, TensorSchedulerTelemetry, TensorTape,
+        TensorBackwardReport, TensorBackwardStep, TensorHookHandle, TensorNodeId, TensorNodeOp,
+        TensorSchedulerTelemetry, TensorTape,
     };
 
     fn as_u64(value: usize) -> u64 {
@@ -28585,6 +28591,64 @@ mod tests {
         let report = tape.backward(y).expect("backward");
         let grads = report.gradient(x).expect("grad x");
         assert_eq!(grads, &[1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn tensor_materializing_reshape_tracks_only_enabled_gradients() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F64, DType::F32, DType::F16, DType::BF16] {
+                for grad_enabled in [false, true] {
+                    let mut tape = TensorTape::new();
+                    let storage = DenseTensor::from_contiguous_values(
+                        vec![99.0, 1.0, 3.0, 2.0, 4.0, 88.0],
+                        vec![6],
+                        Device::Cpu,
+                    )
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap();
+                    let meta = ft_core::TensorMeta::from_shape_and_strides(
+                        vec![2, 2],
+                        vec![1, 2],
+                        1,
+                        dtype,
+                        Device::Cpu,
+                    )
+                    .unwrap();
+                    let input = tape.leaf_tensor(
+                        DenseTensor::from_typed_storage(meta, storage.typed_storage().clone())
+                            .unwrap(),
+                        true,
+                    );
+                    tape.set_grad_enabled(grad_enabled);
+                    let copied = tape.reshape(input, vec![4]).unwrap();
+                    assert_eq!(tape.node(copied).unwrap().requires_grad, grad_enabled);
+                    assert!(tape.node(input).unwrap().requires_grad);
+                    assert_eq!(tape.tensor_meta(copied).unwrap().dtype(), dtype);
+                    tape.set_grad_enabled(true);
+                    let weight = tape.leaf_tensor(
+                        DenseTensor::from_contiguous_values(
+                            vec![2.0, -1.0, 3.0, 4.0],
+                            vec![4],
+                            Device::Cpu,
+                        )
+                        .unwrap()
+                        .to_dtype(dtype)
+                        .unwrap(),
+                        true,
+                    );
+                    let (weighted, _) = tape.mul(copied, weight, mode).unwrap();
+                    let (loss, _) = tape.sum(weighted, mode).unwrap();
+                    let report = tape.backward(loss).unwrap();
+                    assert_eq!(report.gradient(weight).unwrap(), [1.0, 2.0, 3.0, 4.0]);
+                    if grad_enabled {
+                        assert_eq!(report.gradient(input).unwrap(), [2.0, -1.0, 3.0, 4.0]);
+                    } else {
+                        assert!(report.gradient(input).is_none());
+                    }
+                }
+            }
+        }
     }
 
     // ---- view tests ----
@@ -35117,7 +35181,8 @@ mod tests {
                         .unwrap();
                         let (loss, _) = tape.sum(out, ExecutionMode::Strict).unwrap();
                         let changed = if change_rhs { b } else { a };
-                        tape.update_tensor_values(changed, vec![13.0, 19.0]).unwrap();
+                        tape.update_tensor_values(changed, vec![13.0, 19.0])
+                            .unwrap();
                         let result = tape.backward_with_options(
                             loss,
                             BackwardOptions {
