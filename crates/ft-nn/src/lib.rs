@@ -33,6 +33,24 @@ fn validate_parameter_dtype(dtype: DType) -> Result<(), AutogradError> {
     Ok(())
 }
 
+/// Determine parameter precision without recording autocast nodes. Half
+/// activations from preceding AMP layers use F32 master parameters.
+fn parameter_dtype_for_input(
+    session: &FrankenTorchSession,
+    input: TensorNodeId,
+) -> Result<DType, AutogradError> {
+    let dtype = session.tensor_dtype(input)?;
+    let parameter_dtype = if session.is_autocast_enabled()
+        && matches!(dtype, DType::F16 | DType::BF16)
+    {
+        DType::F32
+    } else {
+        dtype
+    };
+    validate_parameter_dtype(parameter_dtype)?;
+    Ok(parameter_dtype)
+}
+
 /// Parameters are fresh leaves, including inside a no-grad construction region.
 /// Initializers use the same F64 random stream for both supported precisions and
 /// round only when creating the final parameter storage.
@@ -1272,6 +1290,7 @@ impl Module for Linear {
 /// Infers `in_features` and the F32/F64 parameter dtype from the first valid
 /// input. Once materialized, the layer keeps its parameter identities and can
 /// participate in ordinary module traversal and checkpointing.
+/// Under autocast, F16/BF16 activations initialize F32 parameters.
 pub struct LazyLinear {
     out_features: usize,
     use_bias: bool,
@@ -1362,8 +1381,7 @@ impl Module for LazyLinear {
         if in_features == 0 {
             return Err(incompatible_error("LazyLinear requires in_features > 0"));
         }
-        let dtype = session.tensor_dtype(input)?;
-        validate_parameter_dtype(dtype)?;
+        let dtype = parameter_dtype_for_input(session, input)?;
         if session.tensor_device(input)? != Device::Cpu {
             return Err(incompatible_error("LazyLinear initialization requires a CPU input"));
         }
@@ -5016,8 +5034,7 @@ fn validate_lazy_convolution_input<const D: usize>(
     if in_channels == 0 || out_channels == 0 {
         return Err(incompatible_error("lazy convolution channels must be positive"));
     }
-    let dtype = session.tensor_dtype(input)?;
-    validate_parameter_dtype(dtype)?;
+    let dtype = parameter_dtype_for_input(session, input)?;
     if session.tensor_device(input)? != Device::Cpu {
         return Err(incompatible_error("lazy convolution initialization requires a CPU input"));
     }
@@ -5063,6 +5080,7 @@ fn validate_lazy_convolution_input<const D: usize>(
 ///
 /// Infers `in_channels` and F32/F64 parameter dtype from the first valid input.
 /// Accepts batched `[N, C, L]` or unbatched `[C, L]` CPU tensors.
+/// Under autocast, F16/BF16 activations initialize F32 parameters.
 pub struct LazyConv1d {
     out_channels: usize,
     kernel_size: usize,
@@ -5153,6 +5171,7 @@ impl Module for LazyConv1d {
 ///
 /// Infers channels and F32/F64 dtype from a valid batched `[N, C, H, W]` or
 /// unbatched `[C, H, W]` CPU input.
+/// Under autocast, F16/BF16 activations initialize F32 parameters.
 pub struct LazyConv2d {
     out_channels: usize,
     kernel_size: (usize, usize),
@@ -5248,6 +5267,7 @@ impl Module for LazyConv2d {
 ///
 /// Infers channels and F32/F64 dtype from a valid batched `[N, C, D, H, W]` or
 /// unbatched `[C, D, H, W]` CPU input.
+/// Under autocast, F16/BF16 activations initialize F32 parameters.
 pub struct LazyConv3d {
     out_channels: usize,
     kernel_size: (usize, usize, usize),
@@ -6381,9 +6401,8 @@ impl AdaptiveLogSoftmaxWithLoss {
                 ));
             }
         };
-        let dtype = session.tensor_dtype(input)?;
+        let dtype = parameter_dtype_for_input(session, input)?;
         let device = session.tensor_device(input)?;
-        validate_parameter_dtype(dtype)?;
         // Preflight unused clusters as well: a malformed checkpoint must not
         // fail only after the head or an earlier selected tail has run.
         let linears = std::iter::once(&self.head)
@@ -6413,6 +6432,22 @@ impl AdaptiveLogSoftmaxWithLoss {
             )?;
         }
         Ok((batch, unbatched))
+    }
+
+    fn log_softmax_logits(
+        session: &mut FrankenTorchSession,
+        logits: TensorNodeId,
+    ) -> Result<TensorNodeId, AutogradError> {
+        // Keep probability accumulation and the loss in F32 while projections
+        // use AMP. The cast remains on the tape for master-parameter gradients.
+        let logits = if session.is_autocast_enabled()
+            && matches!(session.tensor_dtype(logits)?, DType::F16 | DType::BF16)
+        {
+            session.tensor_to_f32(logits)?
+        } else {
+            logits
+        };
+        session.tensor_log_softmax(logits, 1)
     }
 
     /// Forward pass. Returns `(output, loss)` where `output[n]` is the
@@ -6478,7 +6513,7 @@ impl AdaptiveLogSoftmaxWithLoss {
             input
         };
         let head_out = self.head.forward(session, input)?;
-        let head_logprob = session.tensor_log_softmax(head_out, 1)?;
+        let head_logprob = Self::log_softmax_logits(session, head_out)?;
         let gi = session.tensor_variable(gather_inds, vec![n, 1], false)?;
         let head_part = session.tensor_gather(head_logprob, 1, gi)?;
         let mut output = session.tensor_reshape(head_part, vec![n])?;
@@ -6491,7 +6526,7 @@ impl AdaptiveLogSoftmaxWithLoss {
             let subset = session.tensor_index_select(input, 0, rows_t)?;
             let h = self.tail[c].0.forward(session, subset)?;
             let cluster_out = self.tail[c].1.forward(session, h)?;
-            let cluster_logprob = session.tensor_log_softmax(cluster_out, 1)?;
+            let cluster_logprob = Self::log_softmax_logits(session, cluster_out)?;
             let rel_t = session.tensor_variable(cluster_rel[c].clone(), vec![nr, 1], false)?;
             let local = session.tensor_gather(cluster_logprob, 1, rel_t)?;
             let local = session.tensor_reshape(local, vec![nr])?;
@@ -6524,13 +6559,13 @@ impl AdaptiveLogSoftmaxWithLoss {
         )?;
         let input = session.tensor_contiguous(input)?;
         let head_out = self.head.forward(session, input)?;
-        let head_logprob = session.tensor_log_softmax(head_out, 1)?;
+        let head_logprob = Self::log_softmax_logits(session, head_out)?;
         // Head classes [0, shortlist_size) take their head log-prob directly.
         let mut parts = vec![session.tensor_narrow(head_logprob, 1, 0, self.shortlist_size)?];
         for i in 0..self.n_clusters {
             let h = self.tail[i].0.forward(session, input)?;
             let cluster_out = self.tail[i].1.forward(session, h)?;
-            let cluster_logprob = session.tensor_log_softmax(cluster_out, 1)?;
+            let cluster_logprob = Self::log_softmax_logits(session, cluster_out)?;
             // Cluster class log-prob = cluster routing-token log-prob + in-cluster
             // log-prob (broadcast the [N,1] token column over the cluster width).
             let tok = session.tensor_narrow(head_logprob, 1, self.shortlist_size + i, 1)?;
