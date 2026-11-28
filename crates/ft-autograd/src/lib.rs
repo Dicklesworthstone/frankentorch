@@ -18093,8 +18093,16 @@ impl TensorTape {
                     let incoming_val = self.nodes[incoming_id.0]
                         .tensor
                         .contiguous_values_as_f64()?[0];
-                    let expanded_data = vec![incoming_val; input_numel];
-                    let grad_in = self.cg_expand(incoming_id, expanded_data, input_shape)?;
+                    // A scalar input has rank zero, while sum returns [1].
+                    // Expanding [1] to [] records an invalid broadcast edge;
+                    // reshape singleton gradients so another backward can
+                    // restore the reduction's original rank.
+                    let grad_in = if input_numel == 1 {
+                        self.cg_reshape(incoming_id, input_shape)?
+                    } else {
+                        let expanded_data = vec![incoming_val; input_numel];
+                        self.cg_expand(incoming_id, expanded_data, input_shape)?
+                    };
                     self.cg_accumulate(input, &mut grad_nodes, grad_in)?;
                     Self::complete_dependency(&mut pending, input, &mut queue)?;
                     steps.push(TensorBackwardStep {
@@ -25205,6 +25213,44 @@ mod tests {
                 let (derivative_sum, _) = tape.sum(derivative, mode).unwrap();
                 let second = tape.backward(derivative_sum).unwrap();
                 assert_eq!(second.gradient(rhs).unwrap(), &[2.; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn tensor_scalar_sum_keeps_rank_through_second_derivatives() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F64, DType::F32] {
+                for create_graph in [false, true] {
+                    let mut tape = TensorTape::new();
+                    let input = if dtype == DType::F32 {
+                        tape.leaf_f32(vec![3.0], vec![], true).unwrap()
+                    } else {
+                        tape.leaf(vec![3.0], vec![], true).unwrap()
+                    };
+                    let (square, _) = tape.mul(input, input, mode).unwrap();
+                    let (loss, _) = tape.sum(square, mode).unwrap();
+                    let first = tape
+                        .backward_with_options(
+                            loss,
+                            BackwardOptions::for_mode(mode).with_create_graph(true),
+                        )
+                        .unwrap();
+                    assert_eq!(first.gradient(input).unwrap(), &[6.0]);
+                    let derivative = first.gradient_node(input).unwrap();
+                    assert!(tape.tensor(derivative).unwrap().meta().shape().is_empty());
+                    let second = tape
+                        .backward_with_options(
+                            derivative,
+                            BackwardOptions::for_mode(mode).with_create_graph(create_graph),
+                        )
+                        .unwrap();
+                    assert_eq!(second.gradient(input).unwrap(), &[2.0]);
+                    if create_graph {
+                        let second_node = second.gradient_node(input).unwrap();
+                        assert!(tape.tensor(second_node).unwrap().meta().shape().is_empty());
+                    }
+                }
             }
         }
     }

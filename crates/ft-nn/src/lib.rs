@@ -1381,6 +1381,11 @@ impl Module for LazyLinear {
                     "LazyLinear input must match its materialized feature size, dtype and device",
                 ));
             }
+        }
+        // Linear's no-grad F64 kernel reads contiguous values. Normalize only
+        // after preflight, before either initialization or eager dispatch.
+        let input = session.tensor_contiguous(input)?;
+        if let Some(layer) = materialized.as_ref() {
             return layer.forward(session, input);
         }
         let layer = Linear::new_with_dtype(
@@ -23042,6 +23047,112 @@ mod tests {
                     assert_typed_convolution_close(report.gradient(parameters[0]).unwrap(), &dw, dtype);
                     assert_typed_convolution_close(report.gradient(parameters[1]).unwrap(), &db, dtype);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_linear_strided_no_grad_initialization_preserves_rng_and_training() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F32, DType::F64] {
+                let mut session = FrankenTorchSession::new(mode);
+                session.manual_seed(0x1a2b_3c4d);
+                let base = packed_recurrent_test_leaf(
+                    &mut session,
+                    vec![-1.0, 0.25, 0.5, -0.5, 2.0, 1.5],
+                    vec![3, 2],
+                    dtype,
+                    true,
+                );
+                let input = session.tensor_transpose(base, 0, 1).unwrap();
+                let mut eager_session = session.clone();
+                let eager =
+                    Linear::new_with_dtype(&mut eager_session, 3, 2, true, dtype).unwrap();
+                let lazy = LazyLinear::new(2, true);
+                let inference = session
+                    .with_no_grad(|s| lazy.forward(s, input))
+                    .unwrap();
+                let expected_inference = eager_session
+                    .with_no_grad(|s| {
+                        let contiguous = s.tensor_contiguous(input)?;
+                        eager.forward(s, contiguous)
+                    })
+                    .unwrap();
+                assert!(lazy.is_materialized());
+                assert_eq!(session.tensor_dtype(inference).unwrap(), dtype);
+                assert!(!session.tensor_requires_grad(inference).unwrap());
+                assert_eq!(
+                    session.tensor_values_lossy_f64(inference).unwrap(),
+                    eager_session
+                        .tensor_values_lossy_f64(expected_inference)
+                        .unwrap()
+                );
+                let parameters = lazy.parameters();
+                for (&actual, &expected) in parameters.iter().zip(&eager.parameters()) {
+                    assert!(session.tensor_is_leaf(actual).unwrap());
+                    assert!(session.tensor_requires_grad(actual).unwrap());
+                    assert_eq!(session.tensor_dtype(actual).unwrap(), dtype);
+                    assert_eq!(
+                        session.tensor_values_lossy_f64(actual).unwrap(),
+                        eager_session.tensor_values_lossy_f64(expected).unwrap()
+                    );
+                }
+                let next = session.rand(vec![8], false).unwrap();
+                let expected_next = eager_session.rand(vec![8], false).unwrap();
+                assert_eq!(
+                    session.tensor_values(next).unwrap(),
+                    eager_session.tensor_values(expected_next).unwrap()
+                );
+
+                let values = [-1.0, 0.5, 2.0, 0.25, -0.5, 1.5];
+                let weight = vec![0.5, -0.25, 1.0, -0.75, 0.5, 0.25];
+                let bias = vec![0.125, -0.5];
+                let seed = vec![0.75, -0.5, 2.0, 1.25];
+                session
+                    .tensor_update_param_values(parameters[0], weight.clone())
+                    .unwrap();
+                session
+                    .tensor_update_param_values(parameters[1], bias.clone())
+                    .unwrap();
+                let mut expected = vec![0.0; 4];
+                let mut dx = vec![0.0; 6];
+                let mut dw = vec![0.0; 6];
+                let mut db = vec![0.0; 2];
+                for row in 0..2 {
+                    for out in 0..2 {
+                        expected[row * 2 + out] = bias[out];
+                        db[out] += seed[row * 2 + out];
+                        for feature in 0..3 {
+                            expected[row * 2 + out] +=
+                                values[row * 3 + feature] * weight[out * 3 + feature];
+                            dx[row * 3 + feature] +=
+                                seed[row * 2 + out] * weight[out * 3 + feature];
+                            dw[out * 3 + feature] +=
+                                seed[row * 2 + out] * values[row * 3 + feature];
+                        }
+                    }
+                }
+                let output = lazy.forward(&mut session, input).unwrap();
+                assert_eq!(lazy.parameters(), parameters);
+                assert_typed_convolution_close(
+                    &session.tensor_values_lossy_f64(output).unwrap(),
+                    &expected,
+                    dtype,
+                );
+                let upstream =
+                    packed_recurrent_test_leaf(&mut session, seed, vec![2, 2], dtype, false);
+                let weighted = session.tensor_mul(output, upstream).unwrap();
+                let loss = session.tensor_sum(weighted).unwrap();
+                let report = session.tensor_backward(loss).unwrap();
+                assert_typed_convolution_close(report.gradient(input).unwrap(), &dx, dtype);
+                let base_gradient = [dx[0], dx[3], dx[1], dx[4], dx[2], dx[5]];
+                assert_typed_convolution_close(
+                    report.gradient(base).unwrap(),
+                    &base_gradient,
+                    dtype,
+                );
+                assert_typed_convolution_close(report.gradient(parameters[0]).unwrap(), &dw, dtype);
+                assert_typed_convolution_close(report.gradient(parameters[1]).unwrap(), &db, dtype);
             }
         }
     }
@@ -47614,6 +47725,89 @@ mod tests {
         recurrent_scalar_reference(kind, data, bidirectional, [2, 3, 1])
     }
 
+    #[derive(Clone, Copy, Default)]
+    struct RecurrentReferenceDual {
+        value: f64,
+        derivative: f64,
+    }
+
+    impl RecurrentReferenceDual {
+        fn constant(value: f64) -> Self {
+            Self {
+                value,
+                derivative: 0.0,
+            }
+        }
+
+        fn sigmoid(self) -> Self {
+            let value = 1.0 / (1.0 + (-self.value).exp());
+            Self {
+                value,
+                derivative: value * (1.0 - value) * self.derivative,
+            }
+        }
+
+        fn tanh(self) -> Self {
+            let value = self.value.tanh();
+            Self {
+                value,
+                derivative: (1.0 - value * value) * self.derivative,
+            }
+        }
+
+        fn relu(self) -> Self {
+            Self {
+                value: self.value.max(0.0),
+                derivative: if self.value > 0.0 {
+                    self.derivative
+                } else {
+                    0.0
+                },
+            }
+        }
+    }
+
+    impl std::ops::Add for RecurrentReferenceDual {
+        type Output = Self;
+
+        fn add(self, rhs: Self) -> Self {
+            Self {
+                value: self.value + rhs.value,
+                derivative: self.derivative + rhs.derivative,
+            }
+        }
+    }
+
+    impl std::ops::AddAssign for RecurrentReferenceDual {
+        fn add_assign(&mut self, rhs: Self) {
+            *self = *self + rhs;
+        }
+    }
+
+    impl std::ops::Sub for RecurrentReferenceDual {
+        type Output = Self;
+
+        fn sub(self, rhs: Self) -> Self {
+            Self {
+                value: self.value - rhs.value,
+                derivative: self.derivative - rhs.derivative,
+            }
+        }
+    }
+
+    // The product rule adds two terms even though the primal operation multiplies.
+    #[allow(clippy::suspicious_arithmetic_impl)]
+    impl std::ops::Mul for RecurrentReferenceDual {
+        type Output = Self;
+
+        fn mul(self, rhs: Self) -> Self {
+            Self {
+                value: self.value * rhs.value,
+                derivative: self.derivative * rhs.value + self.value * rhs.derivative,
+            }
+        }
+    }
+
     /// Independent scalar recurrence for three separately processed sequences.
     /// No tensor API, packing, or recurrent-module code computes the oracle.
     /// Data contains padded input, h0, c0, then four parameter arrays per cell
@@ -47624,22 +47818,45 @@ mod tests {
         bidirectional: bool,
         lengths: [usize; 3],
     ) -> Vec<Vec<f64>> {
+        let data: Vec<Vec<_>> = data
+            .iter()
+            .map(|values| {
+                values
+                    .iter()
+                    .copied()
+                    .map(RecurrentReferenceDual::constant)
+                    .collect()
+            })
+            .collect();
+        recurrent_dual_reference(kind, &data, bidirectional, lengths)
+            .into_iter()
+            .map(|values| values.into_iter().map(|value| value.value).collect())
+            .collect()
+    }
+
+    fn recurrent_dual_reference(
+        kind: usize,
+        data: &[Vec<RecurrentReferenceDual>],
+        bidirectional: bool,
+        lengths: [usize; 3],
+    ) -> Vec<Vec<RecurrentReferenceDual>> {
         let directions = if bidirectional { 2 } else { 1 };
         let gates = match kind {
             0 => 4,
             1 => 3,
             _ => 1,
         };
-        let mut output = vec![0.0; 3 * 3 * 2 * directions];
-        let mut hn = vec![0.0; 2 * directions * 3 * 2];
+        let mut output = vec![RecurrentReferenceDual::default(); 3 * 3 * 2 * directions];
+        let mut hn = vec![RecurrentReferenceDual::default(); 2 * directions * 3 * 2];
         let mut cn = hn.clone();
         for (batch, &length) in lengths.iter().enumerate() {
-            let mut layer_input: Vec<Vec<f64>> = (0..length)
+            let mut layer_input: Vec<Vec<RecurrentReferenceDual>> = (0..length)
                 .map(|t| data[0][(t * 3 + batch) * 2..(t * 3 + batch + 1) * 2].to_vec())
                 .collect();
             for layer in 0..2 {
                 let input_size = if layer == 0 { 2 } else { 2 * directions };
-                let mut layer_output = vec![vec![0.0; 2 * directions]; length];
+                let mut layer_output =
+                    vec![vec![RecurrentReferenceDual::default(); 2 * directions]; length];
                 for direction in 0..directions {
                     let cell = layer * directions + direction;
                     let state_offset = (cell * 3 + batch) * 2;
@@ -47652,8 +47869,8 @@ mod tests {
                         } else {
                             length - 1 - index
                         };
-                        let mut xw = vec![0.0; gates * 2];
-                        let mut hw = vec![0.0; gates * 2];
+                        let mut xw = vec![RecurrentReferenceDual::default(); gates * 2];
+                        let mut hw = vec![RecurrentReferenceDual::default(); gates * 2];
                         for (gate, (x_gate, h_gate)) in xw.iter_mut().zip(&mut hw).enumerate() {
                             for (feature, &value) in layer_input[t].iter().enumerate() {
                                 *x_gate += value * p[0][gate * input_size + feature];
@@ -47662,8 +47879,8 @@ mod tests {
                                 *h_gate += value * p[1][gate * 2 + feature];
                             }
                         }
-                        let sigmoid = |x: f64| 1.0 / (1.0 + (-x).exp());
-                        let mut next_h = vec![0.0; 2];
+                        let sigmoid = RecurrentReferenceDual::sigmoid;
+                        let mut next_h = vec![RecurrentReferenceDual::default(); 2];
                         for (j, next_hidden) in next_h.iter_mut().enumerate() {
                             if kind == 1 {
                                 let reset = sigmoid((xw[j] + p[2][j]) + (hw[j] + p[3][j]));
@@ -47672,7 +47889,9 @@ mod tests {
                                 let new = ((xw[4 + j] + p[2][4 + j])
                                     + reset * (hw[4 + j] + p[3][4 + j]))
                                     .tanh();
-                                *next_hidden = (1.0 - update) * new + update * h[j];
+                                *next_hidden = (RecurrentReferenceDual::constant(1.0) - update)
+                                    * new
+                                    + update * h[j];
                             } else {
                                 let gate = |g: usize| {
                                     ((xw[g * 2 + j] + hw[g * 2 + j]) + p[2][g * 2 + j])
@@ -47686,7 +47905,7 @@ mod tests {
                                     *next_hidden = if kind == 2 {
                                         gate(0).tanh()
                                     } else {
-                                        gate(0).max(0.0)
+                                        gate(0).relu()
                                     };
                                 }
                             }
@@ -48203,8 +48422,23 @@ mod tests {
                             .unwrap()
                             .unwrap();
                         let report = session.tensor_backward(loss).unwrap();
-                        let reference_loss = |data: &[Vec<f64>]| -> f64 {
-                            packed_recurrent_scalar_reference(kind, data, bidirectional)
+                        // Forward-mode dual numbers differentiate the independent scalar
+                        // recurrence without subtracting nearly equal total losses. A
+                        // 1e-6 finite-difference step loses enough precision here to fail
+                        // the existing F64 tolerance despite correct native gradients.
+                        let reference_gradient = |node: usize, index: usize| -> f64 {
+                            let mut dual_data: Vec<Vec<_>> = data
+                                .iter()
+                                .map(|values| {
+                                    values
+                                        .iter()
+                                        .copied()
+                                        .map(RecurrentReferenceDual::constant)
+                                        .collect()
+                                })
+                                .collect();
+                            dual_data[node][index].derivative = 1.0;
+                            recurrent_dual_reference(kind, &dual_data, bidirectional, [2, 3, 1])
                                 .iter()
                                 .enumerate()
                                 .map(|(part, values)| {
@@ -48212,7 +48446,8 @@ mod tests {
                                         .iter()
                                         .enumerate()
                                         .map(|(i, value)| {
-                                            value * (((i + part * 3) % 11) as f64 * 0.13 - 0.4)
+                                            value.derivative
+                                                * (((i + part * 3) % 11) as f64 * 0.13 - 0.4)
                                         })
                                         .sum::<f64>()
                                 })
@@ -48226,16 +48461,11 @@ mod tests {
                                 .tensor_gradient(&report, node)
                                 .expect("all recurrent leaves must receive gradients");
                             for (i, &actual) in gradient.iter().enumerate() {
-                                let mut plus = data.clone();
-                                let mut minus = data.clone();
-                                plus[n][i] += 1e-6;
-                                minus[n][i] -= 1e-6;
-                                let numeric =
-                                    (reference_loss(&plus) - reference_loss(&minus)) / 2e-6;
+                                let expected_gradient = reference_gradient(n, i);
                                 assert!(
-                                    (actual - numeric).abs()
-                                        < tolerance * 100.0 * (1.0 + numeric.abs()),
-                                    "kind {kind}, {mode:?}/{dtype:?}, node {n}[{i}]: {actual} != {numeric}"
+                                    (actual - expected_gradient).abs()
+                                        < tolerance * 100.0 * (1.0 + expected_gradient.abs()),
+                                    "kind {kind}, {mode:?}/{dtype:?}, node {n}[{i}]: {actual} != {expected_gradient}"
                                 );
                             }
                         }
