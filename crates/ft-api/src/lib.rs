@@ -8287,8 +8287,311 @@ impl FrankenTorchSession {
             if *shape != target {
                 prepared[i] = self.tensor_broadcast_to(prepared[i], target)?;
             }
+            // The fused kernels borrow dense storage. Preserve the view's
+            // gradient edge while presenting its logical values to the kernel.
+            prepared[i] = self.tensor_contiguous(prepared[i])?;
         }
         Ok((prepared, mask))
+    }
+
+    /// Keep the native attention kernels for ordinary training, and only build
+    /// the differentiable adjoint when a caller asks for create_graph.
+    fn sdpa_fused_training(
+        &mut self,
+        inputs: [TensorNodeId; 3],
+        scale: f64,
+        is_causal: bool,
+        mask: Option<(Vec<f64>, usize)>,
+    ) -> Result<TensorNodeId, AutogradError> {
+        let query_shape = self.tensor_shape(inputs[0])?;
+        let key_shape = self.tensor_shape(inputs[1])?;
+        let value_shape = self.tensor_shape(inputs[2])?;
+        let ndim = query_shape.len();
+        let batch: usize = query_shape[..ndim - 2].iter().product();
+        let seq_q = query_shape[ndim - 2];
+        let seq_k = key_shape[ndim - 2];
+        let d_k = query_shape[ndim - 1];
+        let d_v = value_shape[ndim - 1];
+        let mut output_shape = query_shape;
+        output_shape[ndim - 1] = d_v;
+        let mode = self.mode();
+
+        if self.tensor_dtype(inputs[0])? == DType::F32 {
+            debug_assert!(mask.is_none());
+            let scale = scale as f32;
+            return self
+                .tensor_tape
+                .apply_function_f32_output_with_create_graph_borrowed_inputs(
+                    &inputs,
+                    move |_ctx, borrowed| {
+                        let output = ft_kernel_cpu::sdpa_forward_f32(
+                            borrowed[0].0,
+                            borrowed[1].0,
+                            borrowed[2].0,
+                            batch,
+                            seq_q,
+                            seq_k,
+                            d_k,
+                            d_v,
+                            scale,
+                            is_causal,
+                        );
+                        Ok((output, output_shape))
+                    },
+                    move |_ctx, grad_outputs, borrowed| {
+                        let (dq, dk, dv) = if Self::is_exact_all_ones_f64(grad_outputs[0]) {
+                            ft_kernel_cpu::sdpa_backward_f32_unit_dout(
+                                borrowed[0].0,
+                                borrowed[1].0,
+                                borrowed[2].0,
+                                batch,
+                                seq_q,
+                                seq_k,
+                                d_k,
+                                d_v,
+                                scale,
+                                is_causal,
+                            )
+                        } else {
+                            let incoming = narrow_f64_to_f32(grad_outputs[0]);
+                            ft_kernel_cpu::sdpa_backward_f32(
+                                borrowed[0].0,
+                                borrowed[1].0,
+                                borrowed[2].0,
+                                &incoming,
+                                batch,
+                                seq_q,
+                                seq_k,
+                                d_k,
+                                d_v,
+                                scale,
+                                is_causal,
+                            )
+                        };
+                        Ok(vec![
+                            Some(widen_f32_to_f64(&dq)),
+                            Some(widen_f32_to_f64(&dk)),
+                            Some(widen_f32_to_f64(&dv)),
+                        ])
+                    },
+                    move |ctx, grad_outputs, inputs, tape| {
+                        Self::sdpa_create_graph_gradients(
+                            ctx,
+                            grad_outputs,
+                            inputs,
+                            tape,
+                            f64::from(scale),
+                            is_causal,
+                            None,
+                            mode,
+                        )
+                    },
+                );
+        }
+
+        let forward_mask = mask.clone();
+        let backward_mask = mask.clone();
+        self.tensor_tape
+            .apply_function_with_create_graph_borrowed_inputs(
+                &inputs,
+                move |_ctx, borrowed| {
+                    let output = if let Some((values, stride)) = &forward_mask {
+                        ft_kernel_cpu::sdpa_forward_masked_f64(
+                            borrowed[0].0,
+                            borrowed[1].0,
+                            borrowed[2].0,
+                            batch,
+                            seq_q,
+                            seq_k,
+                            d_k,
+                            d_v,
+                            scale,
+                            values,
+                            *stride,
+                        )
+                    } else {
+                        ft_kernel_cpu::sdpa_forward_f64(
+                            borrowed[0].0,
+                            borrowed[1].0,
+                            borrowed[2].0,
+                            batch,
+                            seq_q,
+                            seq_k,
+                            d_k,
+                            d_v,
+                            scale,
+                            is_causal,
+                        )
+                    };
+                    Ok((output, output_shape))
+                },
+                move |_ctx, grad_outputs, borrowed| {
+                    let (dq, dk, dv) = if let Some((values, stride)) = &backward_mask {
+                        ft_kernel_cpu::sdpa_backward_masked_f64(
+                            borrowed[0].0,
+                            borrowed[1].0,
+                            borrowed[2].0,
+                            grad_outputs[0],
+                            batch,
+                            seq_q,
+                            seq_k,
+                            d_k,
+                            d_v,
+                            scale,
+                            values,
+                            *stride,
+                        )
+                    } else {
+                        ft_kernel_cpu::sdpa_backward_f64(
+                            borrowed[0].0,
+                            borrowed[1].0,
+                            borrowed[2].0,
+                            grad_outputs[0],
+                            batch,
+                            seq_q,
+                            seq_k,
+                            d_k,
+                            d_v,
+                            scale,
+                            is_causal,
+                        )
+                    };
+                    Ok(vec![Some(dq), Some(dk), Some(dv)])
+                },
+                move |ctx, grad_outputs, inputs, tape| {
+                    Self::sdpa_create_graph_gradients(
+                        ctx,
+                        grad_outputs,
+                        inputs,
+                        tape,
+                        scale,
+                        is_causal,
+                        mask.as_ref().map(|(values, stride)| (values.as_slice(), *stride)),
+                        mode,
+                    )
+                },
+            )
+    }
+
+    /// Recompute attention probabilities on the tape for higher derivatives.
+    /// The gradient graph uses F64, including for F32 forward storage, and
+    /// remains connected to Q, K, V and the incoming cotangent.
+    fn sdpa_create_graph_gradients(
+        ctx: &FunctionCtx,
+        grad_outputs: &[TensorNodeId],
+        inputs: &[TensorNodeId],
+        tape: &mut ft_autograd::TensorTape,
+        scale: f64,
+        is_causal: bool,
+        mask: Option<(&[f64], usize)>,
+        mode: ExecutionMode,
+    ) -> Result<Vec<Option<TensorNodeId>>, AutogradError> {
+        let query_shape = tape.tensor(inputs[0])?.meta().shape().to_vec();
+        let key_shape = tape.tensor(inputs[1])?.meta().shape().to_vec();
+        let value_shape = tape.tensor(inputs[2])?.meta().shape().to_vec();
+        let device = tape.tensor(inputs[0])?.meta().device();
+        let ndim = query_shape.len();
+        let batch: usize = query_shape[..ndim - 2].iter().product();
+        let seq_q = query_shape[ndim - 2];
+        let seq_k = key_shape[ndim - 2];
+        let d_k = query_shape[ndim - 1];
+        let d_v = value_shape[ndim - 1];
+        let score_shape = vec![batch, seq_q, seq_k];
+
+        let query = tape.to_f64(inputs[0])?;
+        let key = tape.to_f64(inputs[1])?;
+        let value = tape.to_f64(inputs[2])?;
+        let incoming = tape.to_f64(grad_outputs[0])?;
+        let query = tape.reshape(query, vec![batch, seq_q, d_k])?;
+        let key = tape.reshape(key, vec![batch, seq_k, d_k])?;
+        let value = tape.reshape(value, vec![batch, seq_k, d_v])?;
+        let incoming = tape.reshape(incoming, vec![batch, seq_q, d_v])?;
+        let key_t = tape.transpose(key, 1, 2)?;
+        let (scores, _) = tape.bmm(query, key_t, mode)?;
+        let (mut scores, _) = tape.mul_scalar(scores, scale)?;
+
+        if is_causal || mask.is_some() {
+            let mut values = vec![0.0; batch * seq_q * seq_k];
+            for b in 0..batch {
+                for q in 0..seq_q {
+                    for k in 0..seq_k {
+                        values[(b * seq_q + q) * seq_k + k] = if is_causal && k > q {
+                            f64::NEG_INFINITY
+                        } else if let Some((mask, stride)) = mask {
+                            mask[b * stride + q * seq_k + k]
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+            }
+            let mask = tape.leaf_tensor(
+                DenseTensor::from_contiguous_values(values, score_shape.clone(), device)?,
+                false,
+            );
+            scores = tape.add(scores, mask, mode)?.0;
+        }
+
+        // As in the public math path, sanitize completely masked rows BEFORE
+        // softmax. Zeroing a NaN probability afterwards is insufficient for
+        // repeated derivatives, since zero upstream values can meet saved NaNs.
+        let mut masked_rows = vec![0.0; batch * seq_q * seq_k];
+        for (row, values) in tape.values(scores)?.chunks_exact(seq_k).enumerate() {
+            if values.iter().all(|&value| value == f64::NEG_INFINITY) {
+                masked_rows[row * seq_k..(row + 1) * seq_k].fill(1.0);
+            }
+        }
+        let probabilities = if masked_rows.contains(&1.0) {
+            let masked_rows = tape.leaf_tensor(
+                DenseTensor::from_contiguous_values(masked_rows, score_shape.clone(), device)?,
+                false,
+            );
+            let zeros = tape.leaf_tensor(
+                DenseTensor::from_contiguous_values(
+                    vec![0.0; batch * seq_q * seq_k],
+                    score_shape.clone(),
+                    device,
+                )?,
+                false,
+            );
+            let safe_scores = tape.tensor_where(masked_rows, zeros, scores)?;
+            let probabilities = tape.softmax(safe_scores, 2, mode)?.0;
+            tape.tensor_where(masked_rows, zeros, probabilities)?
+        } else {
+            tape.softmax(scores, 2, mode)?.0
+        };
+
+        let value_t = tape.transpose(value, 1, 2)?;
+        let (d_probabilities, _) = tape.bmm(incoming, value_t, mode)?;
+        let (weighted, _) = tape.mul(d_probabilities, probabilities, mode)?;
+        let (row_sum, _) = tape.sum_dim(weighted, 2, mode)?;
+        let row_sum = tape.reshape(row_sum, vec![batch, seq_q, 1])?;
+        let row_sum = tape.expand(row_sum, score_shape)?;
+        let (centered, _) = tape.sub(d_probabilities, row_sum, mode)?;
+        let (d_scores, _) = tape.mul(probabilities, centered, mode)?;
+        let (d_scores, _) = tape.mul_scalar(d_scores, scale)?;
+        let (d_query, _) = tape.bmm(d_scores, key, mode)?;
+        let d_scores_t = tape.transpose(d_scores, 1, 2)?;
+        let (d_key, _) = tape.bmm(d_scores_t, query, mode)?;
+        let probabilities_t = tape.transpose(probabilities, 1, 2)?;
+        let (d_value, _) = tape.bmm(probabilities_t, incoming, mode)?;
+
+        let mut gradients = Vec::with_capacity(3);
+        for (index, (gradient, shape)) in [
+            (d_query, query_shape),
+            (d_key, key_shape),
+            (d_value, value_shape),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            gradients.push(if ctx.needs_input_grad()[index] {
+                Some(tape.reshape(gradient, shape)?)
+            } else {
+                None
+            });
+        }
+        Ok(gradients)
     }
 
     /// SDPA uses a safe softmax: a row consisting entirely of -inf contributes
@@ -8612,45 +8915,12 @@ impl FrankenTorchSession {
                         && d_k_dim > 0
                         && d_v > 0
                     {
-                        let mask_fwd = self.tensor_values(mask_id)?;
-                        let mask_bwd = mask_fwd.clone();
-                        let qsh = q_shape.clone();
-                        // Borrowed-inputs autograd (mirror of the tensor_* masked grad path):
-                        // sdpa_backward_masked_f64 re-reads q/k/v from the live leaves instead of
-                        // cloning all three into the ctx each step. Mask is captured by value into
-                        // both closures (small [seq,seq], constant — no grad). frankentorch-3jmy3.
-                        return self.tensor_apply_function_f64_borrowed_inputs(
-                            &[query, key, value],
-                            move |_ctx, ins| {
-                                let (qv, _) = ins[0];
-                                let (kv, _) = ins[1];
-                                let (vv, _) = ins[2];
-                                let out = ft_kernel_cpu::sdpa_forward_masked_f64(
-                                    qv, kv, vv, q_bh, seq_q, seq_k, d_k_dim, d_v, scale, &mask_fwd,
-                                    mbs,
-                                );
-                                let mut osh = qsh.clone();
-                                osh[nd - 1] = d_v;
-                                Ok((out, osh))
-                            },
-                            move |_ctx, grad_outputs, borrowed| {
-                                let dout = grad_outputs[0];
-                                let (dq, dk, dv) = ft_kernel_cpu::sdpa_backward_masked_f64(
-                                    borrowed[0].0,
-                                    borrowed[1].0,
-                                    borrowed[2].0,
-                                    dout,
-                                    q_bh,
-                                    seq_q,
-                                    seq_k,
-                                    d_k_dim,
-                                    d_v,
-                                    scale,
-                                    &mask_bwd,
-                                    mbs,
-                                );
-                                Ok(vec![Some(dq), Some(dk), Some(dv)])
-                            },
+                        let mask = self.tensor_values(mask_id)?;
+                        return self.sdpa_fused_training(
+                            [query, key, value],
+                            scale,
+                            false,
+                            Some((mask, mbs)),
                         );
                     }
                 }
@@ -8694,43 +8964,11 @@ impl FrankenTorchSession {
                     && d_k_dim > 0
                     && d_v > 0
                 {
-                    let causal = is_causal;
-                    let qsh = q_shape.clone();
-                    // Borrowed-inputs autograd (mirror of the tensor_scaled_dot_product_attention
-                    // entry, frankentorch-3jmy3): sdpa_backward_f64 re-reads q/k/v from the live
-                    // leaves instead of cloning all three large tensors into the ctx each step.
-                    // The backward recomputes the attention internally, so nothing derived needs
-                    // saving. Drops 3 full-size clones per training step on the dominant op.
-                    return self.tensor_apply_function_f64_borrowed_inputs(
-                        &[query, key, value],
-                        move |_ctx, ins| {
-                            let (qv, _) = ins[0];
-                            let (kv, _) = ins[1];
-                            let (vv, _) = ins[2];
-                            let out = ft_kernel_cpu::sdpa_forward_f64(
-                                qv, kv, vv, q_bh, seq_q, seq_k, d_k_dim, d_v, scale, causal,
-                            );
-                            let mut osh = qsh.clone();
-                            osh[nd - 1] = d_v;
-                            Ok((out, osh))
-                        },
-                        move |_ctx, grad_outputs, borrowed| {
-                            let dout = grad_outputs[0];
-                            let (dq, dk, dv) = ft_kernel_cpu::sdpa_backward_f64(
-                                borrowed[0].0,
-                                borrowed[1].0,
-                                borrowed[2].0,
-                                dout,
-                                q_bh,
-                                seq_q,
-                                seq_k,
-                                d_k_dim,
-                                d_v,
-                                scale,
-                                causal,
-                            );
-                            Ok(vec![Some(dq), Some(dk), Some(dv)])
-                        },
+                    return self.sdpa_fused_training(
+                        [query, key, value],
+                        scale,
+                        is_causal,
+                        None,
                     );
                 }
             }
@@ -8769,58 +9007,11 @@ impl FrankenTorchSession {
                     && d_k_dim > 0
                     && d_v > 0
                 {
-                    let causal = is_causal;
-                    let qsh = q_shape.clone();
-                    let scale_f = scale as f32;
-                    return self.tensor_apply_function_f32_output_borrowed_inputs(
-                        &[query, key, value],
-                        move |_ctx, ins| {
-                            let (qv, _) = ins[0];
-                            let (kv, _) = ins[1];
-                            let (vv, _) = ins[2];
-                            let out = ft_kernel_cpu::sdpa_forward_f32(
-                                qv, kv, vv, q_bh, seq_q, seq_k, d_k_dim, d_v, scale_f, causal,
-                            );
-                            let mut osh = qsh.clone();
-                            osh[nd - 1] = d_v;
-                            Ok((out, osh))
-                        },
-                        move |_ctx, grad_outputs, borrowed| {
-                            let (dq, dk, dv) = if Self::is_exact_all_ones_f64(grad_outputs[0]) {
-                                ft_kernel_cpu::sdpa_backward_f32_unit_dout(
-                                    borrowed[0].0,
-                                    borrowed[1].0,
-                                    borrowed[2].0,
-                                    q_bh,
-                                    seq_q,
-                                    seq_k,
-                                    d_k_dim,
-                                    d_v,
-                                    scale_f,
-                                    causal,
-                                )
-                            } else {
-                                let dout: Vec<f32> = narrow_f64_to_f32(grad_outputs[0]);
-                                ft_kernel_cpu::sdpa_backward_f32(
-                                    borrowed[0].0,
-                                    borrowed[1].0,
-                                    borrowed[2].0,
-                                    &dout,
-                                    q_bh,
-                                    seq_q,
-                                    seq_k,
-                                    d_k_dim,
-                                    d_v,
-                                    scale_f,
-                                    causal,
-                                )
-                            };
-                            Ok(vec![
-                                Some(widen_f32_to_f64(&dq)),
-                                Some(widen_f32_to_f64(&dk)),
-                                Some(widen_f32_to_f64(&dv)),
-                            ])
-                        },
+                    return self.sdpa_fused_training(
+                        [query, key, value],
+                        scale,
+                        is_causal,
+                        None,
                     );
                 }
             }
@@ -31604,41 +31795,12 @@ impl FrankenTorchSession {
                         && d_k_dim > 0
                         && d_v > 0
                     {
-                        let mask_fwd = self.tensor_values(mask_id)?;
-                        let mask_bwd = mask_fwd.clone();
-                        let (sc, qsh) = (scale_factor, query_shape.clone());
-                        return self.tensor_apply_function_f64_borrowed_inputs(
-                            &[query, key, value],
-                            move |_ctx, ins| {
-                                let (qv, _) = ins[0];
-                                let (kv, _) = ins[1];
-                                let (vv, _) = ins[2];
-                                let out = ft_kernel_cpu::sdpa_forward_masked_f64(
-                                    qv, kv, vv, q_bh, seq_q, seq_k, d_k_dim, d_v, sc, &mask_fwd,
-                                    mbs,
-                                );
-                                let mut osh = qsh.clone();
-                                osh[nd - 1] = d_v;
-                                Ok((out, osh))
-                            },
-                            move |_ctx, grad_outputs, borrowed| {
-                                let dout = grad_outputs[0];
-                                let (dq, dk, dv) = ft_kernel_cpu::sdpa_backward_masked_f64(
-                                    borrowed[0].0,
-                                    borrowed[1].0,
-                                    borrowed[2].0,
-                                    dout,
-                                    q_bh,
-                                    seq_q,
-                                    seq_k,
-                                    d_k_dim,
-                                    d_v,
-                                    sc,
-                                    &mask_bwd,
-                                    mbs,
-                                );
-                                Ok(vec![Some(dq), Some(dk), Some(dv)])
-                            },
+                        let mask = self.tensor_values(mask_id)?;
+                        return self.sdpa_fused_training(
+                            [query, key, value],
+                            scale_factor,
+                            false,
+                            Some((mask, mbs)),
                         );
                     }
                 }
@@ -31676,44 +31838,11 @@ impl FrankenTorchSession {
                     && d_k_dim > 0
                     && d_v > 0
                 {
-                    let (sc, causal) = (scale_factor, is_causal);
-                    let qsh = query_shape.clone();
-                    // Borrowed-inputs autograd: sdpa_backward re-reads q/k/v from the
-                    // live leaves instead of cloning all three large tensors into the
-                    // ctx each call. Attention is the dominant transformer op, so this
-                    // drops three full-size clones per call (gmuml/hot-path). The
-                    // backward recomputes the attention internally, so nothing derived
-                    // needs saving. frankentorch-3jmy3.
-                    return self.tensor_apply_function_f64_borrowed_inputs(
-                        &[query, key, value],
-                        move |_ctx, ins| {
-                            let (qv, _) = ins[0];
-                            let (kv, _) = ins[1];
-                            let (vv, _) = ins[2];
-                            let out = ft_kernel_cpu::sdpa_forward_f64(
-                                qv, kv, vv, q_bh, seq_q, seq_k, d_k_dim, d_v, sc, causal,
-                            );
-                            let mut osh = qsh.clone();
-                            osh[nd - 1] = d_v;
-                            Ok((out, osh))
-                        },
-                        move |_ctx, grad_outputs, borrowed| {
-                            let dout = grad_outputs[0];
-                            let (dq, dk, dv) = ft_kernel_cpu::sdpa_backward_f64(
-                                borrowed[0].0,
-                                borrowed[1].0,
-                                borrowed[2].0,
-                                dout,
-                                q_bh,
-                                seq_q,
-                                seq_k,
-                                d_k_dim,
-                                d_v,
-                                sc,
-                                causal,
-                            );
-                            Ok(vec![Some(dq), Some(dk), Some(dv)])
-                        },
+                    return self.sdpa_fused_training(
+                        [query, key, value],
+                        scale_factor,
+                        is_causal,
+                        None,
                     );
                 }
             }
@@ -31750,58 +31879,11 @@ impl FrankenTorchSession {
                     && d_k_dim > 0
                     && d_v > 0
                 {
-                    let causal = is_causal;
-                    let qsh = query_shape.clone();
-                    let scale_f = scale_factor as f32;
-                    return self.tensor_apply_function_f32_output_borrowed_inputs(
-                        &[query, key, value],
-                        move |_ctx, ins| {
-                            let (qv, _) = ins[0];
-                            let (kv, _) = ins[1];
-                            let (vv, _) = ins[2];
-                            let out = ft_kernel_cpu::sdpa_forward_f32(
-                                qv, kv, vv, q_bh, seq_q, seq_k, d_k_dim, d_v, scale_f, causal,
-                            );
-                            let mut osh = qsh.clone();
-                            osh[nd - 1] = d_v;
-                            Ok((out, osh))
-                        },
-                        move |_ctx, grad_outputs, borrowed| {
-                            let (dq, dk, dv) = if Self::is_exact_all_ones_f64(grad_outputs[0]) {
-                                ft_kernel_cpu::sdpa_backward_f32_unit_dout(
-                                    borrowed[0].0,
-                                    borrowed[1].0,
-                                    borrowed[2].0,
-                                    q_bh,
-                                    seq_q,
-                                    seq_k,
-                                    d_k_dim,
-                                    d_v,
-                                    scale_f,
-                                    causal,
-                                )
-                            } else {
-                                let dout: Vec<f32> = narrow_f64_to_f32(grad_outputs[0]);
-                                ft_kernel_cpu::sdpa_backward_f32(
-                                    borrowed[0].0,
-                                    borrowed[1].0,
-                                    borrowed[2].0,
-                                    &dout,
-                                    q_bh,
-                                    seq_q,
-                                    seq_k,
-                                    d_k_dim,
-                                    d_v,
-                                    scale_f,
-                                    causal,
-                                )
-                            };
-                            Ok(vec![
-                                Some(widen_f32_to_f64(&dq)),
-                                Some(widen_f32_to_f64(&dk)),
-                                Some(widen_f32_to_f64(&dv)),
-                            ])
-                        },
+                    return self.sdpa_fused_training(
+                        [query, key, value],
+                        scale_factor,
+                        is_causal,
+                        None,
                     );
                 }
             }
