@@ -7842,30 +7842,39 @@ impl FrankenTorchSession {
         Ok(out)
     }
 
+    /// Extend a real bilinear product to complex tensors while keeping both
+    /// components of each operand on the backward graph.
+    fn complex_bilinear_product<F>(
+        &mut self,
+        lhs: TensorNodeId,
+        rhs: TensorNodeId,
+        product: F,
+    ) -> Result<TensorNodeId, AutogradError>
+    where
+        F: Fn(&mut Self, TensorNodeId, TensorNodeId) -> Result<TensorNodeId, AutogradError>,
+    {
+        self.with_autocast_disabled(|session| {
+            let ar = session.tensor_real(lhs)?;
+            let ai = session.tensor_imag(lhs)?;
+            let br = session.tensor_real(rhs)?;
+            let bi = session.tensor_imag(rhs)?;
+            let arbr = product(session, ar, br)?;
+            let aibi = product(session, ai, bi)?;
+            let cr = session.tensor_sub(arbr, aibi)?;
+            let arbi = product(session, ar, bi)?;
+            let aibr = product(session, ai, br)?;
+            let ci = session.tensor_add(arbi, aibr)?;
+            session.tensor_complex(cr, ci)
+        })
+    }
+
     pub fn tensor_matmul(
         &mut self,
         lhs: TensorNodeId,
         rhs: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
         if self.complex_grad_pair(lhs, rhs)? {
-            // Complex matmul: (Ar+iAi)@(Br+iBi) = (Ar@Br − Ai@Bi) + i(Ar@Bi + Ai@Br).
-            // Composed from the differentiable real tensor_matmul (which handles all
-            // torch shape-polymorphism) + real/imag/complex bridge, so the gradient
-            // flows correctly (the real-elementwise tape matmul backward reads only
-            // the real part and is silently wrong for complex). frankentorch-0pbll.
-            return self.with_autocast_disabled(|session| {
-                let ar = session.tensor_real(lhs)?;
-                let ai = session.tensor_imag(lhs)?;
-                let br = session.tensor_real(rhs)?;
-                let bi = session.tensor_imag(rhs)?;
-                let arbr = session.tensor_matmul(ar, br)?;
-                let aibi = session.tensor_matmul(ai, bi)?;
-                let cr = session.tensor_sub(arbr, aibi)?;
-                let arbi = session.tensor_matmul(ar, bi)?;
-                let aibr = session.tensor_matmul(ai, br)?;
-                let ci = session.tensor_add(arbi, aibr)?;
-                session.tensor_complex(cr, ci)
-            });
+            return self.complex_bilinear_product(lhs, rhs, Self::tensor_matmul);
         }
         let lhs = self.maybe_autocast(lhs)?;
         let rhs = self.maybe_autocast(rhs)?;
@@ -8036,6 +8045,9 @@ impl FrankenTorchSession {
         lhs: TensorNodeId,
         rhs: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
+        if self.complex_grad_pair(lhs, rhs)? {
+            return self.complex_bilinear_product(lhs, rhs, Self::tensor_dot);
+        }
         let (out, event) = self.tensor_tape.dot(lhs, rhs, self.mode())?;
         self.record_tensor_operation(&event);
         Ok(out)
@@ -8044,9 +8056,7 @@ impl FrankenTorchSession {
     /// Vector dot product of two 1D tensors.
     ///
     /// Equivalent to `torch.vdot(input, other)`. Both inputs must be 1D
-    /// with the same number of elements. For complex tensors this would
-    /// conjugate the first argument, but for real tensors it is
-    /// equivalent to `tensor_dot`.
+    /// with the same number of elements. Complex inputs conjugate the first argument.
     pub fn tensor_vdot(
         &mut self,
         input: TensorNodeId,
@@ -8077,6 +8087,10 @@ impl FrankenTorchSession {
             )));
         }
 
+        if self.complex_grad_pair(input, other)? {
+            let conjugated = self.tensor_conj(input)?;
+            return self.tensor_dot(conjugated, other);
+        }
         self.tensor_dot(input, other)
     }
 
@@ -8085,6 +8099,9 @@ impl FrankenTorchSession {
         lhs: TensorNodeId,
         rhs: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
+        if self.complex_grad_pair(lhs, rhs)? {
+            return self.complex_bilinear_product(lhs, rhs, Self::tensor_outer);
+        }
         let (out, event) = self.tensor_tape.outer(lhs, rhs, self.mode())?;
         self.record_tensor_operation(&event);
         Ok(out)
@@ -8104,6 +8121,9 @@ impl FrankenTorchSession {
         lhs: TensorNodeId,
         rhs: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
+        if self.complex_grad_pair(lhs, rhs)? {
+            return self.complex_bilinear_product(lhs, rhs, Self::tensor_bmm);
+        }
         let lhs = self.maybe_autocast(lhs)?;
         let rhs = self.maybe_autocast(rhs)?;
         let (out, event) = self.tensor_tape.bmm(lhs, rhs, self.mode())?;

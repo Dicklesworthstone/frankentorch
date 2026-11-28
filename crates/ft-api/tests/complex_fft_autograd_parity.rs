@@ -2318,6 +2318,53 @@ fn phase_values(session: &FrankenTorchSession, tensor: TensorNodeId) -> Vec<f64>
 }
 
 #[test]
+fn complex_contractions_preserve_values_and_both_cartesian_gradients() {
+    // The cotangent selects the diagonal products with loss 2 * Re - 3 * Im.
+    // Vdot conjugates the first vector, changing both operand gradients.
+    for dtype in [DType::Complex64, DType::Complex128] {
+        for op in ["dot", "vdot", "outer", "bmm"] {
+            let mut session = s();
+            let (a_shape, b_shape): (&[usize], &[usize]) = if op == "bmm" {
+                (&[1, 1, 2], &[1, 2, 1])
+            } else {
+                (&[2], &[2])
+            };
+            let a = phase_input(&mut session, dtype, &[(1., 2.), (-3., 1.)], a_shape, true);
+            let b = phase_input(&mut session, dtype, &[(2., -1.), (4., 3.)], b_shape, true);
+            let out = match op {
+                "dot" => session.tensor_dot(a, b),
+                "vdot" => session.tensor_vdot(a, b),
+                "outer" => session.tensor_outer(a, b),
+                _ => session.tensor_bmm(a, b),
+            }
+            .unwrap();
+            let expected: &[f64] = match op {
+                "vdot" => &[-9., -18.],
+                "outer" => &[4., 3., -2., 11., -5., 5., -15., -5.],
+                _ => &[-11., -2.],
+            };
+            assert_eq!(session.tensor_dtype(out).unwrap(), dtype);
+            assert_close(op, &phase_values(&session, out), expected);
+            let seed = if op == "outer" {
+                vec![2., -3., 0., 0., 0., 0., 2., -3.]
+            } else {
+                vec![2., -3.]
+            };
+            let grads = session
+                .tensor_autograd_grad(&[out], &[a, b], Some(&[seed]), false, false)
+                .unwrap();
+            let (da, db) = if op == "vdot" {
+                ([7., 4., -1., 18.], [8., 1., -3., 11.])
+            } else {
+                ([7., -4., -1., -18.], [-4., -7., -9., 7.])
+            };
+            assert_close(op, grads[0].as_ref().unwrap(), &da);
+            assert_close(op, grads[1].as_ref().unwrap(), &db);
+        }
+    }
+}
+
+#[test]
 fn complex_phase_values_and_weighted_gradients_match_independent_goldens() {
     // Analytic Cartesian Jacobians evaluated independently of the bridge's
     // conjugate-Wirtinger implementation. The axes and origin cover both masks.
