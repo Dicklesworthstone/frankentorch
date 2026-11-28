@@ -954,6 +954,7 @@ fn preflight_optimizer_updates(
     params: &[TensorNodeId],
     buffers: &[(&[Option<Vec<f64>>], &'static str)],
     step_counts: Option<(&[u64], &'static str)>,
+    sparse_error: Option<&'static str>,
 ) -> Result<(), AutogradError> {
     for &(buffer, _) in buffers {
         ensure_state_len(
@@ -973,6 +974,11 @@ fn preflight_optimizer_updates(
         let Some(grad_len) = session.tensor_accumulated_gradient_len(param)? else {
             continue;
         };
+        if let Some(reason) = sparse_error
+            && session.tensor_accumulated_sparse_gradient(param)?.is_some()
+        {
+            return Err(optimizer_state_error(reason));
+        }
         if !matches!(
             session.tensor_dtype(param)?,
             ft_core::DType::F32 | ft_core::DType::F64
@@ -1004,6 +1010,7 @@ fn preflight_adaptive_updates(
     first: &[Option<Vec<f64>>],
     second: &[Option<Vec<f64>>],
     overflow_reason: &'static str,
+    sparse_error: Option<&'static str>,
 ) -> Result<Vec<Option<(usize, u64)>>, AutogradError> {
     preflight_optimizer_updates(
         session,
@@ -1013,6 +1020,7 @@ fn preflight_adaptive_updates(
             (second, "adaptive optimizer moment state length mismatch"),
         ],
         Some((step_counts, overflow_reason)),
+        sparse_error,
     )?;
     params
         .iter()
@@ -1466,6 +1474,8 @@ impl Optimizer for SGD {
                 "sgd optimizer state length mismatch with gradient length",
             )],
             None,
+            (self.weight_decay != 0.0)
+                .then_some("sgd weight decay is incompatible with sparse gradients"),
         )?;
         for (i, &param) in self.params.iter().enumerate() {
             let grad_len = match session.tensor_accumulated_gradient_len(param)? {
@@ -1785,6 +1795,7 @@ impl Optimizer for Adam {
                 ),
             ],
             Some((&self.step_counts, "adam step counter overflow")),
+            Some("adam does not support sparse gradients"),
         )?;
 
         for (i, &param) in self.params.iter().enumerate() {
@@ -2159,6 +2170,7 @@ impl Optimizer for AdamW {
                 ),
             ],
             Some((&self.step_counts, "adamw step counter overflow")),
+            Some("adamw does not support sparse gradients"),
         )?;
 
         for (i, &param) in self.params.iter().enumerate() {
@@ -2598,6 +2610,7 @@ impl Optimizer for RMSprop {
                 ),
             ],
             Some((&self.step_counts, "rmsprop step counter overflow")),
+            Some("rmsprop does not support sparse gradients"),
         )?;
 
         // Fused parallel fast path for the DEFAULT config (centered=false,
@@ -2958,6 +2971,8 @@ impl Optimizer for Adagrad {
                 "adagrad sum_sq state length mismatch with gradient length",
             )],
             Some((&self.step_counts, "adagrad step counter overflow")),
+            (self.weight_decay != 0.0)
+                .then_some("adagrad weight decay is incompatible with sparse gradients"),
         )?;
 
         for (i, &param) in self.params.iter().enumerate() {
@@ -3264,6 +3279,7 @@ impl Optimizer for RAdam {
                 ),
             ],
             Some((&self.step_counts, "radam step counter overflow")),
+            Some("radam does not support sparse gradients"),
         )?;
 
         // Maximum length of the approximated SMA
@@ -6706,49 +6722,15 @@ impl Optimizer for Adamax {
         _report: &TensorBackwardReport,
     ) -> Result<(), AutogradError> {
         self.validate_hyperparams()?;
-        for count in [self.step_counts.len(), self.m.len(), self.u.len()] {
-            ensure_state_len(
-                self.params.len(),
-                count,
-                "adamax state parameter count mismatch",
-            )?;
-        }
-        // Check every active clock before updating any parameter. A restored
-        // counter can legitimately reach u64::MAX; only a subsequent gradient
-        // step overflows, and that error must not partially apply this batch.
-        let mut updates = Vec::with_capacity(self.params.len());
-        for (i, &param) in self.params.iter().enumerate() {
-            let Some(grad_len) = session.tensor_accumulated_gradient_len(param)? else {
-                updates.push(None);
-                continue;
-            };
-            if !matches!(
-                session.tensor_dtype(param)?,
-                ft_core::DType::F32 | ft_core::DType::F64
-            ) {
-                return Err(optimizer_state_error(
-                    "adamax requires F32 or F64 parameters",
-                ));
-            }
-            ensure_grad_len_matches_param(param, session.tensor_values_len(param)?, grad_len)?;
-            if let Some(first) = &self.m[i] {
-                ensure_state_len(
-                    grad_len,
-                    first.len(),
-                    "adamax first-moment state length mismatch",
-                )?;
-            }
-            if let Some(infinity) = &self.u[i] {
-                ensure_state_len(
-                    grad_len,
-                    infinity.len(),
-                    "adamax infinity-norm state length mismatch",
-                )?;
-            }
-            let next_step =
-                checked_next_step_count(self.step_counts[i], "adamax step counter overflow")?;
-            updates.push(Some((grad_len, next_step)));
-        }
+        let updates = preflight_adaptive_updates(
+            session,
+            &self.params,
+            &self.step_counts,
+            &self.m,
+            &self.u,
+            "adamax step counter overflow",
+            Some("adamax does not support sparse gradients"),
+        )?;
         for (i, &param) in self.params.iter().enumerate() {
             let Some((grad_len, t)) = updates[i] else {
                 continue;
@@ -6996,6 +6978,7 @@ impl Optimizer for Adadelta {
                 (&self.acc_delta, "adadelta acc_delta state length mismatch"),
             ],
             None,
+            Some("adadelta does not support sparse gradients"),
         )?;
 
         for (i, &param) in self.params.iter().enumerate() {
@@ -7324,6 +7307,7 @@ impl Optimizer for NAdam {
             &self.m,
             &self.v,
             "nadam step counter overflow",
+            Some("nadam does not support sparse gradients"),
         )?;
         for (i, &param) in self.params.iter().enumerate() {
             let Some((grad_len, t)) = updates[i] else {
@@ -7896,6 +7880,7 @@ impl Optimizer for Rprop {
                 (&self.prev_grad, "rprop prev_grad state length mismatch"),
             ],
             None,
+            Some("rprop does not support sparse gradients"),
         )?;
 
         for (i, &param) in self.params.iter().enumerate() {
@@ -8216,6 +8201,7 @@ impl Optimizer for SparseAdam {
             &self.m,
             &self.v,
             "sparse_adam step counter overflow",
+            None,
         )?;
         for (i, update) in updates.into_iter().enumerate() {
             let Some((grad_len, t)) = update else {
@@ -19590,6 +19576,80 @@ mod tests {
         .unwrap();
         let weighted = session.tensor_mul(selected, weights).unwrap();
         session.tensor_sum(weighted).unwrap()
+    }
+
+    #[test]
+    fn incompatible_sparse_gradients_leave_weights_and_optimizer_state_intact() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            type MakeOptimizer = fn(Vec<TensorNodeId>) -> Box<dyn Optimizer>;
+            let optimizers: [MakeOptimizer; 10] = [
+                |p| Box::new(Adam::new(p, 0.1)),
+                |p| Box::new(AdamW::new(p, 0.1)),
+                |p| Box::new(Adamax::new(p, 0.1)),
+                |p| Box::new(NAdam::new(p, 0.1)),
+                |p| Box::new(RAdam::new(p, 0.1)),
+                |p| Box::new(Adadelta::new(p, 0.1)),
+                |p| Box::new(Rprop::new(p, 0.1)),
+                |p| Box::new(RMSprop::new(p, 0.1)),
+                |p| Box::new(Adagrad::new(p, 0.1).weight_decay(0.2)),
+                |p| Box::new(SGD::new(p, 0.1).weight_decay(0.2)),
+            ];
+            for build in optimizers {
+                let mut session = FrankenTorchSession::new(mode);
+                let a = session.tensor_variable(vec![1.0], vec![1], true).unwrap();
+                let b = session
+                    .tensor_variable(vec![2.0; 3], vec![3, 1], true)
+                    .unwrap();
+                let mut optimizer = build(vec![a, b]);
+                let report = session.tensor_backward(a).unwrap();
+                optimizer.step(&mut session, &report).unwrap();
+
+                // Only persistent accumulated gradients carry this row's sparse
+                // support. The report handed to step predates its backward pass.
+                let loss = sparse_optimizer_weighted_loss(&mut session, b, &[1.0], &[0.0]);
+                session.tensor_backward(loss).unwrap();
+                session
+                    .tensor_set_accumulated_gradient(a, vec![2.0])
+                    .unwrap();
+                let state = optimizer.state_dict(&session).unwrap();
+                let weights = [a, b].map(|p| session.tensor_values(p).unwrap());
+                let error = optimizer.step(&mut session, &report).unwrap_err();
+                assert!(error.to_string().contains("sparse gradients"), "{error}");
+                assert_eq!(optimizer.state_dict(&session).unwrap(), state);
+                assert_eq!([a, b].map(|p| session.tensor_values(p).unwrap()), weights);
+                assert_eq!(session.tensor_grad(a).unwrap(), Some(vec![2.0]));
+                assert_eq!(
+                    session
+                        .tensor_accumulated_sparse_gradient(b)
+                        .unwrap()
+                        .unwrap()
+                        .indices()
+                        .storage(),
+                    &[1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sgd_and_adagrad_accept_sparse_embedding_gradients_without_weight_decay() {
+        for adagrad in [false, true] {
+            let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+            let p = session
+                .tensor_variable(vec![3.0; 3], vec![3, 1], true)
+                .unwrap();
+            let mut optimizer: Box<dyn Optimizer> = if adagrad {
+                Box::new(Adagrad::new(vec![p], 0.25).eps(1.0))
+            } else {
+                Box::new(SGD::new(vec![p], 0.25))
+            };
+            let loss = sparse_optimizer_weighted_loss(&mut session, p, &[1.0, 1.0], &[1.0, -3.0]);
+            let report = session.tensor_backward(loss).unwrap();
+            assert!(report.is_sparse_gradient(p));
+            optimizer.step(&mut session, &report).unwrap();
+            let middle = if adagrad { 3.0 + 0.5 / 3.0 } else { 3.5 };
+            assert_eq!(session.tensor_values(p).unwrap(), vec![3.0, middle, 3.0]);
+        }
     }
 
     #[test]
