@@ -4360,8 +4360,8 @@ pub struct TensorTape {
     /// callbacks may opt in for selected saved values whose mutation must fail
     /// instead of silently using a captured snapshot.
     custom_function_input_versions: BTreeMap<usize, Vec<(TensorNodeId, u64)>>,
-    /// Versions needed by native Mul/Div/MatMul derivatives, keyed by output node.
-    native_binary_input_versions: BTreeMap<usize, Vec<(TensorNodeId, u64)>>,
+    /// Versions of values needed by native derivatives, keyed by output node.
+    native_input_versions: BTreeMap<usize, Vec<(TensorNodeId, u64)>>,
     /// Source and materialized-result versions when a transpose was created.
     /// These authorize reading the source directly in the MatMul backward
     /// shortcut; a mismatch uses the saved transposed operand instead.
@@ -4423,7 +4423,7 @@ impl Default for TensorTape {
             grad_enabled: true,
             custom_functions: BTreeMap::new(),
             custom_function_input_versions: BTreeMap::new(),
-            native_binary_input_versions: BTreeMap::new(),
+            native_input_versions: BTreeMap::new(),
             transpose_input_versions: BTreeMap::new(),
             next_custom_function_id: 0,
             retains_grad: BTreeSet::new(),
@@ -4518,8 +4518,7 @@ impl TensorTape {
             .retain(|id, _| live_functions.contains(id));
         self.custom_function_input_versions
             .retain(|id, _| live_functions.contains(id));
-        self.native_binary_input_versions
-            .retain(|&id, _| id < boundary);
+        self.native_input_versions.retain(|&id, _| id < boundary);
         self.transpose_input_versions.retain(|&id, _| id < boundary);
         self.persistent_grads.retain(|&id, _| id < boundary);
         self.persistent_sparse_rows.retain(|&id, _| id < boundary);
@@ -6986,6 +6985,10 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Square { input },
         });
+        if requires_grad {
+            let versions = self.borrowed_input_versions(&[input])?;
+            self.native_input_versions.insert(out.0, versions);
+        }
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -10995,7 +10998,12 @@ impl TensorTape {
                 )));
             }
             let original_shape = meta.shape().to_vec();
-            let tensor = Self::view_reshaped_sharing_storage(&input_node.tensor, new_shape)?;
+            let tensor = if meta.is_contiguous() {
+                Self::view_reshaped_sharing_storage(&input_node.tensor, new_shape)?
+            } else {
+                let compact = input_node.tensor.to_contiguous()?;
+                Self::view_reshaped_sharing_storage(&compact, new_shape)?
+            };
             (input_node.requires_grad, tensor, original_shape)
         };
 
@@ -12705,13 +12713,13 @@ impl TensorTape {
         }
         if !inputs.is_empty() {
             let versions = self.borrowed_input_versions(&inputs)?;
-            self.native_binary_input_versions.insert(output.0, versions);
+            self.native_input_versions.insert(output.0, versions);
         }
         Ok(())
     }
 
-    fn assert_native_binary_versions(&self, reachable: &[bool]) -> Result<(), AutogradError> {
-        for (&output, versions) in &self.native_binary_input_versions {
+    fn assert_native_input_versions(&self, reachable: &[bool]) -> Result<(), AutogradError> {
+        for (&output, versions) in &self.native_input_versions {
             if reachable.get(output).copied().unwrap_or(false) {
                 Self::assert_borrowed_versions(&self.nodes, Some(versions))?;
             }
@@ -12933,7 +12941,7 @@ impl TensorTape {
             .current_reentrant_depth
             .min(options.max_reentrant_depth);
         let reachable = self.compute_reachable(root)?;
-        self.assert_native_binary_versions(&reachable)?;
+        self.assert_native_input_versions(&reachable)?;
         let mut pending = self.compute_dependencies(&reachable)?;
         let dependency_snapshot = pending.clone();
 
@@ -13430,8 +13438,8 @@ impl TensorTape {
                     });
                 }
                 TensorNodeOp::Bmm { lhs, rhs } => {
-                    let lhs_values = self.nodes[lhs.0].tensor.contiguous_values_as_f64()?;
-                    let rhs_values = self.nodes[rhs.0].tensor.contiguous_values_as_f64()?;
+                    let lhs_values = Self::operand_values_cow(&self.nodes[lhs.0].tensor)?;
+                    let rhs_values = Self::operand_values_cow(&self.nodes[rhs.0].tensor)?;
                     let lhs_shape = self.nodes[lhs.0].tensor.meta().shape();
                     let rhs_shape = self.nodes[rhs.0].tensor.meta().shape();
                     if lhs_shape.len() != 3 || rhs_shape.len() != 3 {
@@ -13492,7 +13500,7 @@ impl TensorTape {
                     // dA reduces to row sums of B and dB reduces to column sums of A.
                     // That is the same exact arithmetic the generic loops would do,
                     // but avoids the per-plane O(m*k*n) multiply-add wall.
-                    {
+                    if lhs_batch_stride != 0 && rhs_batch_stride != 0 {
                         use rayon::prelude::*;
                         let incoming_ref = &incoming;
                         let lhs_ref = &lhs_values;
@@ -17357,7 +17365,7 @@ impl TensorTape {
         let orig_node_count = self.nodes.len();
 
         let reachable = self.compute_reachable(root)?;
-        self.assert_native_binary_versions(&reachable)?;
+        self.assert_native_input_versions(&reachable)?;
         let mut pending = self.compute_dependencies(&reachable)?;
 
         // Gradient node IDs: each entry is a TensorNodeId representing the gradient
@@ -20636,7 +20644,7 @@ impl TensorTape {
             (
                 node.requires_grad,
                 node.tensor.meta().shape().to_vec(),
-                node.tensor.contiguous_values_as_f64()?,
+                Self::operand_values_cow(&node.tensor)?,
                 node.tensor.meta().device(),
             )
         };
@@ -20700,8 +20708,8 @@ impl TensorTape {
                 l.requires_grad || r.requires_grad,
                 l.tensor.meta().shape().to_vec(),
                 r.tensor.meta().shape().to_vec(),
-                l.tensor.contiguous_values_as_f64()?,
-                r.tensor.contiguous_values_as_f64()?,
+                Self::operand_values_cow(&l.tensor)?,
+                Self::operand_values_cow(&r.tensor)?,
                 l.tensor.meta().device(),
             )
         };
@@ -25073,7 +25081,7 @@ mod tests {
     }
 
     #[test]
-    fn tensor_backward_mul_rejects_non_contiguous_operand_layout() {
+    fn tensor_backward_mul_uses_logical_non_contiguous_operand_values() {
         let mut tape = TensorTape::new();
         let lhs_meta =
             TensorMeta::from_shape_and_strides(vec![2, 2], vec![4, 1], 0, DType::F64, Device::Cpu)
@@ -25085,28 +25093,15 @@ mod tests {
             vec![2.0, 2.0, 2.0, 2.0],
         )
         .expect("rhs should build");
-        let out_tensor = DenseTensor::from_storage(
-            TensorMeta::from_shape(vec![2, 2], DType::F64, Device::Cpu),
-            vec![2.0, 4.0, 6.0, 8.0],
-        )
-        .expect("out should build");
-
         let lhs = tape.leaf_tensor(lhs_tensor, true);
         let rhs = tape.leaf_tensor(rhs_tensor, true);
-        let out = TensorNodeId(tape.nodes.len());
-        tape.nodes.push(TensorNode {
-            tensor: out_tensor,
-            requires_grad: true,
-            op: TensorNodeOp::Mul { lhs, rhs },
-        });
-
-        let err = tape
-            .backward(out)
-            .expect_err("non-contiguous backward operand should fail closed");
-        assert!(matches!(
-            err,
-            AutogradError::DenseTensor(DenseTensorError::UnsupportedLayout)
-        ));
+        let (out, _) = tape
+            .mul(lhs, rhs, ExecutionMode::Strict)
+            .expect("strided mul");
+        assert_eq!(tape.values(out).unwrap(), &[2.0, 4.0, 10.0, 12.0]);
+        let report = tape.backward(out).expect("logical strided gradients");
+        assert_eq!(report.gradient(lhs).unwrap(), &[2.0; 4]);
+        assert_eq!(report.gradient(rhs).unwrap(), &[1.0, 2.0, 5.0, 6.0]);
     }
 
     #[test]
@@ -25137,7 +25132,7 @@ mod tests {
     }
 
     #[test]
-    fn tensor_backward_div_rejects_non_contiguous_operand_layout() {
+    fn tensor_backward_div_uses_logical_non_contiguous_operand_values() {
         let mut tape = TensorTape::new();
         let lhs_meta =
             TensorMeta::from_shape_and_strides(vec![2, 2], vec![4, 1], 0, DType::F64, Device::Cpu)
@@ -25149,28 +25144,123 @@ mod tests {
             vec![2.0, 2.0, 2.0, 2.0],
         )
         .expect("rhs should build");
-        let out_tensor = DenseTensor::from_storage(
-            TensorMeta::from_shape(vec![2, 2], DType::F64, Device::Cpu),
-            vec![0.5, 1.0, 1.5, 2.0],
-        )
-        .expect("out should build");
-
         let lhs = tape.leaf_tensor(lhs_tensor, true);
         let rhs = tape.leaf_tensor(rhs_tensor, true);
-        let out = TensorNodeId(tape.nodes.len());
-        tape.nodes.push(TensorNode {
-            tensor: out_tensor,
-            requires_grad: true,
-            op: TensorNodeOp::Div { lhs, rhs },
-        });
+        let (out, _) = tape
+            .div(lhs, rhs, ExecutionMode::Strict)
+            .expect("strided div");
+        assert_eq!(tape.values(out).unwrap(), &[0.5, 1.0, 2.5, 3.0]);
+        let report = tape.backward(out).expect("logical strided gradients");
+        assert_eq!(report.gradient(lhs).unwrap(), &[0.5; 4]);
+        assert_eq!(report.gradient(rhs).unwrap(), &[-0.25, -0.5, -1.25, -1.5]);
+    }
 
-        let err = tape
-            .backward(out)
-            .expect_err("non-contiguous backward operand should fail closed");
-        assert!(matches!(
-            err,
-            AutogradError::DenseTensor(DenseTensorError::UnsupportedLayout)
-        ));
+    #[test]
+    fn tensor_bmm_strided_values_support_first_and_second_derivatives() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F64, DType::F32] {
+                let mut tape = TensorTape::new();
+                let meta = TensorMeta::from_shape_and_strides(
+                    vec![1, 2, 2],
+                    vec![8, 4, 1],
+                    1,
+                    dtype,
+                    Device::Cpu,
+                )
+                .unwrap();
+                let tensor = if dtype == DType::F32 {
+                    DenseTensor::from_storage_f32(meta, vec![99., 1., 2., 99., 99., 3., 4.])
+                        .unwrap()
+                } else {
+                    DenseTensor::from_storage(meta, vec![99., 1., 2., 99., 99., 3., 4.]).unwrap()
+                };
+                let lhs = tape.leaf_tensor(tensor, true);
+                let rhs = if dtype == DType::F32 {
+                    tape.leaf_f32(vec![5., 6., 7., 8.], vec![1, 2, 2], true)
+                        .unwrap()
+                } else {
+                    tape.leaf(vec![5., 6., 7., 8.], vec![1, 2, 2], true)
+                        .unwrap()
+                };
+                let (out, _) = tape.bmm(lhs, rhs, mode).unwrap();
+                assert_eq!(tape.values_lossy_f64(out).unwrap(), [19., 22., 43., 50.]);
+                let (loss, _) = tape.sum(out, mode).unwrap();
+                let first = tape
+                    .backward_with_options(
+                        loss,
+                        BackwardOptions::for_mode(mode).with_retain_graph(true),
+                    )
+                    .unwrap();
+                assert_eq!(first.gradient(lhs).unwrap(), &[11., 15., 11., 15.]);
+                assert_eq!(first.gradient(rhs).unwrap(), &[4., 4., 6., 6.]);
+                let recorded = tape
+                    .backward_with_options(
+                        loss,
+                        BackwardOptions::for_mode(mode).with_create_graph(true),
+                    )
+                    .unwrap();
+                assert_eq!(recorded.gradient(lhs), first.gradient(lhs));
+                assert_eq!(recorded.gradient(rhs), first.gradient(rhs));
+                let derivative = recorded.gradient_node(lhs).unwrap();
+                let (derivative_sum, _) = tape.sum(derivative, mode).unwrap();
+                let second = tape.backward(derivative_sum).unwrap();
+                assert_eq!(second.gradient(rhs).unwrap(), &[2.; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn tensor_bmm_empty_axes_keep_zero_gradient_dependencies() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for create_graph in [false, true] {
+                for [batch, m, k, n] in [[0, 2, 3, 4], [1, 0, 3, 4], [1, 2, 0, 4], [1, 2, 3, 0]] {
+                    let mut tape = TensorTape::new();
+                    let lhs = tape
+                        .leaf(vec![1.; batch * m * k], vec![batch, m, k], true)
+                        .unwrap();
+                    let rhs = tape
+                        .leaf(vec![1.; batch * k * n], vec![batch, k, n], true)
+                        .unwrap();
+                    let (out, _) = tape.bmm(lhs, rhs, mode).unwrap();
+                    let (loss, _) = tape.sum(out, mode).unwrap();
+                    let report = tape
+                        .backward_with_options(
+                            loss,
+                            BackwardOptions::for_mode(mode).with_create_graph(create_graph),
+                        )
+                        .unwrap();
+                    assert_eq!(report.gradient(lhs).unwrap(), vec![0.; batch * m * k]);
+                    assert_eq!(report.gradient(rhs).unwrap(), vec![0.; batch * k * n]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tensor_square_rejects_mutated_saved_values_in_both_gradient_modes() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for create_graph in [false, true] {
+                for dtype in [DType::F64, DType::F32] {
+                    let mut tape = TensorTape::new();
+                    let input = if dtype == DType::F32 {
+                        tape.leaf_f32(vec![2., 3.], vec![2], true).unwrap()
+                    } else {
+                        tape.leaf(vec![2., 3.], vec![2], true).unwrap()
+                    };
+                    let (square, _) = tape.square(input, mode).unwrap();
+                    let (loss, _) = tape.sum(square, mode).unwrap();
+                    if dtype == DType::F32 {
+                        tape.update_tensor_values_f32(input, vec![4., 5.]).unwrap();
+                    } else {
+                        tape.update_tensor_values(input, vec![4., 5.]).unwrap();
+                    }
+                    assert!(matches!(
+                        tape.backward_with_options(loss, BackwardOptions::for_mode(mode).with_create_graph(create_graph)),
+                        Err(AutogradError::BorrowedInputVersionMismatch { node, .. }) if node == input
+                    ));
+                }
+            }
+        }
     }
 
     #[test]
