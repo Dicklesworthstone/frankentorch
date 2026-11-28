@@ -12552,13 +12552,30 @@ impl TensorTape {
             let rhs_node = self.node(rhs)?;
             let requires_grad =
                 (lhs_node.requires_grad || rhs_node.requires_grad) && self.grad_enabled;
-            let lhs_meta = lhs_node.tensor.meta().clone();
-            let rhs_meta = rhs_node.tensor.meta().clone();
+            // Bmm kernels consume compact storage. Materialize logical
+            // forward values locally while retaining the original graph
+            // operands for strided backward and saved-version validation.
+            let lhs_compact =
+                if op == BinaryOp::Bmm && !lhs_node.tensor.meta().is_contiguous() {
+                    Some(lhs_node.tensor.to_contiguous()?)
+                } else {
+                    None
+                };
+            let rhs_compact =
+                if op == BinaryOp::Bmm && !rhs_node.tensor.meta().is_contiguous() {
+                    Some(rhs_node.tensor.to_contiguous()?)
+                } else {
+                    None
+                };
+            let lhs_tensor = lhs_compact.as_ref().unwrap_or(&lhs_node.tensor);
+            let rhs_tensor = rhs_compact.as_ref().unwrap_or(&rhs_node.tensor);
+            let lhs_meta = lhs_tensor.meta().clone();
+            let rhs_meta = rhs_tensor.meta().clone();
             let outcome = dispatch_tensor_binary_contiguous_typed(
                 op,
                 mode,
-                lhs_node.tensor.typed_storage(),
-                rhs_node.tensor.typed_storage(),
+                lhs_tensor.typed_storage(),
+                rhs_tensor.typed_storage(),
                 &lhs_meta,
                 &rhs_meta,
                 requires_grad,
