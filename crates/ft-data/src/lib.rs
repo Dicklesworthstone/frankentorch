@@ -1541,6 +1541,59 @@ impl NormalizeTransform {
     }
 }
 
+// Read samples in logical order. A real scale or channel mean acts on a
+// complex value without discarding its imaginary component.
+fn map_dense_sample(
+    tensor: &ft_core::DenseTensor,
+    transform: impl Fn(usize, ft_core::Complex128) -> ft_core::Complex128,
+) -> Result<ft_core::DenseTensor, ft_core::DenseTensorError> {
+    use ft_core::{Complex64, Complex128, DType, DenseTensor, DenseTensorError};
+
+    let dtype = tensor.meta().dtype();
+    if !dtype.is_floating_point() && !dtype.is_complex() {
+        return Err(DenseTensorError::UnsupportedDType(dtype));
+    }
+    let compact;
+    let tensor = if tensor.meta().is_contiguous() {
+        tensor
+    } else {
+        compact = tensor.to_contiguous()?;
+        &compact
+    };
+    let shape = tensor.meta().shape().to_vec();
+    let device = tensor.meta().device();
+    match dtype {
+        DType::Complex64 => {
+            let values = tensor
+                .contiguous_values_complex64()?
+                .iter()
+                .enumerate()
+                .map(|(i, z)| {
+                    let result = transform(i, Complex128::new(f64::from(z.re), f64::from(z.im)));
+                    Complex64::new(result.re as f32, result.im as f32)
+                })
+                .collect();
+            DenseTensor::from_contiguous_values_complex64(values, shape, device)
+        }
+        DType::Complex128 => {
+            let values = tensor
+                .contiguous_values_complex128()?
+                .iter()
+                .enumerate()
+                .map(|(i, &z)| transform(i, z))
+                .collect();
+            DenseTensor::from_contiguous_values_complex128(values, shape, device)
+        }
+        _ => {
+            let mut values = tensor.contiguous_values_as_f64()?;
+            for (i, value) in values.iter_mut().enumerate() {
+                *value = transform(i, Complex128::new(*value, 0.0)).re;
+            }
+            DenseTensor::from_contiguous_values(values, shape, device)?.to_dtype(dtype)
+        }
+    }
+}
+
 impl Transform for NormalizeTransform {
     fn apply(&self, mut item: DataItem) -> DataItem {
         for (name, values, shape) in &mut item.tensors {
@@ -1567,40 +1620,19 @@ impl Transform for NormalizeTransform {
             }
         }
         for (name, tensor) in &mut item.dense_tensors {
-            if name == &self.tensor_name && !self.mean.is_empty() && tensor.meta().is_contiguous() {
-                let channels = self.mean.len();
-                let shape = tensor.meta().shape().to_vec();
-                let channel_count_matches = shape
-                    .first()
-                    .copied()
-                    .is_some_and(|first| first.cmp(&channels).is_eq());
-                if !channel_count_matches {
-                    continue;
-                }
-                let dtype = tensor.meta().dtype();
-                let mut vals = tensor.typed_storage().to_f64_vec();
-                let offset = tensor.meta().storage_offset();
-                let numel = tensor.meta().numel();
-                if offset + numel <= vals.len() && numel % channels == 0 {
-                    let mut slice_vals = vals.drain(offset..offset + numel).collect::<Vec<f64>>();
-                    let channel_size = numel / channels;
-                    for c in 0..channels {
-                        let m = self.mean[c];
-                        let s = self.std[c];
-                        for i in 0..channel_size {
-                            let idx = c * channel_size + i;
-                            slice_vals[idx] = (slice_vals[idx] - m) / s;
-                        }
-                    }
-                    if let Ok(f64_t) = ft_core::DenseTensor::from_contiguous_values(
-                        slice_vals,
-                        shape,
-                        tensor.meta().device(),
-                    ) && let Ok(converted) = f64_t.to_dtype(dtype)
-                    {
-                        *tensor = converted;
-                    }
-                }
+            let channels = self.mean.len();
+            if name != &self.tensor_name
+                || channels == 0
+                || tensor.meta().shape().first() != Some(&channels)
+            {
+                continue;
+            }
+            let channel_size = tensor.meta().numel() / channels;
+            if let Ok(normalized) = map_dense_sample(tensor, |index, value| {
+                let channel = index / channel_size;
+                (value - self.mean[channel]) / self.std[channel]
+            }) {
+                *tensor = normalized;
             }
         }
         item
@@ -1659,25 +1691,10 @@ impl Transform for ScaleTransform {
             }
         }
         for (name, tensor) in &mut item.dense_tensors {
-            if name == &self.tensor_name && tensor.meta().is_contiguous() {
-                let dtype = tensor.meta().dtype();
-                let shape = tensor.meta().shape().to_vec();
-                let device = tensor.meta().device();
-                let mut vals = tensor.typed_storage().to_f64_vec();
-                let offset = tensor.meta().storage_offset();
-                let numel = tensor.meta().numel();
-                if offset + numel <= vals.len() {
-                    let mut slice_vals = vals.drain(offset..offset + numel).collect::<Vec<f64>>();
-                    for v in &mut slice_vals {
-                        *v *= self.factor;
-                    }
-                    if let Ok(f64_t) =
-                        ft_core::DenseTensor::from_contiguous_values(slice_vals, shape, device)
-                        && let Ok(converted) = f64_t.to_dtype(dtype)
-                    {
-                        *tensor = converted;
-                    }
-                }
+            if name == &self.tensor_name
+                && let Ok(scaled) = map_dense_sample(tensor, |_, value| value * self.factor)
+            {
+                *tensor = scaled;
             }
         }
         item
@@ -3528,6 +3545,53 @@ mod tests {
         // PyTorch requires random_split lengths to exhaust the dataset.
         let ds = make_dataset(20, 1);
         random_split(ds, &[5, 5], 42);
+    }
+
+    #[test]
+    fn transforms_normalize_and_scale_strided_complex_samples_before_batching() {
+        use ft_core::{Complex64, DType, DenseTensor, Device, TensorMeta};
+        let meta = TensorMeta::from_shape_and_strides(
+            vec![2, 2],
+            vec![1, 2],
+            1,
+            DType::Complex64,
+            Device::Cpu,
+        )
+        .unwrap();
+        let tensor = DenseTensor::from_storage_complex64(
+            meta,
+            [(99., 99.), (3., -4.), (2., 8.), (7., 6.), (10., -4.)]
+                .map(|(re, im)| Complex64::new(re, im))
+                .to_vec(),
+        )
+        .unwrap();
+        let original = tensor.clone();
+        let dataset =
+            TensorDataset::from_dense_items(vec![DataItem::single_dense("input", tensor)]);
+        let transform = Compose::new(vec![
+            Box::new(NormalizeTransform::new("input", vec![1., 2.], vec![2., 4.]).unwrap()),
+            Box::new(ScaleTransform::new("input", -2.).unwrap()),
+        ]);
+        let dataset = TransformDataset::new(dataset, Box::new(transform));
+        let mut loader = DataLoader::new(&dataset, DataLoaderConfig::new(1));
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let batch = loader.next_batch(&mut session).unwrap().unwrap();
+        let result = session.tensor_snapshot(batch.input().unwrap()).unwrap();
+        assert_eq!(result.meta().shape(), &[1, 2, 2]);
+        assert_eq!(
+            result.contiguous_values_complex64().unwrap(),
+            &[
+                Complex64::new(-2., 4.),
+                Complex64::new(-6., -6.),
+                Complex64::new(0., -4.),
+                Complex64::new(-4., 2.),
+            ]
+        );
+        assert_eq!(original.meta().storage_offset(), 1);
+        assert_eq!(
+            original.typed_storage().as_complex64().unwrap()[1],
+            Complex64::new(3., -4.)
+        );
     }
 
     #[test]

@@ -165,6 +165,14 @@ jobs:
         with:
           shared-key: training-semantics
 
+      - name: Strided training batches, native products, cross-attention, and ONNX export
+        run: >-
+          cargo test --locked -j 1
+          -p ft-data -p frankentorch-autograd -p ft-nn -p ft-serialize --lib --
+          dataloader_stacks_ transforms_normalize_and_scale_strided_
+          strided_matmul_preserves_ strided_dot_and_outer_
+          mha_distinct_kdim_vdim_ onnx_
+
       - name: Classification, single-sequence attention, and optimizer regressions
         run: |
           cargo test --locked -j 1 -p frankentorch-api --test classification_nd_training_parity
