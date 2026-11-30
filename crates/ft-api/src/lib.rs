@@ -93547,6 +93547,10 @@ impl FrankenTorchSession {
         if let Some(out) = self.no_grad_scalar_map_f32(input, |x| x * scalar as f32)? {
             return Ok(out);
         }
+        let dtype = self.tensor_dtype(input)?;
+        if dtype.is_floating_point() || dtype.is_complex() {
+            return self.tensor_mul_scalar(input, scalar);
+        }
         let s = self.scalar_leaf_matching_dtype(input, scalar)?;
         self.tensor_mul(input, s)
     }

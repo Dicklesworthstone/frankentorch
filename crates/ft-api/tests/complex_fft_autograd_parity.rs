@@ -3424,3 +3424,38 @@ fn strided_native_products_preserve_weighted_first_second_and_third_derivatives(
         }
     }
 }
+
+#[test]
+fn mul_scalar_alias_preserves_weak_scalars_and_complex_vjps() {
+    for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+        for (dtype, scale, expected) in [
+            (DType::F16, 1.0004, 3.001953125),
+            (DType::BF16, 1.003, 3.015625),
+        ] {
+            let mut session = FrankenTorchSession::new(mode);
+            let x = real_strided_leaf(
+                &mut session,
+                dtype,
+                &[99., 3., 99., -3.],
+                &[2],
+                &[2],
+                1,
+                true,
+            );
+            let y = session.mul_scalar(x, scale).unwrap();
+            assert_eq!(session.tensor_dtype(y).unwrap(), dtype);
+            assert_eq!(phase_values(&session, y), [expected, -expected]);
+        }
+        for dtype in [DType::Complex64, DType::Complex128] {
+            let mut session = FrankenTorchSession::new(mode);
+            let z = phase_input(&mut session, dtype, &[(1., -2.), (3., 4.)], &[2], true);
+            let y = session.mul_scalar(z, -2.).unwrap();
+            assert_eq!(session.tensor_dtype(y).unwrap(), dtype);
+            assert_eq!(phase_values(&session, y), [-2., 4., -6., -8.]);
+            let grads = session
+                .tensor_autograd_grad(&[y], &[z], Some(&[vec![1., 2., -3., 4.]]), false, false)
+                .unwrap();
+            assert_eq!(grads[0].as_deref().unwrap(), &[-2., -4., 6., -8.]);
+        }
+    }
+}
