@@ -1001,10 +1001,32 @@ impl<'a, D: Dataset> DataLoader<'a, D> {
     }
 }
 
+fn gather_batch_values<T: Copy>(
+    tensors: &[&ft_core::DenseTensor],
+    batch_numel: usize,
+    read: fn(&ft_core::DenseTensor) -> Result<&[T], ft_core::DenseTensorError>,
+) -> Result<Vec<T>, AutogradError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(batch_numel)
+        .map_err(|_| dataloader_error("DataLoader: batch storage exceeds allocation capacity"))?;
+    if batch_numel == 0 {
+        return Ok(values);
+    }
+    for &tensor in tensors {
+        if tensor.meta().is_contiguous() {
+            values.extend_from_slice(read(tensor)?);
+        } else {
+            values.extend_from_slice(read(&tensor.to_contiguous()?)?);
+        }
+    }
+    Ok(values)
+}
+
 fn stack_dense_tensors(
     tensors: &[&ft_core::DenseTensor],
 ) -> Result<ft_core::DenseTensor, AutogradError> {
-    use ft_core::{BFloat16, Complex64, Complex128, DType, DenseTensor, Float16, TensorMeta};
+    use ft_core::{DType, DenseTensor};
 
     let (&first, rest) = tensors
         .split_first()
@@ -1046,112 +1068,53 @@ fn stack_dense_tensors(
     batched_shape.extend_from_slice(first_shape);
 
     match dtype {
-        DType::F64 => {
-            let mut values = Vec::with_capacity(batch_numel);
-            for &t in tensors {
-                let sample_vals = t.contiguous_values().map_err(AutogradError::from)?;
-                if sample_vals.len() != sample_numel {
-                    return Err(dataloader_error(
-                        "DataLoader: sample values length does not match declared tensor shape",
-                    ));
-                }
-                values.extend_from_slice(sample_vals);
-            }
-            let meta = TensorMeta::from_shape(batched_shape, DType::F64, device);
-            DenseTensor::from_storage(meta, values).map_err(AutogradError::from)
-        }
-        DType::F32 => {
-            let mut values = Vec::with_capacity(batch_numel);
-            for &t in tensors {
-                let sample_vals = t.contiguous_values_f32().map_err(AutogradError::from)?;
-                if sample_vals.len() != sample_numel {
-                    return Err(dataloader_error(
-                        "DataLoader: sample values length does not match declared tensor shape",
-                    ));
-                }
-                values.extend_from_slice(sample_vals);
-            }
-            let meta = TensorMeta::from_shape(batched_shape, DType::F32, device);
-            DenseTensor::from_storage_f32(meta, values).map_err(AutogradError::from)
-        }
-        DType::F16 => {
-            let mut values: Vec<Float16> = Vec::with_capacity(batch_numel);
-            for &t in tensors {
-                let sample_vals = t.contiguous_values_f16().map_err(AutogradError::from)?;
-                if sample_vals.len() != sample_numel {
-                    return Err(dataloader_error(
-                        "DataLoader: sample values length does not match declared tensor shape",
-                    ));
-                }
-                values.extend_from_slice(sample_vals);
-            }
-            let meta = TensorMeta::from_shape(batched_shape, DType::F16, device);
-            DenseTensor::from_storage_f16(meta, values).map_err(AutogradError::from)
-        }
-        DType::BF16 => {
-            let mut values: Vec<BFloat16> = Vec::with_capacity(batch_numel);
-            for &t in tensors {
-                let sample_vals = t.contiguous_values_bf16().map_err(AutogradError::from)?;
-                if sample_vals.len() != sample_numel {
-                    return Err(dataloader_error(
-                        "DataLoader: sample values length does not match declared tensor shape",
-                    ));
-                }
-                values.extend_from_slice(sample_vals);
-            }
-            let meta = TensorMeta::from_shape(batched_shape, DType::BF16, device);
-            DenseTensor::from_storage_bf16(meta, values).map_err(AutogradError::from)
-        }
-        DType::Complex64 => {
-            let mut values: Vec<Complex64> = Vec::with_capacity(batch_numel);
-            for &t in tensors {
-                let sample_vals = t
-                    .contiguous_values_complex64()
-                    .map_err(AutogradError::from)?;
-                if sample_vals.len() != sample_numel {
-                    return Err(dataloader_error(
-                        "DataLoader: sample values length does not match declared tensor shape",
-                    ));
-                }
-                values.extend_from_slice(sample_vals);
-            }
-            let meta = TensorMeta::from_shape(batched_shape, DType::Complex64, device);
-            DenseTensor::from_storage_complex64(meta, values).map_err(AutogradError::from)
-        }
-        DType::Complex128 => {
-            let mut values: Vec<Complex128> = Vec::with_capacity(batch_numel);
-            for &t in tensors {
-                let sample_vals = t
-                    .contiguous_values_complex128()
-                    .map_err(AutogradError::from)?;
-                if sample_vals.len() != sample_numel {
-                    return Err(dataloader_error(
-                        "DataLoader: sample values length does not match declared tensor shape",
-                    ));
-                }
-                values.extend_from_slice(sample_vals);
-            }
-            let meta = TensorMeta::from_shape(batched_shape, DType::Complex128, device);
-            DenseTensor::from_storage_complex128(meta, values).map_err(AutogradError::from)
-        }
+        DType::F64 => DenseTensor::from_contiguous_values(
+            gather_batch_values(tensors, batch_numel, DenseTensor::contiguous_values)?,
+            batched_shape,
+            device,
+        )
+        .map_err(AutogradError::from),
+        DType::F32 => DenseTensor::from_contiguous_values_f32(
+            gather_batch_values(tensors, batch_numel, DenseTensor::contiguous_values_f32)?,
+            batched_shape,
+            device,
+        )
+        .map_err(AutogradError::from),
+        DType::F16 => DenseTensor::from_contiguous_values_f16(
+            gather_batch_values(tensors, batch_numel, DenseTensor::contiguous_values_f16)?,
+            batched_shape,
+            device,
+        )
+        .map_err(AutogradError::from),
+        DType::BF16 => DenseTensor::from_contiguous_values_bf16(
+            gather_batch_values(tensors, batch_numel, DenseTensor::contiguous_values_bf16)?,
+            batched_shape,
+            device,
+        )
+        .map_err(AutogradError::from),
+        DType::Complex64 => DenseTensor::from_contiguous_values_complex64(
+            gather_batch_values(
+                tensors,
+                batch_numel,
+                DenseTensor::contiguous_values_complex64,
+            )?,
+            batched_shape,
+            device,
+        )
+        .map_err(AutogradError::from),
+        DType::Complex128 => DenseTensor::from_contiguous_values_complex128(
+            gather_batch_values(
+                tensors,
+                batch_numel,
+                DenseTensor::contiguous_values_complex128,
+            )?,
+            batched_shape,
+            device,
+        )
+        .map_err(AutogradError::from),
         DType::QInt8 => {
-            let mut values: Vec<i8> = Vec::with_capacity(batch_numel);
-            for &t in tensors {
-                let raw = t
-                    .typed_storage()
-                    .as_qint8()
-                    .ok_or_else(|| dataloader_error("DataLoader: QInt8 storage mismatch"))?;
-                let offset = t.meta().storage_offset();
-                let end = offset
-                    .checked_add(sample_numel)
-                    .ok_or_else(|| dataloader_error("DataLoader: storage offset overflow"))?;
-                if !t.meta().is_contiguous() || end > raw.len() {
-                    return Err(dataloader_error(
-                        "DataLoader: QInt8 tensor must be contiguous",
-                    ));
-                }
-                values.extend_from_slice(&raw[offset..end]);
-            }
+            let values =
+                gather_batch_values(tensors, batch_numel, DenseTensor::contiguous_values_qint8)?;
             match first_meta.quantization() {
                 Some(params) => match params.axis() {
                     None => DenseTensor::from_contiguous_values_qint8(
@@ -1178,23 +1141,8 @@ fn stack_dense_tensors(
             }
         }
         DType::QUInt8 => {
-            let mut values: Vec<u8> = Vec::with_capacity(batch_numel);
-            for &t in tensors {
-                let raw = t
-                    .typed_storage()
-                    .as_quint8()
-                    .ok_or_else(|| dataloader_error("DataLoader: QUInt8 storage mismatch"))?;
-                let offset = t.meta().storage_offset();
-                let end = offset
-                    .checked_add(sample_numel)
-                    .ok_or_else(|| dataloader_error("DataLoader: storage offset overflow"))?;
-                if !t.meta().is_contiguous() || end > raw.len() {
-                    return Err(dataloader_error(
-                        "DataLoader: QUInt8 tensor must be contiguous",
-                    ));
-                }
-                values.extend_from_slice(&raw[offset..end]);
-            }
+            let values =
+                gather_batch_values(tensors, batch_numel, DenseTensor::contiguous_values_quint8)?;
             match first_meta.quantization() {
                 Some(params) => match params.axis() {
                     None => DenseTensor::from_contiguous_values_quint8(
@@ -3580,6 +3528,75 @@ mod tests {
         // PyTorch requires random_split lengths to exhaust the dataset.
         let ds = make_dataset(20, 1);
         random_split(ds, &[5, 5], 42);
+    }
+
+    #[test]
+    fn dataloader_stacks_strided_and_broadcast_samples_in_sampler_order() {
+        use ft_core::{DType, DenseTensor, Device, TensorMeta};
+
+        let sample = |strides, offset, values| {
+            let meta = TensorMeta::from_shape_and_strides(
+                vec![2, 2],
+                strides,
+                offset,
+                DType::F32,
+                Device::Cpu,
+            )
+            .unwrap();
+            DataItem::single_dense(
+                "input",
+                DenseTensor::from_storage_f32(meta, values).unwrap(),
+            )
+        };
+        let dataset = TensorDataset::from_dense_items(vec![
+            sample(vec![1, 3], 1, vec![0., 10., 20., 0., 30., 40.]),
+            sample(vec![0, 1], 0, vec![-0., 1.]),
+        ]);
+        let mut loader =
+            DataLoader::with_indices(&dataset, vec![1, 0, 1], DataLoaderConfig::new(3));
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let batch = loader.next_batch(&mut session).unwrap().unwrap();
+        let input = batch.input().unwrap();
+        assert_eq!(session.tensor_shape(input).unwrap(), vec![3, 2, 2]);
+        let expected: [f32; 12] = [-0., 1., -0., 1., 10., 30., 20., 40., -0., 1., -0., 1.];
+        let actual = session.tensor_values_f32(input).unwrap();
+        assert_eq!(
+            actual.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+            expected.map(f32::to_bits)
+        );
+    }
+
+    #[test]
+    fn dataloader_stacks_raw_strided_per_channel_quantized_values() {
+        use ft_core::{DType, DenseTensor, Device, TensorMeta};
+
+        let meta = TensorMeta::quantized_per_channel_from_shape_and_strides(
+            vec![2, 2],
+            vec![1, 2],
+            1,
+            DType::QInt8,
+            Device::Cpu,
+            vec![0.25, 0.5],
+            vec![-2, 3],
+            0,
+        )
+        .unwrap();
+        let tensor = DenseTensor::from_storage_qint8(meta, vec![99, -128, -3, 7, 127]).unwrap();
+        let item = DataItem::single_dense("input", tensor);
+        let dataset = TensorDataset::from_dense_items(vec![item.clone(), item]);
+        let mut loader = DataLoader::new(&dataset, DataLoaderConfig::new(2));
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let batch = loader.next_batch(&mut session).unwrap().unwrap();
+        let stacked = session.tensor_snapshot(batch.input().unwrap()).unwrap();
+        assert_eq!(stacked.meta().shape(), &[2, 2, 2]);
+        let params = stacked.meta().quantization().unwrap();
+        assert_eq!(params.axis(), Some(1));
+        assert_eq!(params.scales(), vec![0.25, 0.5]);
+        assert_eq!(params.zero_points(), &[-2, 3]);
+        assert_eq!(
+            stacked.contiguous_values_qint8().unwrap(),
+            &[-128, 7, -3, 127, -128, 7, -3, 127]
+        );
     }
 
     #[test]
