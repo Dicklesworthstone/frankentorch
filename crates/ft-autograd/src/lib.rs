@@ -10913,7 +10913,7 @@ impl TensorTape {
             }
             if dim0 == dim1 {
                 // Identity transpose: same shape, same data
-                let storage = Self::compact_typed_storage(&input_node.tensor)?;
+                let storage = input_node.tensor.to_contiguous()?.typed_storage().clone();
                 let dtype = storage.dtype();
                 (
                     input_node.requires_grad,
@@ -11343,9 +11343,12 @@ impl TensorTape {
     ) -> Result<TensorStorage, AutogradError> {
         let meta = tensor.meta();
         if !meta.is_contiguous() {
-            return Err(AutogradError::DenseTensor(
-                DenseTensorError::UnsupportedLayout,
-            ));
+            // Permutations address logical elements, including offset, sliced,
+            // and broadcast views. Compact the source without converting its
+            // dtype before entering the contiguous permutation kernels. The
+            // caller still records the original input as the graph parent.
+            let compact = tensor.to_contiguous()?;
+            return Self::permute_typed_storage(&compact, perm);
         }
         let start = meta.storage_offset();
         let end = start
@@ -26194,6 +26197,201 @@ mod tests {
 
         assert_eq!(tape.values(y).expect("values"), data);
         assert_eq!(tape.nodes[y.0].tensor.meta().shape(), &[2, 3]);
+    }
+
+    #[test]
+    fn tensor_strided_permutations_preserve_values_and_weighted_derivatives() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F64, DType::F32, DType::F16, DType::BF16] {
+                for operation in 0..4 {
+                    let mut tape = TensorTape::new();
+                    // The logical rows are [1,2,3] and [4,5,6]. Every unused
+                    // storage slot is NaN, so accidentally reading padding
+                    // cannot masquerade as a valid permutation.
+                    let storage = DenseTensor::from_contiguous_values(
+                        vec![
+                            f64::NAN,
+                            1.0,
+                            f64::NAN,
+                            4.0,
+                            f64::NAN,
+                            2.0,
+                            f64::NAN,
+                            5.0,
+                            f64::NAN,
+                            3.0,
+                            f64::NAN,
+                            6.0,
+                            f64::NAN,
+                        ],
+                        vec![13],
+                        Device::Cpu,
+                    )
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap();
+                    let meta = TensorMeta::from_shape_and_strides(
+                        vec![2, 3],
+                        vec![2, 4],
+                        1,
+                        dtype,
+                        Device::Cpu,
+                    )
+                    .unwrap();
+                    let x = tape.leaf_tensor(
+                        DenseTensor::from_typed_storage(meta, storage.typed_storage().clone())
+                            .unwrap(),
+                        true,
+                    );
+                    let y = match operation {
+                        0 => tape.permute(x, vec![1, 0]),
+                        1 => tape.transpose(x, 0, 1),
+                        2 => tape.permute(x, vec![0, 1]),
+                        _ => tape.transpose(x, 1, 1),
+                    }
+                    .unwrap();
+                    let logical = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+                    let order = if operation < 2 {
+                        [0, 3, 1, 4, 2, 5]
+                    } else {
+                        [0, 1, 2, 3, 4, 5]
+                    };
+                    let expected_values: Vec<_> = order.iter().map(|&i| logical[i]).collect();
+                    assert_eq!(tape.dtype(y).unwrap(), dtype);
+                    assert_eq!(tape.values_lossy_f64(y).unwrap(), expected_values);
+                    assert_eq!(
+                        tape.tensor(y).unwrap().meta().shape(),
+                        if operation < 2 { &[3, 2] } else { &[2, 3] }
+                    );
+                    let weights = [1.0, -2.0, 0.5, 3.0, -1.0, 2.0];
+                    let output_shape = tape.tensor(y).unwrap().meta().shape().to_vec();
+                    let y64 = tape.to_f64(y).unwrap();
+                    let w = tape.leaf(weights.to_vec(), output_shape, false).unwrap();
+                    let squared = tape.mul(y64, y64, mode).unwrap().0;
+                    let weighted = tape.mul(squared, w, mode).unwrap().0;
+                    let loss = tape.sum(weighted, mode).unwrap().0;
+                    let first = tape
+                        .backward_with_options(
+                            loss,
+                            BackwardOptions::for_mode(mode).with_create_graph(true),
+                        )
+                        .unwrap();
+                    let mut expected_first = [0.0; 6];
+                    let mut expected_second = [0.0; 6];
+                    for (output, &input) in order.iter().enumerate() {
+                        expected_first[input] = 2.0 * weights[output] * logical[input];
+                        expected_second[input] = 2.0 * weights[output];
+                    }
+                    assert_eq!(first.gradient(x).unwrap(), expected_first);
+                    let gradient = first.gradient_node(x).unwrap();
+                    let objective = tape.sum(gradient, mode).unwrap().0;
+                    let second = tape
+                        .backward_with_options(objective, BackwardOptions::for_mode(mode))
+                        .unwrap();
+                    assert_eq!(second.gradient(x).unwrap(), expected_second);
+                    let original = tape.tensor(x).unwrap().meta();
+                    assert_eq!(original.strides(), &[2, 4]);
+                    assert_eq!(original.storage_offset(), 1);
+                    assert_eq!(original.dtype(), dtype);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tensor_strided_permutations_handle_broadcast_and_empty_axes() {
+        let mut tape = TensorTape::new();
+        let meta =
+            TensorMeta::from_shape_and_strides(vec![2, 3], vec![0, 2], 1, DType::F64, Device::Cpu)
+                .unwrap();
+        let x = tape.leaf_tensor(
+            DenseTensor::from_storage(meta, vec![f64::NAN, 1.0, f64::NAN, 2.0, f64::NAN, 3.0])
+                .unwrap(),
+            true,
+        );
+        let y = tape.permute(x, vec![1, 0]).unwrap();
+        assert_eq!(tape.values(y).unwrap(), vec![1.0, 1.0, 2.0, 2.0, 3.0, 3.0]);
+        let weights = tape
+            .leaf(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], vec![3, 2], false)
+            .unwrap();
+        let weighted = tape.mul(y, weights, ExecutionMode::Strict).unwrap().0;
+        assert_eq!(
+            tape.backward(weighted).unwrap().gradient(x).unwrap(),
+            &[1.0, 3.0, 5.0, 2.0, 4.0, 6.0]
+        );
+
+        let meta = TensorMeta::from_shape_and_strides(
+            vec![2, 0, 3],
+            vec![20, 4, 2],
+            1,
+            DType::F64,
+            Device::Cpu,
+        )
+        .unwrap();
+        let empty = tape.leaf_tensor(
+            DenseTensor::from_storage(meta, vec![f64::NAN]).unwrap(),
+            true,
+        );
+        let y = tape.permute(empty, vec![2, 0, 1]).unwrap();
+        assert_eq!(tape.tensor(y).unwrap().meta().shape(), &[3, 2, 0]);
+        assert!(tape.values(y).unwrap().is_empty());
+        let report = tape.backward(y).unwrap();
+        assert_eq!(report.gradient(empty).unwrap(), &[]);
+    }
+
+    #[test]
+    fn tensor_strided_complex_permutations_preserve_both_lanes_bitwise() {
+        let source = [
+            Complex128::new(1.0, -0.0),
+            Complex128::new(f64::from_bits(0x7ff8_0000_0000_0055), 3.0),
+            Complex128::new(-0.0, f64::NEG_INFINITY),
+            Complex128::new(f64::INFINITY, f64::from_bits(0xfff8_0000_0000_002a)),
+        ];
+        for dtype in [DType::Complex64, DType::Complex128] {
+            let mut tape = TensorTape::new();
+            let mut physical = vec![Complex128::new(99.0, 101.0); 9];
+            for (value, offset) in source.iter().zip([1, 3, 5, 7]) {
+                physical[offset] = *value;
+            }
+            let storage = if dtype == DType::Complex128 {
+                TensorStorage::Complex128(Arc::new(physical))
+            } else {
+                TensorStorage::Complex64(Arc::new(
+                    physical
+                        .iter()
+                        .map(|value| Complex64::new(value.re as f32, value.im as f32))
+                        .collect(),
+                ))
+            };
+            let meta =
+                TensorMeta::from_shape_and_strides(vec![2, 2], vec![2, 4], 1, dtype, Device::Cpu)
+                    .unwrap();
+            let x = tape.leaf_tensor(
+                DenseTensor::from_typed_storage(meta, storage).unwrap(),
+                false,
+            );
+            for y in [
+                tape.permute(x, vec![1, 0]).unwrap(),
+                tape.transpose(x, 0, 1).unwrap(),
+            ] {
+                assert_eq!(tape.dtype(y).unwrap(), dtype);
+                match tape.tensor(y).unwrap().typed_storage() {
+                    TensorStorage::Complex64(values) => {
+                        for (actual, expected) in values.iter().zip(source) {
+                            assert_eq!(actual.re.to_bits(), (expected.re as f32).to_bits());
+                            assert_eq!(actual.im.to_bits(), (expected.im as f32).to_bits());
+                        }
+                    }
+                    TensorStorage::Complex128(values) => {
+                        for (actual, expected) in values.iter().zip(source) {
+                            assert_eq!(actual.re.to_bits(), expected.re.to_bits());
+                            assert_eq!(actual.im.to_bits(), expected.im.to_bits());
+                        }
+                    }
+                    _ => unreachable!("permutation preserves complex dtype"),
+                }
+            }
+        }
     }
 
     #[test]

@@ -516,6 +516,8 @@ fn bilinear_unbatched_and_high_rank_inputs_preserve_the_leading_shape() {
 #[test]
 fn bilinear_noncontiguous_offset_views_use_logical_values_and_gradients() {
     check_bilinear_case(&[2], [2, 3, 2], true);
+    check_bilinear_case(&[], [2, 3, 2], true);
+    check_bilinear_case(&[2, 1, 2], [2, 3, 2], true);
 }
 
 #[test]
