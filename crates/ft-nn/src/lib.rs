@@ -5723,15 +5723,33 @@ impl MultiheadAttention {
         dropout_p: f64,
         dtype: DType,
     ) -> Result<Self, AutogradError> {
+        Self::new_with_kdim_vdim(
+            session, embed_dim, num_heads, embed_dim, embed_dim, dropout_p, dtype,
+        )
+    }
+
+    /// Create cross-attention with separate input feature widths for keys and
+    /// values. All three projections produce `embed_dim` features, so only
+    /// `embed_dim` needs to be divisible by `num_heads`. The query and output
+    /// also use `embed_dim`. Parameters use the specified F32 or F64 dtype.
+    pub fn new_with_kdim_vdim(
+        session: &mut FrankenTorchSession,
+        embed_dim: usize,
+        num_heads: usize,
+        kdim: usize,
+        vdim: usize,
+        dropout_p: f64,
+        dtype: DType,
+    ) -> Result<Self, AutogradError> {
         validate_parameter_dtype(dtype)?;
         validate_dropout_probability(
             dropout_p,
             "MultiheadAttention dropout probability must be finite and in [0, 1]",
         )?;
-        if embed_dim == 0 || num_heads == 0 {
+        if embed_dim == 0 || num_heads == 0 || kdim == 0 || vdim == 0 {
             return Err(AutogradError::Dispatch(DispatchError::Key(
                 DispatchKeyError::IncompatibleSet {
-                    reason: "MultiheadAttention requires positive embed_dim and num_heads",
+                    reason: "MultiheadAttention requires positive feature widths and num_heads",
                 },
             )));
         }
@@ -5743,10 +5761,19 @@ impl MultiheadAttention {
             )));
         }
 
+        for width in [embed_dim, kdim, vdim] {
+            let count = checked_mul(width, embed_dim, "MultiheadAttention projection overflow")?;
+            // Linear initialization stages every parameter in an f64 allocation.
+            if count > isize::MAX as usize / size_of::<f64>() {
+                return Err(incompatible_error(
+                    "MultiheadAttention projection is too large",
+                ));
+            }
+        }
         let head_dim = embed_dim / num_heads;
         let q_proj = Linear::new_with_dtype(session, embed_dim, embed_dim, true, dtype)?;
-        let k_proj = Linear::new_with_dtype(session, embed_dim, embed_dim, true, dtype)?;
-        let v_proj = Linear::new_with_dtype(session, embed_dim, embed_dim, true, dtype)?;
+        let k_proj = Linear::new_with_dtype(session, kdim, embed_dim, true, dtype)?;
+        let v_proj = Linear::new_with_dtype(session, vdim, embed_dim, true, dtype)?;
         let out_proj = Linear::new_with_dtype(session, embed_dim, embed_dim, true, dtype)?;
 
         Ok(Self {
@@ -5928,7 +5955,10 @@ impl MultiheadAttention {
         let Some(expected_embed) = self.num_heads.checked_mul(self.head_dim) else {
             return Ok(None);
         };
-        if embed_dim != expected_embed {
+        if embed_dim != expected_embed
+            || self.k_proj.in_features() != embed_dim
+            || self.v_proj.in_features() != embed_dim
+        {
             return Ok(None);
         }
         let Some(batch_tokens) = batch_size.checked_mul(seq_len) else {
@@ -6045,7 +6075,8 @@ impl MultiheadAttention {
     /// Forward with separate query, key, value tensors.
     ///
     /// Accepts batched `[N, S, E]` or unbatched `[S, E]` queries. Key and
-    /// value use the same layout and can have a different sequence length.
+    /// value use the same layout and source length. Their feature widths
+    /// are independently configured by [`Self::new_with_kdim_vdim`].
     pub fn forward_qkv(
         &self,
         session: &mut FrankenTorchSession,
@@ -6091,9 +6122,14 @@ impl MultiheadAttention {
                 ));
             }
         };
-        if k != v || embed != self.num_heads * self.head_dim || key_embed != embed {
+        if k.len() != v.len()
+            || k[..k.len() - 1] != v[..v.len() - 1]
+            || embed != self.q_proj.in_features()
+            || key_embed != self.k_proj.in_features()
+            || v.last() != Some(&self.v_proj.in_features())
+        {
             return Err(incompatible_error(
-                "MultiheadAttention requires matching batches, key/value lengths, and embedding dimensions",
+                "MultiheadAttention requires matching batches, key/value lengths, and configured feature widths",
             ));
         }
         Ok(AttentionShape {
@@ -6103,6 +6139,54 @@ impl MultiheadAttention {
             embed,
             query_shape: q,
         })
+    }
+
+    fn project_heads(
+        &self,
+        session: &mut FrankenTorchSession,
+        shape: &AttentionShape,
+        query: TensorNodeId,
+        key: TensorNodeId,
+        value: TensorNodeId,
+    ) -> Result<[TensorNodeId; 3], AutogradError> {
+        let q_rows = shape.batch * shape.queries;
+        let kv_rows = shape.batch * shape.keys;
+        let q_flat = session.tensor_reshape(query, vec![q_rows, shape.embed])?;
+        let q = self.q_proj.forward(session, q_flat)?;
+        let q = session.tensor_reshape(q, vec![shape.batch, shape.queries, shape.embed])?;
+
+        let self_attention = query == key && key == value;
+        let k_flat = if self_attention {
+            q_flat
+        } else {
+            session.tensor_reshape(key, vec![kv_rows, self.k_proj.in_features()])?
+        };
+        let k = self.k_proj.forward(session, k_flat)?;
+        let k = session.tensor_reshape(k, vec![shape.batch, shape.keys, shape.embed])?;
+        let v_flat = if self_attention {
+            q_flat
+        } else {
+            session.tensor_reshape(value, vec![kv_rows, self.v_proj.in_features()])?
+        };
+        let v = self.v_proj.forward(session, v_flat)?;
+        let v = session.tensor_reshape(v, vec![shape.batch, shape.keys, shape.embed])?;
+
+        let mut split = |projected, seq| {
+            let heads = session.tensor_reshape(
+                projected,
+                vec![shape.batch, seq, self.num_heads, self.head_dim],
+            )?;
+            let heads = session.tensor_permute(heads, vec![0, 2, 1, 3])?;
+            session.tensor_reshape(
+                heads,
+                vec![shape.batch * self.num_heads, seq, self.head_dim],
+            )
+        };
+        Ok([
+            split(q, shape.queries)?,
+            split(k, shape.keys)?,
+            split(v, shape.keys)?,
+        ])
     }
 
     fn combine_causal_mask(
@@ -6213,54 +6297,7 @@ impl MultiheadAttention {
         };
         let is_causal = is_causal && attn_mask.is_none();
 
-        // Project Q, K, V: each [N, S, E] -> [N, S, E]
-        // Linear expects [batch, features], so reshape [N, S, E] -> [N*S, E]
-        let q_flat = session.tensor_reshape(query, vec![batch_size * seq_len_q, embed_dim])?;
-        let q_proj = self.q_proj.forward(session, q_flat)?;
-        let q = session.tensor_reshape(q_proj, vec![batch_size, seq_len_q, embed_dim])?;
-
-        let self_attention_input = query == key && key == value;
-        let k_flat = if self_attention_input {
-            q_flat
-        } else {
-            session.tensor_reshape(key, vec![batch_size * seq_len_k, embed_dim])?
-        };
-        let k_proj = self.k_proj.forward(session, k_flat)?;
-        let k = session.tensor_reshape(k_proj, vec![batch_size, seq_len_k, embed_dim])?;
-
-        let v_flat = if self_attention_input {
-            q_flat
-        } else {
-            session.tensor_reshape(value, vec![batch_size * seq_len_k, embed_dim])?
-        };
-        let v_proj = self.v_proj.forward(session, v_flat)?;
-        let v = session.tensor_reshape(v_proj, vec![batch_size, seq_len_k, embed_dim])?;
-
-        let batch_heads = batch_size * self.num_heads;
-
-        let q_heads = session.tensor_reshape(
-            q,
-            vec![batch_size, seq_len_q, self.num_heads, self.head_dim],
-        )?;
-        let q_heads = session.tensor_permute(q_heads, vec![0, 2, 1, 3])?;
-        let q_heads =
-            session.tensor_reshape(q_heads, vec![batch_heads, seq_len_q, self.head_dim])?;
-
-        let k_heads = session.tensor_reshape(
-            k,
-            vec![batch_size, seq_len_k, self.num_heads, self.head_dim],
-        )?;
-        let k_heads = session.tensor_permute(k_heads, vec![0, 2, 1, 3])?;
-        let k_heads =
-            session.tensor_reshape(k_heads, vec![batch_heads, seq_len_k, self.head_dim])?;
-
-        let v_heads = session.tensor_reshape(
-            v,
-            vec![batch_size, seq_len_k, self.num_heads, self.head_dim],
-        )?;
-        let v_heads = session.tensor_permute(v_heads, vec![0, 2, 1, 3])?;
-        let v_heads =
-            session.tensor_reshape(v_heads, vec![batch_heads, seq_len_k, self.head_dim])?;
+        let [q_heads, k_heads, v_heads] = self.project_heads(session, &shape, query, key, value)?;
 
         // Attention via the fused (autograd-aware) scaled-dot-product-attention:
         // softmax(Q_h @ K_h^T * scale) @ V_h -> [N * heads, S_q, head_dim]. The
@@ -6333,40 +6370,7 @@ impl MultiheadAttention {
         let unbatched = shape.unbatched();
         let attn_mask =
             Self::combine_causal_mask(session, query, attn_mask, seq_len_q, seq_len_k, is_causal)?;
-        let batch_heads = batch_size * self.num_heads;
-
-        // Project + split into heads (mirrors forward_qkv_masked).
-        let q_flat = session.tensor_reshape(query, vec![batch_size * seq_len_q, embed_dim])?;
-        let q_proj = self.q_proj.forward(session, q_flat)?;
-        let q = session.tensor_reshape(q_proj, vec![batch_size, seq_len_q, embed_dim])?;
-        let self_attention_input = query == key && key == value;
-        let k_flat = if self_attention_input {
-            q_flat
-        } else {
-            session.tensor_reshape(key, vec![batch_size * seq_len_k, embed_dim])?
-        };
-        let k_proj = self.k_proj.forward(session, k_flat)?;
-        let k = session.tensor_reshape(k_proj, vec![batch_size, seq_len_k, embed_dim])?;
-        let v_flat = if self_attention_input {
-            q_flat
-        } else {
-            session.tensor_reshape(value, vec![batch_size * seq_len_k, embed_dim])?
-        };
-        let v_proj = self.v_proj.forward(session, v_flat)?;
-        let v = session.tensor_reshape(v_proj, vec![batch_size, seq_len_k, embed_dim])?;
-
-        let split = |session: &mut FrankenTorchSession,
-                     t: TensorNodeId,
-                     seq: usize|
-         -> Result<TensorNodeId, AutogradError> {
-            let h =
-                session.tensor_reshape(t, vec![batch_size, seq, self.num_heads, self.head_dim])?;
-            let h = session.tensor_permute(h, vec![0, 2, 1, 3])?;
-            session.tensor_reshape(h, vec![batch_heads, seq, self.head_dim])
-        };
-        let q_heads = split(session, q, seq_len_q)?;
-        let k_heads = split(session, k, seq_len_k)?;
-        let v_heads = split(session, v, seq_len_k)?;
+        let [q_heads, k_heads, v_heads] = self.project_heads(session, &shape, query, key, value)?;
 
         // Build the weights once and use the same tensor for the output. This
         // keeps returned weights, masks, and their gradient graph consistent.
@@ -32627,7 +32631,7 @@ mod tests {
             assert_eq!(session.tensor_shape(lp).unwrap(), vec![0, 7]);
             let sum = session.tensor_sum(output).unwrap();
             let report = session.tensor_backward(sum).unwrap();
-            assert_eq!(session.tensor_gradient(&report, empty).unwrap(), &[]);
+            assert!(session.tensor_gradient(&report, empty).unwrap().is_empty());
             assert!(
                 session
                     .tensor_gradient(&report, model.head.weight)
@@ -33331,6 +33335,148 @@ mod tests {
     fn mha_rejects_non_divisible_embed_dim() {
         let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
         assert!(MultiheadAttention::new(&mut session, 5, 2).is_err());
+    }
+
+    #[test]
+    fn mha_distinct_kdim_vdim_trains_both_attention_paths() {
+        for dtype in [DType::F32, DType::F64] {
+            let mut initial = FrankenTorchSession::new(ExecutionMode::Strict);
+            let mha = MultiheadAttention::new_with_kdim_vdim(&mut initial, 2, 2, 1, 3, 0.0, dtype)
+                .unwrap();
+            let parameters = named_parameters(&mha, "");
+            for ((name, id), (expected_name, shape, values)) in parameters.iter().zip([
+                ("q_proj.weight", vec![2, 2], vec![1., 0., 0., 1.]),
+                ("q_proj.bias", vec![2], vec![0.; 2]),
+                ("k_proj.weight", vec![2, 1], vec![1., -2.]),
+                ("k_proj.bias", vec![2], vec![0.; 2]),
+                ("v_proj.weight", vec![2, 3], vec![1., 0., 1., 0., 1., -1.]),
+                ("v_proj.bias", vec![2], vec![0.; 2]),
+                ("out_proj.weight", vec![2, 2], vec![1., 0., 0., 1.]),
+                ("out_proj.bias", vec![2], vec![0.; 2]),
+            ]) {
+                assert_eq!(name, expected_name);
+                assert_eq!(initial.tensor_shape(*id).unwrap(), shape);
+                mixed_batchnorm_test_replace_values(&mut initial, *id, values);
+            }
+            // Two heads of width one. Softmax over two keys is a sigmoid of
+            // the score difference. The loss uses upstream weights [1, -2].
+            let p = 1. / (1. + (-1.5_f64).exp());
+            let r = 1. / (1. + 3.0_f64.exp());
+            let a = p * (1. - p);
+            let b = r * (1. - r);
+            let y = [3. + p, -3. + 2. * r];
+            for (batched, return_weights) in [(true, false), (false, true)] {
+                let mut session = initial.clone();
+                let shape = |rows, width| {
+                    if batched {
+                        vec![1, rows, width]
+                    } else {
+                        vec![rows, width]
+                    }
+                };
+                let q = bilinear_test_tensor(&mut session, &[1., 1.], &shape(1, 2), dtype, true);
+                let k = bilinear_test_tensor(&mut session, &[0.5, -1.], &shape(2, 1), dtype, true);
+                let v = bilinear_test_tensor(
+                    &mut session,
+                    &[1., 2., 3., -1., 1., 4.],
+                    &shape(2, 3),
+                    dtype,
+                    true,
+                );
+                let out = if return_weights {
+                    let (out, weights) = mha
+                        .forward_qkv_with_weights(&mut session, q, k, v, None, false, false)
+                        .unwrap();
+                    assert_eq!(session.tensor_shape(weights).unwrap(), [2, 1, 2]);
+                    assert_typed_convolution_close(
+                        &session.tensor_values_lossy_f64(weights).unwrap(),
+                        &[p, 1. - p, r, 1. - r],
+                        dtype,
+                    );
+                    out
+                } else {
+                    mha.forward_qkv(&mut session, q, k, v).unwrap()
+                };
+                assert_eq!(session.tensor_shape(out).unwrap(), shape(1, 2));
+                assert_typed_convolution_close(
+                    &session.tensor_values_lossy_f64(out).unwrap(),
+                    &y,
+                    dtype,
+                );
+                let seed =
+                    bilinear_test_tensor(&mut session, &[1., -2.], &shape(1, 2), dtype, false);
+                let weighted = session.tensor_mul(out, seed).unwrap();
+                let loss = session.tensor_sum(weighted).unwrap();
+                let report = session.tensor_backward(loss).unwrap();
+                for (node, expected) in [
+                    (q, vec![1.5 * a, 12. * b]),
+                    (k, vec![a + 8. * b, -a - 8. * b]),
+                    (
+                        v,
+                        vec![
+                            p,
+                            -2. * r,
+                            p + 2. * r,
+                            1. - p,
+                            -2. * (1. - r),
+                            1. - p + 2. * (1. - r),
+                        ],
+                    ),
+                    (mha.q_proj.weight, vec![1.5 * a, 1.5 * a, 12. * b, 12. * b]),
+                    (mha.q_proj.bias.unwrap(), vec![1.5 * a, 12. * b]),
+                    (mha.k_proj.weight, vec![1.5 * a, -6. * b]),
+                    (mha.k_proj.bias.unwrap(), vec![0., 0.]),
+                    (
+                        mha.v_proj.weight,
+                        vec![
+                            2. * p - 1.,
+                            1. + p,
+                            4. - p,
+                            2. - 4. * r,
+                            -2. * (1. + r),
+                            -2. * (4. - r),
+                        ],
+                    ),
+                    (mha.v_proj.bias.unwrap(), vec![1., -2.]),
+                    (mha.out_proj.weight, vec![y[0], y[1], -2. * y[0], -2. * y[1]]),
+                    (mha.out_proj.bias.unwrap(), vec![1., -2.]),
+                ] {
+                    assert_typed_convolution_close(
+                        session.tensor_gradient(&report, node).unwrap(),
+                        &expected,
+                        dtype,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mha_distinct_kdim_vdim_preflights_widths_before_recording() {
+        let mut s = FrankenTorchSession::new(ExecutionMode::Hardened);
+        for (kdim, vdim) in [(0, 3), (1, 0), (1, usize::MAX)] {
+            let before = s.autograd_graph_node_count();
+            assert!(
+                MultiheadAttention::new_with_kdim_vdim(&mut s, 2, 2, kdim, vdim, 0., DType::F64)
+                    .is_err()
+            );
+            assert_eq!(before, s.autograd_graph_node_count());
+        }
+        let mha =
+            MultiheadAttention::new_with_kdim_vdim(&mut s, 2, 2, 1, 3, 0., DType::F64).unwrap();
+        let q = s.zeros(vec![2, 2], true).unwrap();
+        let k = s.zeros(vec![3, 1], true).unwrap();
+        let v = s.zeros(vec![3, 3], true).unwrap();
+        let before = s.autograd_graph_node_count();
+        for (key, value) in [(v, k), (q, v), (k, k)] {
+            assert!(mha.forward_qkv(&mut s, q, key, value).is_err());
+            assert!(
+                mha.forward_qkv_with_weights(&mut s, q, key, value, None, false, false)
+                    .is_err()
+            );
+        }
+        assert!(s.with_no_grad(|s| mha.forward(s, q)).is_err());
+        assert_eq!(before, s.autograd_graph_node_count());
     }
 
     #[test]
