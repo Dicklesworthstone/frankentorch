@@ -1989,13 +1989,20 @@ fn read_complex64_payload(
         key,
         "truncated complex64 data",
     )?;
-    let mut values = Vec::with_capacity(numel);
-    for chunk in payload.as_chunks::<8>().0 {
-        let re = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let im = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        values.push(Complex64::new(re, im));
-    }
-    Ok(values)
+    Ok(decode_complex64_values(payload))
+}
+
+fn decode_complex64_values(payload: &[u8]) -> Vec<Complex64> {
+    let (chunks, remainder) = payload.as_chunks::<8>();
+    debug_assert!(remainder.is_empty());
+    chunks
+        .iter()
+        .map(|chunk| {
+            let re = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let im = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            Complex64::new(re, im)
+        })
+        .collect()
 }
 
 fn read_complex128_payload(
@@ -2945,8 +2952,9 @@ fn ft_dtype_to_st(dtype: DType) -> Result<StDtype, TensorIOError> {
                 ),
             })
         }
-        DType::Complex64 | DType::Complex128 => Err(TensorIOError::Corrupt {
-            reason: format!("complex dtypes ({dtype:?}) are not supported by SafeTensors"),
+        DType::Complex64 => Ok(StDtype::C64),
+        DType::Complex128 => Err(TensorIOError::Corrupt {
+            reason: "SafeTensors has no Complex128 dtype".to_string(),
         }),
     }
 }
@@ -2958,6 +2966,7 @@ fn st_dtype_to_ft(dtype: StDtype) -> Result<DType, TensorIOError> {
         StDtype::F32 => Ok(DType::F32),
         StDtype::F16 => Ok(DType::F16),
         StDtype::BF16 => Ok(DType::BF16),
+        StDtype::C64 => Ok(DType::Complex64),
         StDtype::I64 | StDtype::I32 | StDtype::BOOL => Err(TensorIOError::Corrupt {
             reason: format!(
                 "integer/bool SafeTensors dtype ({dtype:?}) is unsupported by the DenseTensor loader"
@@ -3264,11 +3273,11 @@ pub fn save_safetensors_to_bytes(
     })
 }
 
-/// Save floating, I64, I32, and Boolean tensors together in SafeTensors format.
+/// Save floating, Complex64, I64, I32, and Boolean tensors together in SafeTensors format.
 ///
 /// All entries are validated and encoded before opening the destination, so an
 /// unsupported dtype or invalid layout leaves an existing checkpoint untouched.
-/// Complex and quantized tensors are rejected rather than converted lossily.
+/// Complex128 and quantized tensors have no lossless mapping in this bridge.
 pub fn save_typed_safetensors<P: AsRef<Path>>(
     state_dict: &BTreeMap<String, TypedStateEntry>,
     path: P,
@@ -3330,7 +3339,7 @@ pub fn load_safetensors_from_bytes(
     Ok(result)
 }
 
-/// Load a mixed floating/integer/Boolean SafeTensors state dict onto the CPU.
+/// Load a mixed floating, Complex64, integer, or Boolean SafeTensors state dict onto the CPU.
 pub fn load_typed_safetensors<P: AsRef<Path>>(
     path: P,
 ) -> Result<BTreeMap<String, TypedStateEntry>, TensorIOError> {
@@ -3425,6 +3434,9 @@ fn load_dense_safetensors_view(
                 values.push(BFloat16::from_le_bytes(*chunk));
             }
             DenseTensor::from_storage_bf16(meta, values)?
+        }
+        DType::Complex64 => {
+            DenseTensor::from_storage_complex64(meta, decode_complex64_values(raw_data))?
         }
         _ => {
             return Err(TensorIOError::Corrupt {
@@ -6069,7 +6081,7 @@ mod tests {
 
     fn external_typed_safetensors_fixture() -> Vec<u8> {
         // Written from the public wire format, independently of either encoder.
-        let header = br#"{"counter":{"dtype":"I64","shape":[],"data_offsets":[0,8]},"ids":{"dtype":"I32","shape":[2],"data_offsets":[8,16]},"mask":{"dtype":"BOOL","shape":[2,2],"data_offsets":[16,20]},"weight":{"dtype":"F32","shape":[2],"data_offsets":[20,28]},"empty":{"dtype":"I64","shape":[2,0,3],"data_offsets":[28,28]},"__metadata__":{"format":"pt","purpose":"mixed checkpoint"}}"#;
+        let header = br#"{"counter":{"dtype":"I64","shape":[],"data_offsets":[0,8]},"ids":{"dtype":"I32","shape":[2],"data_offsets":[8,16]},"mask":{"dtype":"BOOL","shape":[2,2],"data_offsets":[16,20]},"weight":{"dtype":"F32","shape":[2],"data_offsets":[20,28]},"empty":{"dtype":"I64","shape":[2,0,3],"data_offsets":[28,28]},"spectrum":{"dtype":"C64","shape":[],"data_offsets":[28,36]},"__metadata__":{"format":"pt","purpose":"mixed checkpoint"}}"#;
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
         bytes.extend_from_slice(header);
@@ -6079,6 +6091,8 @@ mod tests {
         bytes.extend_from_slice(&[0, 1, 1, 0]);
         bytes.extend_from_slice(&0x8000_0000_u32.to_le_bytes());
         bytes.extend_from_slice(&0x7fc0_1234_u32.to_le_bytes());
+        // One C64 scalar, real -0.0 followed by an imaginary NaN with payload 0x1234.
+        bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x80, 0x34, 0x12, 0xc0, 0x7f]);
         bytes
     }
 
@@ -6086,7 +6100,11 @@ mod tests {
     fn typed_safetensors_loads_external_mixed_dtype_fixture_exactly() {
         let state = super::load_typed_safetensors_from_bytes(&external_typed_safetensors_fixture())
             .unwrap();
-        assert_eq!(state.len(), 5);
+        assert_eq!(state.len(), 6);
+        let spectrum = state["spectrum"].as_dense().unwrap();
+        assert!(spectrum.meta().shape().is_empty());
+        let z = spectrum.contiguous_values_complex64().unwrap()[0];
+        assert_eq!((z.re.to_bits(), z.im.to_bits()), (0x8000_0000, 0x7fc0_1234));
         assert_eq!(state["counter"].dtype(), DType::I64);
         assert!(state["counter"].meta().shape().is_empty());
         assert_eq!(
@@ -6173,6 +6191,12 @@ mod tests {
                 [0x8000_0000_u32.to_le_bytes(), 0x7fc0_1234_u32.to_le_bytes()].concat(),
             ),
             ("empty", "I64", json!([2, 0, 3]), Vec::new()),
+            (
+                "spectrum",
+                "C64",
+                json!([]),
+                vec![0x00, 0x00, 0x00, 0x80, 0x34, 0x12, 0xc0, 0x7f],
+            ),
         ];
         for (name, dtype, shape, raw) in expected {
             assert_eq!(header[name]["dtype"], dtype);
@@ -6388,9 +6412,9 @@ mod tests {
         let path = test_temp_path("typed_safetensors_preserve_existing.safetensors");
         let original = external_typed_safetensors_fixture();
         std::fs::write(&path, &original).unwrap();
-        let complex = DenseTensor::from_storage_complex64(
-            TensorMeta::from_shape(vec![1], DType::Complex64, Device::Cpu),
-            vec![ft_core::Complex64::new(1.0, 2.0)],
+        let complex = DenseTensor::from_storage_complex128(
+            TensorMeta::from_shape(vec![1], DType::Complex128, Device::Cpu),
+            vec![ft_core::Complex128::new(1.0, 2.0)],
         )
         .unwrap();
         let strided = DenseTensor::from_storage(
@@ -6724,6 +6748,50 @@ mod tests {
         bytes.extend_from_slice(&header_bytes);
         bytes.extend_from_slice(raw_payload);
         bytes
+    }
+
+    #[test]
+    fn safetensors_complex64_preserves_view_offsets_empty_shapes_and_component_bits() {
+        use ft_core::Complex64;
+
+        let sentinel = Complex64::new(99.0, -99.0);
+        let view = DenseTensor::from_storage_complex64(
+            TensorMeta::from_shape(vec![2], DType::Complex64, Device::Cpu).with_storage_offset(1),
+            vec![
+                sentinel,
+                Complex64::new(-0.0, f32::from_bits(0x7fc0_0055)),
+                Complex64::new(f32::NEG_INFINITY, f32::from_bits(1)),
+                sentinel,
+            ],
+        )
+        .unwrap();
+        let empty = DenseTensor::from_contiguous_values_complex64(vec![], vec![2, 0], Device::Cpu)
+            .unwrap();
+        let state = BTreeMap::from([("phase".to_string(), view), ("empty".to_string(), empty)]);
+        let path = test_temp_path("ft_complex64.safetensors");
+        super::save_safetensors(&state, &path, None).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let file = super::SafeTensors::deserialize(&bytes).unwrap();
+        let phase = file.tensor("phase").unwrap();
+        assert_eq!(phase.dtype(), super::StDtype::C64);
+        assert_eq!(phase.shape(), &[2]);
+        assert_eq!(
+            phase.data(),
+            &[
+                0, 0, 0, 0x80, 0x55, 0, 0xc0, 0x7f, 0, 0, 0x80, 0xff, 1, 0, 0, 0,
+            ]
+        );
+        let restored = super::load_safetensors(&path).unwrap();
+        assert_eq!(restored["empty"].meta().shape(), &[2, 0]);
+        let values = restored["phase"].contiguous_values_complex64().unwrap();
+        let bits: Vec<_> = values
+            .iter()
+            .map(|z| (z.re.to_bits(), z.im.to_bits()))
+            .collect();
+        assert_eq!(bits, [(0x8000_0000, 0x7fc0_0055), (0xff80_0000, 1)]);
+        let truncated = malformed_safetensors_bytes("C64", &[1], &[0; 7]);
+        assert!(super::load_safetensors_from_bytes(&truncated).is_err());
+        assert!(super::load_typed_safetensors_from_bytes(&truncated).is_err());
     }
 
     #[test]
