@@ -1632,8 +1632,9 @@ impl fmt::Debug for CustomFunctionRecord {
 #[derive(Debug, Clone)]
 pub struct Tape {
     nodes: Vec<Node>,
-    consumed: bool,
-    consumed_boundary: usize,
+    /// Only non-leaf nodes executed by an unretained backward are consumed.
+    /// Appending another graph must neither invalidate it nor revive ancestors.
+    consumed_nodes: Vec<bool>,
     grad_enabled: bool,
 }
 
@@ -1641,8 +1642,7 @@ impl Default for Tape {
     fn default() -> Self {
         Self {
             nodes: Vec::new(),
-            consumed: false,
-            consumed_boundary: 0,
+            consumed_nodes: Vec::new(),
             grad_enabled: true,
         }
     }
@@ -3329,9 +3329,6 @@ impl Tape {
         root: NodeId,
         options: BackwardOptions,
     ) -> Result<BackwardReport, AutogradError> {
-        if self.consumed && root.0 < self.consumed_boundary {
-            return Err(AutogradError::GraphConsumed);
-        }
         if root.0 >= self.nodes.len() {
             return Err(AutogradError::UnknownNode(root));
         }
@@ -3380,6 +3377,9 @@ impl Tape {
         while let Some(node_id) = queue.pop() {
             let incoming = grads[node_id.0];
             execution_order.push(node_id);
+            if !self.nodes[node_id.0].requires_grad {
+                continue;
+            }
 
             match self.nodes[node_id.0].op {
                 NodeOp::Leaf => {
@@ -4142,8 +4142,15 @@ impl Tape {
         };
 
         if !options.retain_graph {
-            self.consumed = true;
-            self.consumed_boundary = self.nodes.len();
+            self.consumed_nodes.resize(self.nodes.len(), false);
+            for (idx, &visited) in reachable.iter().enumerate() {
+                if visited
+                    && self.nodes[idx].requires_grad
+                    && !matches!(self.nodes[idx].op, NodeOp::Leaf)
+                {
+                    self.consumed_nodes[idx] = true;
+                }
+            }
         }
 
         Ok(BackwardReport {
@@ -4165,6 +4172,16 @@ impl Tape {
                 continue;
             }
             reachable[node.0] = true;
+            // A no-grad result is a constant in this backward, even when its
+            // stored forward op refers to a trainable or consumed ancestor.
+            if !self.nodes[node.0].requires_grad {
+                continue;
+            }
+            if !matches!(self.nodes[node.0].op, NodeOp::Leaf)
+                && self.consumed_nodes.get(node.0).copied().unwrap_or(false)
+            {
+                return Err(AutogradError::GraphConsumed);
+            }
 
             match self.nodes[node.0].op {
                 NodeOp::Leaf => {}
@@ -4238,7 +4255,7 @@ impl Tape {
         let mut pending = vec![0usize; self.nodes.len()];
 
         for (idx, node) in self.nodes.iter().enumerate() {
-            if !reachable[idx] {
+            if !reachable[idx] || !node.requires_grad {
                 continue;
             }
             match node.op {
@@ -4351,8 +4368,8 @@ pub struct TensorTape {
     persistent_sparse_rows: BTreeMap<usize, BTreeSet<usize>>,
     tensor_hooks: BTreeMap<usize, Vec<TensorHookRegistration>>,
     next_tensor_hook_id: u64,
-    consumed: bool,
-    consumed_boundary: usize,
+    /// Per-node graph lifetime; leaves remain reusable across training steps.
+    consumed_nodes: Vec<bool>,
     grad_enabled: bool,
     custom_functions: BTreeMap<usize, CustomFunctionRecord>,
     /// Forward versions of custom-function inputs, keyed by function id.
@@ -4418,8 +4435,7 @@ impl Default for TensorTape {
             persistent_sparse_rows: BTreeMap::new(),
             tensor_hooks: BTreeMap::new(),
             next_tensor_hook_id: 1,
-            consumed: false,
-            consumed_boundary: 0,
+            consumed_nodes: Vec::new(),
             grad_enabled: true,
             custom_functions: BTreeMap::new(),
             custom_function_input_versions: BTreeMap::new(),
@@ -4524,12 +4540,7 @@ impl TensorTape {
         self.persistent_sparse_rows.retain(|&id, _| id < boundary);
         self.tensor_hooks.retain(|&id, _| id < boundary);
         self.retains_grad.retain(|&id| id < boundary);
-        if self.consumed_boundary > boundary {
-            self.consumed_boundary = boundary;
-        }
-        if boundary == 0 {
-            self.consumed = false;
-        }
+        self.consumed_nodes.truncate(boundary);
     }
 
     /// Free the entire autograd tape (equivalent to `truncate_graph_to(0)`).
@@ -4646,6 +4657,11 @@ impl TensorTape {
         node.op = TensorNodeOp::Leaf;
         self.persistent_grads.remove(&id.0);
         self.persistent_sparse_rows.remove(&id.0);
+        self.native_input_versions.remove(&id.0);
+        self.transpose_input_versions.remove(&id.0);
+        if let Some(consumed) = self.consumed_nodes.get_mut(id.0) {
+            *consumed = false;
+        }
         Ok(())
     }
 
@@ -12680,14 +12696,15 @@ impl TensorTape {
     /// Checking only the newly recorded surrogate would let callers bypass the
     /// consumed-graph guard by wrapping an old output in another operation.
     pub fn validate_backward_root(&self, root: TensorNodeId) -> Result<(), AutogradError> {
-        if self.consumed && root.0 < self.consumed_boundary {
-            return Err(AutogradError::TensorGraphConsumed);
-        }
+        self.validated_backward_reachable(root).map(|_| ())
+    }
+
+    fn validated_backward_reachable(&self, root: TensorNodeId) -> Result<Vec<bool>, AutogradError> {
         let node = self.node(root)?;
         if !node.requires_grad {
             return Err(AutogradError::TensorRootDoesNotRequireGrad { node: root });
         }
-        Ok(())
+        self.compute_reachable(root)
     }
 
     #[allow(clippy::needless_range_loop)]
@@ -12697,7 +12714,10 @@ impl TensorTape {
         options: BackwardOptions,
         accumulate_grad: bool,
     ) -> Result<TensorBackwardReport, AutogradError> {
-        self.validate_backward_root(root)?;
+        // Inspect the entire gradient graph before hooks, persistent gradients,
+        // or differentiable backward can mutate any state.
+        let setup_started = std::time::Instant::now();
+        let reachable = self.validated_backward_reachable(root)?;
         if options.create_graph {
             // Differentiable backward builds a graph even when the caller has
             // disabled forward recording. Routing adjoints use ordinary tensor
@@ -12706,7 +12726,7 @@ impl TensorTape {
             let previous = self.grad_enabled;
             self.grad_enabled = true;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.backward_create_graph(root, options, accumulate_grad)
+                self.backward_create_graph(root, options, accumulate_grad, reachable)
             }));
             self.grad_enabled = previous;
             return match result {
@@ -12714,7 +12734,6 @@ impl TensorTape {
                 Err(payload) => std::panic::resume_unwind(payload),
             };
         }
-        let setup_started = std::time::Instant::now();
         let mut reentrant_guard_triggered = false;
         let mut hardened_fallback_used = false;
         if options.current_reentrant_depth > options.max_reentrant_depth {
@@ -12735,7 +12754,6 @@ impl TensorTape {
         let reentrant_depth = options
             .current_reentrant_depth
             .min(options.max_reentrant_depth);
-        let reachable = self.compute_reachable(root)?;
         self.assert_native_input_versions(&reachable)?;
         let mut pending = self.compute_dependencies(&reachable)?;
         let dependency_snapshot = pending.clone();
@@ -12770,6 +12788,10 @@ impl TensorTape {
         let loop_started = std::time::Instant::now();
 
         while let Some(node_id) = queue.pop() {
+            if !self.nodes[node_id.0].requires_grad {
+                execution_order.push(node_id);
+                continue;
+            }
             // Move this node's accumulated gradient OUT of `grads` (no clone) and
             // run its hooks on the owned buffer — the no-hook common case is a
             // zero-copy take. Operating on an owned `incoming` (rather than a
@@ -17074,8 +17096,15 @@ impl TensorTape {
 
         self.accumulate_persistent_gradients(&gradients, &sparse_gradients, accumulate_grad)?;
         if !options.retain_graph {
-            self.consumed = true;
-            self.consumed_boundary = self.nodes.len();
+            self.consumed_nodes.resize(self.nodes.len(), false);
+            for (idx, &visited) in reachable.iter().enumerate() {
+                if visited
+                    && self.nodes[idx].requires_grad
+                    && !matches!(self.nodes[idx].op, TensorNodeOp::Leaf)
+                {
+                    self.consumed_nodes[idx] = true;
+                }
+            }
         }
 
         // First-order backward never produces differentiable gradient *nodes* (only the
@@ -17144,22 +17173,13 @@ impl TensorTape {
         root: TensorNodeId,
         options: BackwardOptions,
         accumulate_grad: bool,
+        reachable: Vec<bool>,
     ) -> Result<TensorBackwardReport, AutogradError> {
-        // create_graph implies retain_graph
-        if self.consumed && root.0 < self.consumed_boundary {
-            return Err(AutogradError::TensorGraphConsumed);
-        }
-        if root.0 >= self.nodes.len() {
-            return Err(AutogradError::UnknownTensorNode(root));
-        }
-        if !self.nodes[root.0].requires_grad {
-            return Err(AutogradError::TensorRootDoesNotRequireGrad { node: root });
-        }
-
-        // Snapshot the node count at start; only original nodes participate in backward
+        // create_graph implies retain_graph. The caller already validated every
+        // reachable ancestor before enabling recording or appending nodes.
+        // Only original nodes participate in this backward.
         let orig_node_count = self.nodes.len();
 
-        let reachable = self.compute_reachable(root)?;
         self.assert_native_input_versions(&reachable)?;
         let mut pending = self.compute_dependencies(&reachable)?;
 
@@ -17184,6 +17204,9 @@ impl TensorTape {
                 continue;
             }
             execution_order.push(node_id);
+            if !self.nodes[node_id.0].requires_grad {
+                continue;
+            }
             let incoming_id = match grad_nodes[node_id.0] {
                 Some(id) => self.cg_to_f64(id)?,
                 None => continue,
@@ -21489,6 +21512,14 @@ impl TensorTape {
                 continue;
             }
             reachable[node.0] = true;
+            if !self.nodes[node.0].requires_grad {
+                continue;
+            }
+            if !matches!(self.nodes[node.0].op, TensorNodeOp::Leaf)
+                && self.consumed_nodes.get(node.0).copied().unwrap_or(false)
+            {
+                return Err(AutogradError::TensorGraphConsumed);
+            }
 
             match self.nodes[node.0].op {
                 TensorNodeOp::Leaf => {}
@@ -21658,7 +21689,7 @@ impl TensorTape {
 
         let mut pending = vec![0usize; self.nodes.len()];
         for (idx, node) in self.nodes.iter().enumerate() {
-            if !reachable[idx] {
+            if !reachable[idx] || !node.requires_grad {
                 continue;
             }
 
@@ -29754,7 +29785,7 @@ mod tests {
         assert_eq!(report.gradient(x), Some(1.0));
         assert_eq!(report.gradient(y), Some(1.0));
         assert!(
-            tape.consumed,
+            tape.consumed_nodes[z.0],
             "tape should be consumed after default backward"
         );
     }
@@ -29790,7 +29821,7 @@ mod tests {
             .backward_with_options(out, opts)
             .expect("first backward with retain_graph=true");
         assert!(
-            !tape.consumed,
+            tape.consumed_nodes.is_empty(),
             "tape should NOT be consumed when retain_graph=true"
         );
 
@@ -29798,7 +29829,7 @@ mod tests {
         assert_eq!(first.gradient(x), second.gradient(x));
         assert_eq!(first.gradient(y), second.gradient(y));
         assert!(
-            tape.consumed,
+            tape.consumed_nodes[out.0],
             "tape should be consumed after default backward"
         );
     }
@@ -29812,7 +29843,7 @@ mod tests {
         let report = tape.backward(z).expect("first backward should succeed");
         assert!(report.gradient(x).is_some());
         assert!(
-            tape.consumed,
+            tape.consumed_nodes[z.0],
             "tensor tape should be consumed after default backward"
         );
     }
@@ -29847,7 +29878,7 @@ mod tests {
             .backward_with_options(z, opts)
             .expect("first backward with retain_graph=true");
         assert!(
-            !tape.consumed,
+            tape.consumed_nodes.is_empty(),
             "tensor tape should NOT be consumed when retain_graph=true"
         );
 
@@ -29855,7 +29886,7 @@ mod tests {
         assert_eq!(first.gradient(x), second.gradient(x));
         assert_eq!(first.gradient(y), second.gradient(y));
         assert!(
-            tape.consumed,
+            tape.consumed_nodes[z.0],
             "tensor tape should be consumed after default backward"
         );
     }
@@ -29919,7 +29950,7 @@ mod tests {
         assert_eq!(node_count_before, 4, "should have 4 nodes: x, y, sum, out");
 
         let report = tape.backward(out).expect("backward");
-        assert!(tape.consumed, "tape should be consumed");
+        assert!(tape.consumed_nodes[out.0], "output should be consumed");
         assert!(report.gradient(x).is_some());
         assert!(report.gradient(y).is_some());
 
@@ -29931,6 +29962,395 @@ mod tests {
 
         // Node count is unchanged (nodes aren't removed, just marked consumed)
         assert_eq!(tape.node_count(), node_count_before);
+    }
+
+    #[test]
+    fn scalar_graph_lifetime_keeps_independent_graphs_and_leaves_reusable() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            let mut tape = Tape::new();
+            let x = tape.leaf(2.0, true);
+            let square = tape.mul(x, x, mode).unwrap().0;
+            let other_square = tape.mul(x, x, mode).unwrap().0;
+            let cube = tape.mul(other_square, x, mode).unwrap().0;
+            let options = BackwardOptions::for_mode(mode);
+            assert_eq!(
+                tape.backward_with_options(square, options)
+                    .unwrap()
+                    .gradient(x),
+                Some(4.0)
+            );
+            assert_eq!(
+                tape.backward_with_options(cube, options)
+                    .unwrap()
+                    .gradient(x),
+                Some(12.0)
+            );
+            for _ in 0..2 {
+                assert_eq!(
+                    tape.backward_with_options(x, options).unwrap().gradient(x),
+                    Some(1.0)
+                );
+            }
+            assert!(matches!(
+                tape.backward_with_options(square, options),
+                Err(AutogradError::GraphConsumed)
+            ));
+            assert!(matches!(
+                tape.backward_with_options(cube, options),
+                Err(AutogradError::GraphConsumed)
+            ));
+        }
+    }
+
+    #[test]
+    fn scalar_graph_lifetime_rejects_ancestors_but_stops_at_no_grad_values() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            let mut tape = Tape::new();
+            let x = tape.leaf(2.0, true);
+            let shared = tape.mul(x, x, mode).unwrap().0;
+            let first = tape.mul(shared, x, mode).unwrap().0;
+            let sibling = tape.neg(shared, mode).unwrap().0;
+            let independent = tape.mul(x, x, mode).unwrap().0;
+            let options = BackwardOptions::for_mode(mode);
+            assert_eq!(
+                tape.backward_with_options(first, options)
+                    .unwrap()
+                    .gradient(x),
+                Some(12.0)
+            );
+            let wrapper = tape.neg(shared, mode).unwrap().0;
+            let count = tape.node_count();
+            tape.set_grad_enabled(false);
+            for root in [sibling, wrapper] {
+                assert!(matches!(
+                    tape.backward_with_options(root, options.with_retain_graph(true)),
+                    Err(AutogradError::GraphConsumed)
+                ));
+                assert_eq!(tape.node_count(), count);
+                assert!(!tape.is_grad_enabled());
+            }
+            let constant = tape.mul(shared, shared, mode).unwrap().0;
+            tape.set_grad_enabled(true);
+            let product = tape.mul(x, constant, mode).unwrap().0;
+            let report = tape.backward_with_options(product, options).unwrap();
+            assert_eq!(report.gradient(x), Some(16.0));
+            assert_eq!(report.gradient(shared), None);
+            assert_eq!(report.gradient(constant), None);
+            assert_eq!(
+                tape.backward_with_options(independent, options)
+                    .unwrap()
+                    .gradient(x),
+                Some(4.0)
+            );
+        }
+    }
+
+    #[test]
+    fn tensor_graph_lifetime_keeps_independent_graphs_and_leaves_reusable() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for f32_leaf in [false, true] {
+                for grad_enabled in [false, true] {
+                    let mut tape = TensorTape::new();
+                    let x = routing_leaf(&mut tape, &[2.0, 3.0], &[2], f32_leaf);
+                    let square = tape.mul(x, x, mode).unwrap().0;
+                    let other_square = tape.mul(x, x, mode).unwrap().0;
+                    let cube = tape.mul(other_square, x, mode).unwrap().0;
+                    let options = BackwardOptions::for_mode(mode);
+                    tape.set_grad_enabled(grad_enabled);
+                    let first = tape.backward_with_options(square, options).unwrap();
+                    assert_eq!(first.gradient(x).unwrap(), &[4.0, 6.0]);
+                    let second = tape.backward_with_options(cube, options).unwrap();
+                    assert_eq!(second.gradient(x).unwrap(), &[12.0, 27.0]);
+                    assert_eq!(
+                        tape.tensor_accumulated_gradient(x).unwrap().unwrap(),
+                        &[16.0, 33.0]
+                    );
+                    for _ in 0..2 {
+                        let report = tape.backward_with_options(x, options).unwrap();
+                        assert_eq!(report.gradient(x).unwrap(), &[1.0, 1.0]);
+                    }
+                    assert_eq!(
+                        tape.tensor_accumulated_gradient(x).unwrap().unwrap(),
+                        &[18.0, 35.0]
+                    );
+                    assert_eq!(tape.is_grad_enabled(), grad_enabled);
+                    assert!(matches!(
+                        tape.backward_with_options(square, options),
+                        Err(AutogradError::TensorGraphConsumed)
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tensor_graph_lifetime_rejects_shared_ancestors_before_any_side_effects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for f32_leaf in [false, true] {
+                let mut tape = TensorTape::new();
+                let x = routing_leaf(&mut tape, &[2.0, 3.0], &[2], f32_leaf);
+                let shared = tape.mul(x, x, mode).unwrap().0;
+                let first = tape.mul(shared, x, mode).unwrap().0;
+                let sibling = tape.neg(shared, mode).unwrap().0;
+                let independent = tape.mul(x, x, mode).unwrap().0;
+                tape.tensor_retain_grad(shared).unwrap();
+                tape.backward_with_options(first, BackwardOptions::for_mode(mode))
+                    .unwrap();
+
+                let events = Arc::new(AtomicUsize::new(0));
+                let backward_events = Arc::clone(&events);
+                let graph_events = Arc::clone(&events);
+                // A newly appended custom function must not revive shared.
+                // Both backward callbacks would be observable side effects.
+                let wrapper = tape
+                    .apply_function_with_create_graph(
+                        &[shared],
+                        |_ctx, inputs| Ok((inputs[0].0.to_vec(), inputs[0].1.to_vec())),
+                        move |_ctx, grads| {
+                            backward_events.fetch_add(1, Ordering::SeqCst);
+                            Ok(vec![Some(grads[0].to_vec())])
+                        },
+                        move |_ctx, grads, _inputs, _tape| {
+                            graph_events.fetch_add(1, Ordering::SeqCst);
+                            Ok(vec![Some(grads[0])])
+                        },
+                    )
+                    .unwrap();
+                for node in [x, sibling, wrapper] {
+                    let hook_events = Arc::clone(&events);
+                    tape.register_tensor_hook(node, move |_| {
+                        hook_events.fetch_add(1, Ordering::SeqCst);
+                        Ok(None)
+                    })
+                    .unwrap();
+                }
+                let leaf_before = tape.tensor_accumulated_gradient_values(x).unwrap();
+                let shared_before = tape.tensor_accumulated_gradient_values(shared).unwrap();
+                let count = tape.node_count();
+                for root in [sibling, wrapper] {
+                    for create_graph in [false, true] {
+                        for grad_enabled in [false, true] {
+                            tape.set_grad_enabled(grad_enabled);
+                            assert!(matches!(
+                                tape.validate_backward_root(root),
+                                Err(AutogradError::TensorGraphConsumed)
+                            ));
+                            let options = BackwardOptions::for_mode(mode)
+                                .with_retain_graph(true)
+                                .with_create_graph(create_graph);
+                            assert!(matches!(
+                                tape.backward_with_options(root, options),
+                                Err(AutogradError::TensorGraphConsumed)
+                            ));
+                            assert!(matches!(
+                                tape.grad_with_options(root, options),
+                                Err(AutogradError::TensorGraphConsumed)
+                            ));
+                            assert_eq!(tape.node_count(), count);
+                            assert_eq!(tape.is_grad_enabled(), grad_enabled);
+                            assert_eq!(events.load(Ordering::SeqCst), 0);
+                            assert_eq!(
+                                tape.tensor_accumulated_gradient_values(x).unwrap(),
+                                leaf_before
+                            );
+                            assert_eq!(
+                                tape.tensor_accumulated_gradient_values(shared).unwrap(),
+                                shared_before
+                            );
+                        }
+                    }
+                }
+                tape.set_grad_enabled(true);
+                let report = tape
+                    .backward_with_options(independent, BackwardOptions::for_mode(mode))
+                    .unwrap();
+                assert_eq!(report.gradient(x).unwrap(), &[4.0, 6.0]);
+            }
+        }
+    }
+
+    #[test]
+    fn graph_lifetime_retention_and_create_graph_survive_unrelated_backward() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            let options = BackwardOptions::for_mode(mode);
+            let mut scalar = Tape::new();
+            let x = scalar.leaf(2.0, true);
+            let retained = scalar.mul(x, x, mode).unwrap().0;
+            let unrelated = scalar.mul(x, x, mode).unwrap().0;
+            scalar
+                .backward_with_options(retained, options.with_retain_graph(true))
+                .unwrap();
+            scalar.backward_with_options(unrelated, options).unwrap();
+            assert_eq!(
+                scalar
+                    .backward_with_options(retained, options)
+                    .unwrap()
+                    .gradient(x),
+                Some(4.0)
+            );
+
+            for f32_leaf in [false, true] {
+                for create_graph in [false, true] {
+                    let mut tape = TensorTape::new();
+                    let x = routing_leaf(&mut tape, &[2.0, 3.0], &[2], f32_leaf);
+                    let retained = tape.mul(x, x, mode).unwrap().0;
+                    let unrelated = tape.mul(x, x, mode).unwrap().0;
+                    let first = tape
+                        .grad_with_options(
+                            retained,
+                            options
+                                .with_retain_graph(!create_graph)
+                                .with_create_graph(create_graph),
+                        )
+                        .unwrap();
+                    assert_eq!(first.gradient(x).unwrap(), &[4.0, 6.0]);
+                    assert!(tape.tensor_accumulated_gradient(x).unwrap().is_none());
+                    tape.backward_with_options(unrelated, options).unwrap();
+                    let repeated = tape.backward_with_options(retained, options).unwrap();
+                    assert_eq!(repeated.gradient(x).unwrap(), &[4.0, 6.0]);
+                    if create_graph {
+                        // This derivative depends on x, not on the consumed
+                        // square's output, and remains a separate live graph.
+                        let derivative = first.gradient_node(x).unwrap();
+                        let second = tape.backward_with_options(derivative, options).unwrap();
+                        assert_eq!(second.gradient(x).unwrap(), &[2.0, 2.0]);
+                    }
+                    assert!(matches!(
+                        tape.backward_with_options(retained, options),
+                        Err(AutogradError::TensorGraphConsumed)
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tensor_graph_lifetime_no_grad_constants_cut_consumed_ancestry() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for f32_leaf in [false, true] {
+                for create_graph in [false, true] {
+                    let mut tape = TensorTape::new();
+                    let x = routing_leaf(&mut tape, &[2.0, 3.0], &[2], f32_leaf);
+                    let spent = tape.mul(x, x, mode).unwrap().0;
+                    let options = BackwardOptions::for_mode(mode);
+                    tape.backward_with_options(spent, options).unwrap();
+                    tape.set_grad_enabled(false);
+                    let constant = tape.mul(spent, spent, mode).unwrap().0;
+                    tape.set_grad_enabled(true);
+                    let product = tape.mul(x, constant, mode).unwrap().0;
+                    let report = tape
+                        .backward_with_options(product, options.with_create_graph(create_graph))
+                        .unwrap();
+                    assert_eq!(report.gradient(x).unwrap(), &[16.0, 81.0]);
+                    assert!(report.gradient(spent).is_none());
+                    assert!(report.gradient(constant).is_none());
+                    assert_eq!(
+                        tape.tensor_accumulated_gradient(x).unwrap().unwrap(),
+                        &[20.0, 87.0]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tensor_graph_lifetime_truncation_reuses_ids_without_reviving_survivors() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for f32_leaf in [false, true] {
+                let mut tape = TensorTape::new();
+                let x = routing_leaf(&mut tape, &[2.0, 3.0], &[2], f32_leaf);
+                let spent = tape.mul(x, x, mode).unwrap().0;
+                let boundary = tape.node_count();
+                let temporary = tape.mul(x, x, mode).unwrap().0;
+                let options = BackwardOptions::for_mode(mode);
+                tape.backward_with_options(spent, options).unwrap();
+                tape.backward_with_options(temporary, options).unwrap();
+                tape.truncate_graph_to(boundary);
+                let replacement = tape.mul(x, x, mode).unwrap().0;
+                assert_eq!(replacement, temporary);
+                let report = tape.backward_with_options(replacement, options).unwrap();
+                assert_eq!(report.gradient(x).unwrap(), &[4.0, 6.0]);
+                assert!(matches!(
+                    tape.backward_with_options(spent, options),
+                    Err(AutogradError::TensorGraphConsumed)
+                ));
+
+                tape.clear_graph();
+                let fresh = routing_leaf(&mut tape, &[2.0, 3.0], &[2], f32_leaf);
+                assert_eq!(fresh.0, 0);
+                let square = tape.mul(fresh, fresh, mode).unwrap().0;
+                let report = tape.backward_with_options(square, options).unwrap();
+                assert_eq!(report.gradient(fresh).unwrap(), &[4.0, 6.0]);
+                assert_eq!(
+                    tape.tensor_accumulated_gradient(fresh).unwrap().unwrap(),
+                    &[4.0, 6.0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tensor_graph_lifetime_detach_reenables_a_leaf_without_old_saved_versions() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for f32_leaf in [false, true] {
+                let mut tape = TensorTape::new();
+                let x = routing_leaf(&mut tape, &[2.0, 3.0], &[2], f32_leaf);
+                let output = tape.mul(x, x, mode).unwrap().0;
+                let options = BackwardOptions::for_mode(mode);
+                tape.backward_with_options(output, options).unwrap();
+                tape.detach_tensor_in_place(output).unwrap();
+                if f32_leaf {
+                    tape.update_tensor_values_f32(x, vec![11.0, 13.0]).unwrap();
+                } else {
+                    tape.update_tensor_values(x, vec![11.0, 13.0]).unwrap();
+                }
+                tape.set_tensor_requires_grad(output, true).unwrap();
+                for _ in 0..2 {
+                    let report = tape.backward_with_options(output, options).unwrap();
+                    assert_eq!(report.gradient(output).unwrap(), &[1.0, 1.0]);
+                    assert!(report.gradient(x).is_none());
+                }
+                let square = tape.mul(output, output, mode).unwrap().0;
+                let report = tape.backward_with_options(square, options).unwrap();
+                assert_eq!(report.gradient(output).unwrap(), &[8.0, 18.0]);
+                assert!(report.gradient(x).is_none());
+                assert_eq!(
+                    tape.tensor_accumulated_gradient(output).unwrap().unwrap(),
+                    &[10.0, 20.0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tensor_graph_lifetime_keeps_saved_input_mutation_checks() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for f32_leaf in [false, true] {
+                let mut tape = TensorTape::new();
+                let x = routing_leaf(&mut tape, &[2.0, 3.0], &[2], f32_leaf);
+                let other = routing_leaf(&mut tape, &[5.0, 7.0], &[2], f32_leaf);
+                let saved = tape.mul(x, x, mode).unwrap().0;
+                let unrelated = tape.mul(other, other, mode).unwrap().0;
+                let options = BackwardOptions::for_mode(mode);
+                tape.backward_with_options(unrelated, options).unwrap();
+                if f32_leaf {
+                    tape.update_tensor_values_f32(x, vec![11.0, 13.0]).unwrap();
+                } else {
+                    tape.update_tensor_values(x, vec![11.0, 13.0]).unwrap();
+                }
+                let count = tape.node_count();
+                for create_graph in [false, true] {
+                    assert!(matches!(
+                        tape.backward_with_options(saved, options.with_create_graph(create_graph)),
+                        Err(AutogradError::BorrowedInputVersionMismatch { node, .. }) if node == x
+                    ));
+                    assert_eq!(tape.node_count(), count);
+                    assert!(tape.tensor_accumulated_gradient(x).unwrap().is_none());
+                }
+            }
+        }
     }
 
     // ── f32 dtype tests ──────────────────────────────────────────────
