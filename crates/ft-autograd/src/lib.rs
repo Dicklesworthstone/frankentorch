@@ -5149,7 +5149,8 @@ impl TensorTape {
             let input_node = self.node(input)?;
             let requires_grad = input_node.requires_grad && self.grad_enabled;
             let input_meta = input_node.tensor.meta().clone();
-            let input_storage = Self::compact_typed_storage(&input_node.tensor)?;
+            let compact = input_node.tensor.to_contiguous()?;
+            let input_storage = compact.typed_storage();
             let output_storage = match input_storage {
                 TensorStorage::F64(values) => TensorStorage::F64(Arc::new(
                     values.iter().map(|&value| value * scalar).collect(),
@@ -5166,7 +5167,27 @@ impl TensorTape {
                     let s = scalar as f32;
                     TensorStorage::F32(Arc::new(values.iter().map(|&value| value * s).collect()))
                 }
-                other => {
+                TensorStorage::F16(values) => TensorStorage::F16(Arc::new(
+                    values
+                        .iter()
+                        .map(|value| Float16::from_f32(value.to_f32() * scalar as f32))
+                        .collect(),
+                )),
+                TensorStorage::BF16(values) => TensorStorage::BF16(Arc::new(
+                    values
+                        .iter()
+                        .map(|value| BFloat16::from_f32(value.to_f32() * scalar as f32))
+                        .collect(),
+                )),
+                TensorStorage::Complex64(values) => {
+                    let scale = ft_core::Complex64::new(scalar as f32, 0.0);
+                    TensorStorage::Complex64(Arc::new(values.iter().map(|&v| v * scale).collect()))
+                }
+                TensorStorage::Complex128(values) => {
+                    let scale = ft_core::Complex128::new(scalar, 0.0);
+                    TensorStorage::Complex128(Arc::new(values.iter().map(|&v| v * scale).collect()))
+                }
+                other @ (TensorStorage::QInt8(_) | TensorStorage::QUInt8(_)) => {
                     let scalar = scalar as f32;
                     TensorStorage::F32(Arc::new(
                         other
@@ -12988,14 +13009,16 @@ impl TensorTape {
                     });
                 }
                 TensorNodeOp::MulScalar { input, scalar } => {
-                    let input_values = self.nodes[input.0].tensor.contiguous_values_as_f64()?;
-                    Self::ensure_tensor_len(input, input_values.len(), incoming.len())?;
-
-                    let input_contrib = incoming
-                        .iter()
-                        .map(|grad| grad * scalar)
-                        .collect::<Vec<_>>();
-                    Self::accumulate_tensor_gradient(input, &mut grads[input.0], &input_contrib)?;
+                    // Scaling has a constant adjoint. The primal's layout is
+                    // irrelevant and complex gradients carry two real lanes.
+                    let len = Self::tensor_gradient_buffer_len(&self.nodes[input.0]);
+                    Self::ensure_tensor_len(input, len, incoming.len())?;
+                    Self::accumulate_tensor_gradient_par_with(
+                        input,
+                        &mut grads[input.0],
+                        len,
+                        |i| incoming[i] * scalar,
+                    )?;
 
                     Self::complete_dependency(&mut pending, input, &mut queue)?;
 
@@ -20462,7 +20485,7 @@ impl TensorTape {
     ) -> Result<TensorNodeId, AutogradError> {
         let (requires_grad, result, shape, device) = {
             let node = self.node(input)?;
-            let data = node.tensor.contiguous_values_as_f64()?;
+            let data = Self::operand_values_cow(&node.tensor)?;
             let shape = node.tensor.meta().shape().to_vec();
             let device = node.tensor.meta().device();
             let result = data.iter().map(|&value| value * scalar).collect();
@@ -24650,6 +24673,134 @@ mod tests {
             tape.values_f32(out).expect("values should resolve"),
             vec![0.25f32, 0.5]
         );
+    }
+
+    #[test]
+    fn tensor_mul_scalar_trains_strided_float_inputs_in_their_dtype() {
+        for dtype in [DType::F64, DType::F32, DType::F16, DType::BF16] {
+            for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+                for create_graph in [false, true] {
+                    let mut tape = TensorTape::new();
+                    let physical = DenseTensor::from_contiguous_values(
+                        vec![99.0, 2.0, 99.0, -3.0],
+                        vec![4],
+                        Device::Cpu,
+                    )
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap();
+                    let meta =
+                        TensorMeta::from_shape_and_strides(vec![2], vec![2], 1, dtype, Device::Cpu)
+                            .unwrap();
+                    let x = tape.leaf_tensor(
+                        DenseTensor::from_typed_storage(meta, physical.typed_storage().clone())
+                            .unwrap(),
+                        true,
+                    );
+                    let (scaled, event) = tape.mul_scalar(x, -1.5).unwrap();
+                    assert_eq!(event.output_dtype, dtype);
+                    assert_eq!(tape.dtype(scaled).unwrap(), dtype);
+                    assert_eq!(
+                        tape.tensor(scaled)
+                            .unwrap()
+                            .contiguous_values_as_f64()
+                            .unwrap(),
+                        [-3.0, 4.5]
+                    );
+                    let square = tape.mul(scaled, scaled, mode).unwrap().0;
+                    let first = tape
+                        .grad_with_options(square, routing_options(mode, create_graph))
+                        .unwrap();
+                    assert_eq!(first.gradient(x).unwrap(), &[9.0, -13.5]);
+                    if create_graph {
+                        let derivative = first.gradient_node(x).unwrap();
+                        let second = tape
+                            .grad_with_options(derivative, routing_options(mode, false))
+                            .unwrap();
+                        assert_eq!(second.gradient(x).unwrap(), &[4.5, 4.5]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tensor_mul_scalar_half_rounds_after_the_product() {
+        // ATen's reduced-float CPU kernel keeps a weak scalar in opmath (f32)
+        // precision. Rounding either of these scales first would give 3.0.
+        for (dtype, scale, expected) in [
+            (DType::F16, 1.0004, 3.001953125),
+            (DType::BF16, 1.003, 3.015625),
+        ] {
+            let mut tape = TensorTape::new();
+            let tensor = DenseTensor::from_contiguous_values(vec![3.0], vec![1], Device::Cpu)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+            let x = tape.leaf_tensor(tensor, false);
+            let out = tape.mul_scalar(x, scale).unwrap().0;
+            assert_eq!(tape.dtype(out).unwrap(), dtype);
+            assert_eq!(
+                tape.tensor(out)
+                    .unwrap()
+                    .contiguous_values_as_f64()
+                    .unwrap(),
+                [expected]
+            );
+        }
+    }
+
+    #[test]
+    fn tensor_mul_scalar_scales_both_complex_gradient_lanes() {
+        for dtype in [DType::Complex64, DType::Complex128] {
+            let mut tape = TensorTape::new();
+            let meta = TensorMeta::from_shape_and_strides(vec![2], vec![2], 1, dtype, Device::Cpu)
+                .unwrap();
+            let physical = DenseTensor::from_contiguous_values_complex128(
+                vec![
+                    Complex128::new(99.0, 99.0),
+                    Complex128::new(1.0, -2.0),
+                    Complex128::new(99.0, 99.0),
+                    Complex128::new(3.0, 4.0),
+                ],
+                vec![4],
+                Device::Cpu,
+            )
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap();
+            let x = tape.leaf_tensor(
+                DenseTensor::from_typed_storage(meta, physical.typed_storage().clone()).unwrap(),
+                true,
+            );
+            let (scaled, event) = tape.mul_scalar(x, -2.0).unwrap();
+            assert_eq!(event.output_dtype, dtype);
+            let actual = tape
+                .tensor(scaled)
+                .unwrap()
+                .to_dtype(DType::Complex128)
+                .unwrap();
+            assert_eq!(
+                actual.contiguous_values_complex128().unwrap(),
+                &[Complex128::new(-2.0, 4.0), Complex128::new(-6.0, -8.0)]
+            );
+            // Real objective Re(y0) + 2 Im(y0) - 3 Re(y1) + 4 Im(y1).
+            let objective = tape
+                .apply_complex_bridge(
+                    &[scaled],
+                    DenseTensor::from_contiguous_values(vec![-8.0], vec![1], Device::Cpu).unwrap(),
+                    |_, grads| {
+                        Ok(vec![Some(
+                            [1.0, 2.0, -3.0, 4.0].map(|g| g * grads[0][0]).to_vec(),
+                        )])
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                tape.backward(objective).unwrap().gradient(x).unwrap(),
+                &[-2.0, -4.0, 6.0, -8.0]
+            );
+        }
     }
 
     #[test]
