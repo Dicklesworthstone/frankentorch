@@ -2267,11 +2267,40 @@ impl Module for Sequential {
 /// `y = (x - mean) / sqrt(var + eps) * weight + bias`
 ///
 /// Weight is initialized to ones, bias to zeros (matching PyTorch defaults).
+/// F16 and BF16 activations use F32 affine parameters and statistics, and
+/// the result has the activation dtype.
 pub struct LayerNorm {
     weight: TensorNodeId,
     bias: TensorNodeId,
     normalized_shape: Vec<usize>,
     eps: f64,
+}
+
+/// Reductions on half activations accumulate in F32. Validate affine leaves
+/// before recording any casts, including when the caller disabled autograd.
+fn norm_computation_dtype(
+    session: &FrankenTorchSession,
+    input: TensorNodeId,
+    affine_shape: &[usize],
+    parameters: impl IntoIterator<Item = TensorNodeId>,
+) -> Result<DType, AutogradError> {
+    let dtype = match session.tensor_dtype(input)? {
+        DType::F16 | DType::BF16 => DType::F32,
+        dtype => dtype,
+    };
+    validate_parameter_dtype(dtype)?;
+    let device = session.tensor_device(input)?;
+    for parameter in parameters {
+        if session.tensor_dtype(parameter)? != dtype
+            || session.tensor_device(parameter)? != device
+            || session.tensor_shape(parameter)? != affine_shape
+        {
+            return Err(incompatible_error(
+                "normalization parameters must match the affine shape, computation dtype and input device",
+            ));
+        }
+    }
+    Ok(dtype)
 }
 
 impl LayerNorm {
@@ -2404,8 +2433,17 @@ impl Module for LayerNorm {
             "LayerNorm normalized_shape volume overflow",
         )?;
 
+        let dtype = norm_computation_dtype(
+            session,
+            input,
+            &self.normalized_shape,
+            [self.weight, self.bias],
+        )?;
+        let output_dtype = session.tensor_dtype(input)?;
+        let compute_input = session.tensor_to_dtype(input, dtype)?;
+
         // Flatten to [batch_numel, norm_numel] for uniform reduction
-        let flat = session.tensor_reshape(input, vec![batch_numel, norm_numel])?;
+        let flat = session.tensor_reshape(compute_input, vec![batch_numel, norm_numel])?;
 
         // Mean over normalized elements: mean_dim(flat, 1) -> [batch_numel]
         let mean = session.tensor_mean_dim(flat, 1)?;
@@ -2442,7 +2480,9 @@ impl Module for LayerNorm {
 
         // output = weight * normalized + bias
         let scaled = session.tensor_mul(w_expanded, normalized_orig)?;
-        session.tensor_add(scaled, b_expanded)
+        let output = session.tensor_add(scaled, b_expanded)?;
+        let output = session.tensor_to_dtype(output, output_dtype)?;
+        guard_norm_output(session, output, input, Some(self.weight), None)
     }
 
     fn parameters(&self) -> Vec<TensorNodeId> {
@@ -3916,6 +3956,22 @@ fn guard_batch_norm_output(
     running_moments: [TensorNodeId; 2],
     training: bool,
 ) -> Result<TensorNodeId, AutogradError> {
+    guard_norm_output(
+        session,
+        output,
+        input,
+        Some(weight),
+        (!training).then_some(running_moments),
+    )
+}
+
+fn guard_norm_output(
+    session: &mut FrankenTorchSession,
+    output: TensorNodeId,
+    input: TensorNodeId,
+    weight: Option<TensorNodeId>,
+    eval_moments: Option<[TensorNodeId; 2]>,
+) -> Result<TensorNodeId, AutogradError> {
     if !session.is_grad_enabled()
         || !session.tensor_requires_grad(output)?
         || session.tensor_shape(output)?.contains(&0)
@@ -3923,15 +3979,18 @@ fn guard_batch_norm_output(
         return Ok(output);
     }
     let input_grad = session.tensor_requires_grad(input)?;
-    let weight_grad = session.tensor_requires_grad(weight)?;
+    let weight_grad = weight
+        .map(|weight| session.tensor_requires_grad(weight))
+        .transpose()?
+        .unwrap_or(false);
     let mut saved = Vec::with_capacity(4);
     if input_grad || weight_grad {
         saved.push(input);
     }
     if input_grad {
-        saved.push(weight);
+        saved.extend(weight);
     }
-    if !training {
+    if let Some(running_moments) = eval_moments {
         if weight_grad {
             saved.push(running_moments[0]);
         }
@@ -7930,6 +7989,7 @@ impl Module for RReLU {
 ///
 /// When `affine` is true (default), learnable `weight` (gamma) and `bias` (beta)
 /// parameters of shape `[C]` are applied after normalization.
+/// F16 and BF16 inputs use F32 statistics and, when enabled, F32 affine leaves.
 pub struct GroupNorm {
     num_groups: usize,
     num_channels: usize,
@@ -8014,26 +8074,32 @@ impl GroupNorm {
         session: &FrankenTorchSession,
         input: TensorNodeId,
         channel_dim: usize,
-    ) -> Result<(), AutogradError> {
+    ) -> Result<DType, AutogradError> {
         if session.tensor_shape(input)?.get(channel_dim).copied() != Some(self.num_channels) {
             return Err(incompatible_error(
                 "GroupNorm input channels do not match num_channels",
             ));
         }
-        let dtype = session.tensor_dtype(input)?;
-        let device = session.tensor_device(input)?;
-        validate_parameter_dtype(dtype)?;
-        for parameter in self.weight.into_iter().chain(self.bias) {
-            if session.tensor_shape(parameter)? != [self.num_channels]
-                || session.tensor_dtype(parameter)? != dtype
-                || session.tensor_device(parameter)? != device
-            {
-                return Err(incompatible_error(
-                    "GroupNorm parameters must match the input dtype, device, and channels",
-                ));
-            }
-        }
-        Ok(())
+        norm_computation_dtype(
+            session,
+            input,
+            &[self.num_channels],
+            self.weight.into_iter().chain(self.bias),
+        )
+    }
+
+    /// The InstanceNorm wrappers supply an implicit batch of one. Protect the
+    /// caller's original input even when adding that dimension materializes it.
+    fn forward_unbatched(
+        &self,
+        session: &mut FrankenTorchSession,
+        input: TensorNodeId,
+    ) -> Result<TensorNodeId, AutogradError> {
+        self.validate_input(session, input, 0)?;
+        let batched = session.tensor_unsqueeze(input, 0)?;
+        let output = self.forward(session, batched)?;
+        let output = session.tensor_squeeze(output, 0)?;
+        guard_norm_output(session, output, input, self.weight, None)
     }
 }
 
@@ -8056,7 +8122,8 @@ impl Module for GroupNorm {
         let batch_size = input_shape[0];
         let channels = input_shape[1];
 
-        self.validate_input(session, input, 1)?;
+        let dtype = self.validate_input(session, input, 1)?;
+        let output_dtype = session.tensor_dtype(input)?;
 
         let channels_per_group = channels / self.num_groups;
         // Compute spatial size (product of dims after N, C)
@@ -8069,8 +8136,9 @@ impl Module for GroupNorm {
             checked_mul(channels_per_group, spatial, "GroupNorm group size overflow")?;
 
         // Reshape to [N, num_groups, channels_per_group * spatial] for per-group normalization
+        let compute_input = session.tensor_to_dtype(input, dtype)?;
         let reshaped =
-            session.tensor_reshape(input, vec![batch_size, self.num_groups, group_numel])?;
+            session.tensor_reshape(compute_input, vec![batch_size, self.num_groups, group_numel])?;
 
         // Compute mean per group: mean_dim along dim=2 -> [N, num_groups]
         let mean = session.tensor_mean_dim(reshaped, 2)?;
@@ -8101,7 +8169,7 @@ impl Module for GroupNorm {
         let normalized_orig = session.tensor_reshape(normalized, input_shape.clone())?;
 
         // Apply affine transform if present
-        if let (Some(w), Some(b)) = (self.weight, self.bias) {
+        let output = if let (Some(w), Some(b)) = (self.weight, self.bias) {
             // weight and bias have shape [C]. We need to reshape them to be
             // broadcastable with input [N, C, *].
             // Target shape: [1, C, 1, 1, ...] with 1s for each spatial dim
@@ -8114,10 +8182,12 @@ impl Module for GroupNorm {
             let b_expanded = session.tensor_expand(b_reshaped, input_shape)?;
 
             let scaled = session.tensor_mul(w_expanded, normalized_orig)?;
-            session.tensor_add(scaled, b_expanded)
+            session.tensor_add(scaled, b_expanded)?
         } else {
-            Ok(normalized_orig)
-        }
+            normalized_orig
+        };
+        let output = session.tensor_to_dtype(output, output_dtype)?;
+        guard_norm_output(session, output, input, self.weight, None)
     }
 
     fn parameters(&self) -> Vec<TensorNodeId> {
@@ -8356,15 +8426,11 @@ impl Module for InstanceNorm1d {
                 "InstanceNorm1d expects 2D or 3D input ([C, L] or [N, C, L])",
             ));
         }
-        self.inner
-            .validate_input(session, input, usize::from(rank == 3))?;
         // torch nn.InstanceNorm1d accepts an unbatched [C, L] input and returns
         // [C, L]. The inner GroupNorm treats dim 0 as the batch, so unbatched input
         // must be unsqueezed first: unsqueeze(0) -> norm -> squeeze(0).
         if rank == 2 {
-            let batched = session.tensor_unsqueeze(input, 0)?;
-            let out = self.inner.forward(session, batched)?;
-            return session.tensor_squeeze(out, 0);
+            return self.inner.forward_unbatched(session, input);
         }
         self.inner.forward(session, input)
     }
@@ -8432,10 +8498,7 @@ impl Module for InstanceNorm2d {
         // torch nn.InstanceNorm2d accepts an unbatched [C, H, W] input and returns
         // [C, H, W] — unsqueeze(0) -> norm -> squeeze(0).
         if input_shape.len() == 3 {
-            self.inner.validate_input(session, input, 0)?;
-            let batched = session.tensor_unsqueeze(input, 0)?;
-            let out = self.forward(session, batched)?;
-            return session.tensor_squeeze(out, 0);
+            return self.inner.forward_unbatched(session, input);
         }
         if input_shape.len() != 4 {
             return Err(AutogradError::Dispatch(DispatchError::Key(
@@ -8518,17 +8581,7 @@ impl Module for InstanceNorm3d {
         let input_shape = session.tensor_shape(input)?;
 
         match input_shape.as_slice() {
-            [c, d, h, w] => {
-                if !matches!(c.cmp(&self.num_features), std::cmp::Ordering::Equal) {
-                    return Err(incompatible_error(
-                        "input channel dimension does not match num_features",
-                    ));
-                }
-                self.inner.validate_input(session, input, 0)?;
-                let batched = session.tensor_reshape(input, vec![1, *c, *d, *h, *w])?;
-                let normalized = self.inner.forward(session, batched)?;
-                session.tensor_reshape(normalized, input_shape)
-            }
+            [_, _, _, _] => self.inner.forward_unbatched(session, input),
             [_n, c, _d, _h, _w] => {
                 if !matches!(c.cmp(&self.num_features), std::cmp::Ordering::Equal) {
                     return Err(incompatible_error(
