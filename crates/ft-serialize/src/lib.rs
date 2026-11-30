@@ -2324,12 +2324,22 @@ pub fn export_sequential_onnx_to_bytes(
         });
     }
 
-    let mut graph_dtype: Option<DType> = None;
+    // Activations can precede the first parameterized layer. Their scalar
+    // initializers must already have the graph's element type.
+    let graph_dtype = layers.iter().find_map(|layer| match layer {
+        OnnxLayerSpec::Linear { weight, .. } | OnnxLayerSpec::LayerNorm { weight, .. } => {
+            Some(weight.meta().dtype())
+        }
+        OnnxLayerSpec::Activation { .. } => None,
+    }).ok_or_else(|| TensorIOError::Corrupt {
+        reason: "ONNX sequential export requires at least one parameterized layer (Linear or LayerNorm) to infer dtype and shapes".to_string(),
+    })?;
     let mut first_in_features: Option<usize> = None;
     let mut current_features: Option<usize> = None;
     let mut nodes: Vec<Vec<u8>> = Vec::new();
     let mut initializers: Vec<Vec<u8>> = Vec::new();
     let mut current_tensor_name = config.input_name.clone();
+    let mut gelu_scope = None;
 
     for (idx, layer) in layers.iter().enumerate() {
         let is_last = idx + 1 == layers.len();
@@ -2344,16 +2354,12 @@ pub fn export_sequential_onnx_to_bytes(
                 validate_onnx_name("layer_name", name)?;
                 let [out_features, in_features] = validate_onnx_linear_weight(weight)?;
                 let dtype = weight.meta().dtype();
-                if let Some(expected_dtype) = graph_dtype {
-                    if dtype != expected_dtype {
-                        return Err(TensorIOError::Corrupt {
-                            reason: format!(
-                                "ONNX sequential layer '{name}' dtype {dtype:?} does not match graph dtype {expected_dtype:?}"
-                            ),
-                        });
-                    }
-                } else {
-                    graph_dtype = Some(dtype);
+                if dtype != graph_dtype {
+                    return Err(TensorIOError::Corrupt {
+                        reason: format!(
+                            "ONNX sequential layer '{name}' dtype {dtype:?} does not match graph dtype {graph_dtype:?}"
+                        ),
+                    });
                 }
 
                 if let Some(prev_out) = current_features {
@@ -2413,6 +2419,56 @@ pub fn export_sequential_onnx_to_bytes(
             OnnxLayerSpec::Activation { name, kind } => {
                 validate_onnx_name("layer_name", name)?;
                 match kind {
+                    OnnxActivation::Gelu if config.opset_version < 20 => {
+                        if config.opset_version < 9 {
+                            return Err(TensorIOError::Corrupt {
+                                reason: format!(
+                                    "ONNX GELU '{name}' requires opset 9 or later for Erf"
+                                ),
+                            });
+                        }
+                        let scope = match &gelu_scope {
+                            Some(scope) => scope,
+                            None => {
+                                let scope = onnx_gelu_scope(config, layers);
+                                for (suffix, value) in [
+                                    ("sqrt_two", std::f64::consts::SQRT_2),
+                                    ("one", 1.0),
+                                    ("half", 0.5),
+                                ] {
+                                    initializers.push(encode_onnx_tensor(
+                                        &format!("{scope}/{suffix}"),
+                                        &[],
+                                        graph_dtype,
+                                        &[value],
+                                    )?);
+                                }
+                                gelu_scope.insert(scope)
+                            }
+                        };
+                        let value = |suffix| format!("{scope}/{idx}/{suffix}");
+                        let scaled = value("scaled");
+                        let erf = value("erf");
+                        let shifted = value("shifted");
+                        let half_input = value("half_input");
+                        let input = current_tensor_name.as_str();
+                        let sqrt_two = format!("{scope}/sqrt_two");
+                        let one = format!("{scope}/one");
+                        let half = format!("{scope}/half");
+                        for (op, operands, result) in [
+                            ("Div", &[input, sqrt_two.as_str()][..], scaled.as_str()),
+                            ("Erf", &[scaled.as_str()], erf.as_str()),
+                            ("Add", &[erf.as_str(), one.as_str()], shifted.as_str()),
+                            ("Mul", &[input, half.as_str()], half_input.as_str()),
+                            (
+                                "Mul",
+                                &[half_input.as_str(), shifted.as_str()],
+                                layer_output.as_str(),
+                            ),
+                        ] {
+                            nodes.push(encode_onnx_node("", op, operands, &[result]));
+                        }
+                    }
                     OnnxActivation::Silu => {
                         let sig_out = format!("{name}_sigmoid");
                         nodes.push(encode_onnx_node(
@@ -2445,6 +2501,11 @@ pub fn export_sequential_onnx_to_bytes(
                 eps,
             } => {
                 validate_onnx_name("layer_name", name)?;
+                if config.opset_version < 17 {
+                    return Err(TensorIOError::Corrupt {
+                        reason: format!("ONNX LayerNorm '{name}' requires opset 17 or later"),
+                    });
+                }
                 if !eps.is_finite() || *eps <= 0.0 {
                     return Err(TensorIOError::Corrupt {
                         reason: format!("ONNX LayerNorm '{name}' eps must be finite and > 0"),
@@ -2458,16 +2519,12 @@ pub fn export_sequential_onnx_to_bytes(
                         ),
                     });
                 }
-                if let Some(expected_dtype) = graph_dtype {
-                    if dtype != expected_dtype {
-                        return Err(TensorIOError::Corrupt {
-                            reason: format!(
-                                "ONNX LayerNorm '{name}' dtype {dtype:?} does not match graph dtype {expected_dtype:?}"
-                            ),
-                        });
-                    }
-                } else {
-                    graph_dtype = Some(dtype);
+                if dtype != graph_dtype {
+                    return Err(TensorIOError::Corrupt {
+                        reason: format!(
+                            "ONNX LayerNorm '{name}' dtype {dtype:?} does not match graph dtype {graph_dtype:?}"
+                        ),
+                    });
                 }
 
                 let shape = weight.meta().shape();
@@ -2532,16 +2589,13 @@ pub fn export_sequential_onnx_to_bytes(
         current_tensor_name = layer_output;
     }
 
-    let dtype = graph_dtype.ok_or_else(|| TensorIOError::Corrupt {
-        reason: "ONNX sequential export requires at least one parameterized layer (Linear or LayerNorm) to infer dtype and shapes".to_string(),
-    })?;
     let in_features = first_in_features.ok_or_else(|| TensorIOError::Corrupt {
         reason: "ONNX sequential export could not infer input feature dimension".to_string(),
     })?;
     let out_features = current_features.ok_or_else(|| TensorIOError::Corrupt {
         reason: "ONNX sequential export could not infer output feature dimension".to_string(),
     })?;
-    let elem_type = onnx_tensor_elem_type(dtype)?;
+    let elem_type = onnx_tensor_elem_type(graph_dtype)?;
 
     let mut graph = Vec::new();
     for node in &nodes {
@@ -2566,6 +2620,26 @@ pub fn export_sequential_onnx_to_bytes(
     push_message_field(&mut model, 7, &graph);
     push_message_field(&mut model, 8, &opset);
     Ok(model)
+}
+
+// All existing generated names append dot/underscore suffixes to a caller's
+// name. Pick a fresh slash-delimited root to keep GELU values in ONNX SSA form.
+fn onnx_gelu_scope(config: &OnnxSequentialExportConfig, layers: &[OnnxLayerSpec]) -> String {
+    let roots: std::collections::BTreeSet<_> =
+        [&config.graph_name, &config.input_name, &config.output_name]
+            .into_iter()
+            .chain(layers.iter().map(|layer| match layer {
+                OnnxLayerSpec::Linear { name, .. }
+                | OnnxLayerSpec::LayerNorm { name, .. }
+                | OnnxLayerSpec::Activation { name, .. } => name,
+            }))
+            .filter_map(|name| name.split_once('/').map(|(root, _)| root))
+            .collect();
+    let mut root = String::from("__ft_gelu");
+    while roots.contains(root.as_str()) {
+        root.push('_');
+    }
+    root
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4260,6 +4334,113 @@ mod tests {
             })
             .collect();
         (name, elem_type, dims)
+    }
+
+    #[test]
+    fn sequential_onnx_gelu_lowering_uses_graph_dtype_and_opset() {
+        use super::{OnnxActivation, OnnxLayerSpec, OnnxSequentialExportConfig};
+        use ft_core::{DenseTensor, Device};
+        use std::collections::BTreeSet;
+
+        for weight in [
+            DenseTensor::from_contiguous_values_f32(vec![1.0], vec![1, 1], Device::Cpu).unwrap(),
+            DenseTensor::from_contiguous_values(vec![1.0], vec![1, 1], Device::Cpu).unwrap(),
+        ] {
+            let is_f32 = weight.meta().dtype() == super::DType::F32;
+            let gelu = OnnxLayerSpec::Activation {
+                name: "activation".into(),
+                kind: OnnxActivation::Gelu,
+            };
+            let layers = [
+                gelu,
+                OnnxLayerSpec::Linear {
+                    name: "w".into(),
+                    weight,
+                    bias: None,
+                },
+                OnnxLayerSpec::Activation {
+                    name: "output_activation".into(),
+                    kind: OnnxActivation::Gelu,
+                },
+            ];
+            let mut config = OnnxSequentialExportConfig::new("net", "__ft_gelu/one", "y");
+            for opset in [8, 9, 17, 19, 20] {
+                config.opset_version = opset;
+                let result = super::export_sequential_onnx_to_bytes(&config, &layers);
+                if opset == 8 {
+                    assert!(result.unwrap_err().to_string().contains("opset 9"));
+                    continue;
+                }
+                let model = parse_test_proto(&result.unwrap());
+                let graph = parse_test_proto(&proto_messages(&model, 7)[0]);
+                let mut defined = BTreeSet::from([config.input_name.clone()]);
+                let mut constants = Vec::new();
+                for initializer in proto_messages(&graph, 5) {
+                    let tensor = parse_test_proto(&initializer);
+                    assert!(defined.insert(proto_strings(&tensor, 8).remove(0)));
+                    if proto_varints(&tensor, 1).is_empty() {
+                        assert_eq!(proto_varints(&tensor, 2), [if is_f32 { 1 } else { 11 }]);
+                        if is_f32 {
+                            constants.extend(proto_f32s(&tensor, 4).into_iter().map(f64::from));
+                        } else {
+                            constants.extend(proto_f64s(&tensor, 10));
+                        }
+                    }
+                }
+                let mut ops = Vec::new();
+                for bytes in proto_messages(&graph, 1) {
+                    let node = parse_test_proto(&bytes);
+                    for input in proto_strings(&node, 1) {
+                        assert!(defined.contains(&input), "undefined ONNX value {input}");
+                    }
+                    for output in proto_strings(&node, 2) {
+                        assert!(
+                            defined.insert(output.clone()),
+                            "duplicate ONNX value {output}"
+                        );
+                    }
+                    ops.extend(proto_strings(&node, 4));
+                }
+                assert!(defined.contains("y"));
+                if opset < 20 {
+                    assert_eq!(
+                        ops,
+                        [
+                            "Div", "Erf", "Add", "Mul", "Mul", "MatMul", "Div", "Erf", "Add", "Mul",
+                            "Mul"
+                        ]
+                    );
+                    let sqrt_two = if is_f32 {
+                        f64::from(std::f32::consts::SQRT_2)
+                    } else {
+                        std::f64::consts::SQRT_2
+                    };
+                    assert_eq!(constants, [sqrt_two, 1.0, 0.5]);
+                } else {
+                    assert_eq!(ops, ["Gelu", "MatMul", "Gelu"]);
+                    assert!(constants.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sequential_onnx_layer_norm_requires_opset_17() {
+        use super::{OnnxLayerSpec, OnnxSequentialExportConfig};
+        use ft_core::{DenseTensor, Device};
+
+        let layers = [OnnxLayerSpec::LayerNorm {
+            name: "norm".into(),
+            weight: DenseTensor::from_contiguous_values(vec![1.0], vec![1], Device::Cpu).unwrap(),
+            bias: None,
+            eps: 1e-5,
+        }];
+        let mut config = OnnxSequentialExportConfig::new("net", "x", "y");
+        config.opset_version = 16;
+        let err = super::export_sequential_onnx_to_bytes(&config, &layers).unwrap_err();
+        assert!(err.to_string().contains("opset 17"));
+        config.opset_version = 17;
+        super::export_sequential_onnx_to_bytes(&config, &layers).unwrap();
     }
 
     #[test]
