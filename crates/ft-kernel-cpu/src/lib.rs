@@ -30325,7 +30325,7 @@ pub fn probe_cholesky_panel_factor(
     jb: usize,
     je: usize,
 ) -> Result<(), KernelError> {
-    cholesky_panel_factor_f64(l, n, jb, je)
+    cholesky_panel_factor_f64(l, n, jb, je).map_err(|_| KernelError::NotPositiveDefinite)
 }
 
 /// One panel of the blocked Cholesky: factor `l[jb..je, jb..je]` in place, lower triangle.
@@ -30334,7 +30334,7 @@ fn cholesky_panel_factor_f64(
     n: usize,
     jb: usize,
     je: usize,
-) -> Result<(), KernelError> {
+) -> Result<(), usize> {
     let census = CHOLESKY_PANEL_CENSUS_ENABLED.load(LuOrdering::Relaxed);
     let mode = CHOLESKY_PANEL_MODE.load(LuOrdering::Relaxed);
     for jj in jb..je {
@@ -30345,8 +30345,9 @@ fn cholesky_panel_factor_f64(
             &l[diagonal + jb..diagonal + jj],
             &l[diagonal + jb..diagonal + jj],
         );
-        if s <= 0.0 {
-            return Err(KernelError::NotPositiveDefinite);
+        if s <= 0.0 || s.is_nan() {
+            l[diagonal + jj] = s;
+            return Err(jj + 1);
         }
         let d = s.sqrt();
         l[jj * n + jj] = d;
@@ -30476,11 +30477,41 @@ fn cholesky_panel_dot_sub_f64(mut value: f64, lhs: &[f64], rhs: &[f64]) -> f64 {
     value
 }
 
+// The blocked algorithm works in the lower triangle. UPLO selects the input
+// triangle as well, so the unused half may contain arbitrary values.
+fn copy_cholesky_triangle<T: Copy>(data: &[T], offset: usize, n: usize, upper: bool, l: &mut [T]) {
+    for (i, row) in l.chunks_exact_mut(n).enumerate() {
+        if upper {
+            for (j, entry) in row[..=i].iter_mut().enumerate() {
+                *entry = data[offset + j * n + i];
+            }
+        } else {
+            let start = offset + i * n;
+            row[..=i].copy_from_slice(&data[start..=start + i]);
+        }
+    }
+}
+
 pub fn cholesky_contiguous_f64(
     data: &[f64],
     meta: &TensorMeta,
     upper: bool,
 ) -> Result<CholeskyResult, KernelError> {
+    let (factor, info) = cholesky_ex_contiguous_f64(data, meta, upper)?;
+    if info == 0 {
+        Ok(factor)
+    } else {
+        Err(KernelError::NotPositiveDefinite)
+    }
+}
+
+/// Factor the selected triangle, returning the partial factor and one-based
+/// failing pivot on numerical failure. A successful factor has info zero.
+pub fn cholesky_ex_contiguous_f64(
+    data: &[f64],
+    meta: &TensorMeta,
+    upper: bool,
+) -> Result<(CholeskyResult, usize), KernelError> {
     ensure_unary_layout_and_storage(data, meta)?;
     let shape = meta.shape();
     if shape.len() != 2 || shape[0] != shape[1] {
@@ -30491,10 +30522,13 @@ pub fn cholesky_contiguous_f64(
     }
     let n = shape[0];
     if n == 0 {
-        return Ok(CholeskyResult {
-            factor: Vec::new(),
-            n: 0,
-        });
+        return Ok((
+            CholeskyResult {
+                factor: Vec::new(),
+                n: 0,
+            },
+            0,
+        ));
     }
 
     let offset = meta.storage_offset();
@@ -30514,11 +30548,7 @@ pub fn cholesky_contiguous_f64(
     let nb_width = cholesky_nb();
     let fast = cholesky_fast_kernel();
     let mut l = vec![0.0f64; n * n];
-    for i in 0..n {
-        let dst_row = i * n;
-        let src_row = offset + i * n;
-        l[dst_row..=dst_row + i].copy_from_slice(&data[src_row..=src_row + i]);
-    }
+    copy_cholesky_triangle(data, offset, n, upper, &mut l);
 
     // Scratch reused across panels: `l21` holds the sub-diagonal panel (m×nb),
     // packed once per panel. Allocating once (max size n×NB) avoids a fresh alloc
@@ -30526,13 +30556,17 @@ pub fn cholesky_contiguous_f64(
     let mut l21 = vec![0.0f64; n * nb_width];
 
     let mut jb = 0;
+    let mut info = 0;
     while jb < n {
         let je = (jb + nb_width).min(n);
         let nb = je - jb;
 
         // 1. Factor the diagonal block l[jb:je, jb:je] (lower) in place.
         let panel_started = std::time::Instant::now();
-        cholesky_panel_factor_f64(&mut l, n, jb, je)?;
+        if let Err(pivot) = cholesky_panel_factor_f64(&mut l, n, jb, je) {
+            info = pivot;
+            break;
+        }
 
         stage_family_add(
             &CHOLESKY_PANEL_NS,
@@ -30676,9 +30710,9 @@ pub fn cholesky_contiguous_f64(
                 u[i * n + j] = l[j * n + i];
             }
         }
-        Ok(CholeskyResult { factor: u, n })
+        Ok((CholeskyResult { factor: u, n }, info))
     } else {
-        Ok(CholeskyResult { factor: l, n })
+        Ok((CholeskyResult { factor: l, n }, info))
     }
 }
 
@@ -30695,6 +30729,21 @@ pub fn cholesky_contiguous_f32(
     meta: &TensorMeta,
     upper: bool,
 ) -> Result<Vec<f32>, KernelError> {
+    let (factor, info) = cholesky_ex_contiguous_f32(data, meta, upper)?;
+    if info == 0 {
+        Ok(factor)
+    } else {
+        Err(KernelError::NotPositiveDefinite)
+    }
+}
+
+/// Factor the selected triangle, returning the partial factor and one-based
+/// failing pivot on numerical failure. A successful factor has info zero.
+pub fn cholesky_ex_contiguous_f32(
+    data: &[f32],
+    meta: &TensorMeta,
+    upper: bool,
+) -> Result<(Vec<f32>, usize), KernelError> {
     ensure_unary_layout_and_storage_f32(data, meta)?;
     let shape = meta.shape();
     if shape.len() != 2 || shape[0] != shape[1] {
@@ -30705,24 +30754,21 @@ pub fn cholesky_contiguous_f32(
     }
     let n = shape[0];
     if n == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
 
     let offset = meta.storage_offset();
     let nb_width = cholesky_nb_f32();
     let mut l = vec![0.0f32; n * n];
-    for i in 0..n {
-        for j in 0..=i {
-            l[i * n + j] = data[offset + i * n + j];
-        }
-    }
+    copy_cholesky_triangle(data, offset, n, upper, &mut l);
 
     // Scratch reused across panels: the sub-diagonal panel L21 (m×nb), packed once
     // per panel. frankentorch-kgs4.61.
     let mut l21 = vec![0.0f32; n * nb_width];
 
     let mut jb = 0;
-    while jb < n {
+    let mut info = 0;
+    'panels: while jb < n {
         let je = (jb + nb_width).min(n);
         let nb = je - jb;
 
@@ -30733,8 +30779,10 @@ pub fn cholesky_contiguous_f32(
             for p in jb..jj {
                 s -= l[jj * n + p] * l[jj * n + p];
             }
-            if s <= 0.0 {
-                return Err(KernelError::NotPositiveDefinite);
+            if s <= 0.0 || s.is_nan() {
+                l[jj * n + jj] = s;
+                info = jj + 1;
+                break 'panels;
             }
             let d = s.sqrt();
             l[jj * n + jj] = d;
@@ -30818,9 +30866,9 @@ pub fn cholesky_contiguous_f32(
                 u[i * n + j] = l[j * n + i];
             }
         }
-        Ok(u)
+        Ok((u, info))
     } else {
-        Ok(l)
+        Ok((l, info))
     }
 }
 
