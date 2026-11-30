@@ -168,14 +168,15 @@ jobs:
       - name: Strided training batches, native products, cross-attention, and model interchange
         run: >-
           cargo test --locked -j 1
-          -p ft-data -p frankentorch-autograd -p ft-nn -p ft-serialize --lib --
+          -p frankentorch-core -p ft-data -p frankentorch-autograd -p ft-nn -p ft-serialize --lib --
           dataloader_stacks_ transforms_normalize_and_scale_strided_
           strided_matmul_preserves_ strided_dot_and_outer_ tensor_values_len_
-          mha_distinct_kdim_vdim_ onnx_ safetensors_
+          dense_view_ tensor_mul_scalar_ mha_distinct_kdim_vdim_ onnx_ safetensors_
 
       - name: Classification, single-sequence attention, and optimizer regressions
         run: |
           cargo test --locked -j 1 -p frankentorch-api --test classification_nd_training_parity
+          cargo test --locked -j 1 -p ft-nn --test mixed_norm_training
           cargo test --locked -j 1 -p ft-nn --lib unbatched_attention_
           cargo test --locked -j 1 -p ft-optim --lib adafactor_
 
@@ -183,7 +184,7 @@ jobs:
         run: >-
           cargo test -j 1 -p frankentorch-api
           --test complex_fft_autograd_parity --test autocast_training
-          --test einsum_training_parity
+          --test einsum_training_parity --test cholesky_double_backward_parity
           --test vision_rearrangement_training --test rotary_embedding_training
 
       - name: Neural-network training regressions
