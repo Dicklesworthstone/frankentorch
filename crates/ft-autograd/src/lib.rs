@@ -4780,12 +4780,9 @@ impl TensorTape {
         Ok(self.node(node)?.tensor.contiguous_values_as_f64()?)
     }
 
+    /// Logical number of elements, independent of dtype, strides, or storage padding.
     pub fn values_len(&self, node: TensorNodeId) -> Result<usize, AutogradError> {
-        let tensor = &self.node(node)?.tensor;
-        match tensor.meta().dtype() {
-            DType::F32 => Ok(tensor.contiguous_values_f32()?.len()),
-            _ => Ok(tensor.contiguous_values()?.len()),
-        }
+        Ok(self.node(node)?.tensor.meta().numel())
     }
 
     pub fn tensor(&self, node: TensorNodeId) -> Result<&DenseTensor, AutogradError> {
@@ -24966,6 +24963,26 @@ mod tests {
         let report = tape.backward(out).expect("logical strided gradients");
         assert_eq!(report.gradient(lhs).unwrap(), &[0.5; 4]);
         assert_eq!(report.gradient(rhs).unwrap(), &[-0.25, -0.5, -1.25, -1.5]);
+    }
+
+    #[test]
+    fn tensor_values_len_counts_logical_elements_for_typed_views() {
+        let mut tape = TensorTape::new();
+        for dtype in [DType::F64, DType::F32, DType::F16, DType::BF16] {
+            // Two physical values supply every row of this expanded view.
+            let meta =
+                TensorMeta::from_shape_and_strides(vec![3, 2], vec![0, 1], 1, dtype, Device::Cpu)
+                    .unwrap();
+            let storage = TensorTape::reduction_values_storage(dtype, vec![99., 2., 3.]);
+            let view =
+                tape.leaf_tensor(DenseTensor::from_typed_storage(meta, storage).unwrap(), false);
+            assert_eq!(tape.values_len(view).unwrap(), 6);
+        }
+        let scalar = tape.leaf(vec![1.0], vec![], false).unwrap();
+        let empty = tape.leaf(vec![], vec![2, 0, 3], false).unwrap();
+        assert_eq!(tape.values_len(scalar).unwrap(), 1);
+        assert_eq!(tape.values_len(empty).unwrap(), 0);
+        assert!(tape.values_len(TensorNodeId(usize::MAX)).is_err());
     }
 
     #[test]

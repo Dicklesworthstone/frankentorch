@@ -170,7 +170,7 @@ jobs:
           cargo test --locked -j 1
           -p ft-data -p frankentorch-autograd -p ft-nn -p ft-serialize --lib --
           dataloader_stacks_ transforms_normalize_and_scale_strided_
-          strided_matmul_preserves_ strided_dot_and_outer_
+          strided_matmul_preserves_ strided_dot_and_outer_ tensor_values_len_
           mha_distinct_kdim_vdim_ onnx_ safetensors_
 
       - name: Classification, single-sequence attention, and optimizer regressions
