@@ -12598,15 +12598,18 @@ impl TensorTape {
             let rhs_node = self.node(rhs)?;
             let requires_grad =
                 (lhs_node.requires_grad || rhs_node.requires_grad) && self.grad_enabled;
-            // Bmm kernels consume compact storage. Materialize logical
-            // forward values locally while retaining the original graph
-            // operands for strided backward and saved-version validation.
-            let lhs_compact = if op == BinaryOp::Bmm && !lhs_node.tensor.meta().is_contiguous() {
+            // Product kernels consume compact storage. Keep the original nodes
+            // as graph parents so saved-version checks still observe mutation.
+            let compact_product = matches!(
+                op,
+                BinaryOp::MatMul | BinaryOp::Dot | BinaryOp::Outer | BinaryOp::Bmm
+            );
+            let lhs_compact = if compact_product && !lhs_node.tensor.meta().is_contiguous() {
                 Some(lhs_node.tensor.to_contiguous()?)
             } else {
                 None
             };
-            let rhs_compact = if op == BinaryOp::Bmm && !rhs_node.tensor.meta().is_contiguous() {
+            let rhs_compact = if compact_product && !rhs_node.tensor.meta().is_contiguous() {
                 Some(rhs_node.tensor.to_contiguous()?)
             } else {
                 None
@@ -13208,8 +13211,8 @@ impl TensorTape {
                     });
                 }
                 TensorNodeOp::Dot { lhs, rhs } => {
-                    let lhs_values = self.nodes[lhs.0].tensor.contiguous_values_as_f64()?;
-                    let rhs_values = self.nodes[rhs.0].tensor.contiguous_values_as_f64()?;
+                    let lhs_values = Self::operand_values_cow(&self.nodes[lhs.0].tensor)?;
+                    let rhs_values = Self::operand_values_cow(&self.nodes[rhs.0].tensor)?;
                     Self::ensure_tensor_len(node_id, 1, incoming.len())?;
                     Self::ensure_tensor_len(lhs, lhs_values.len(), rhs_values.len())?;
                     let grad_out = incoming[0];
@@ -13230,8 +13233,8 @@ impl TensorTape {
                     });
                 }
                 TensorNodeOp::Outer { lhs, rhs } => {
-                    let lhs_values = self.nodes[lhs.0].tensor.contiguous_values_as_f64()?;
-                    let rhs_values = self.nodes[rhs.0].tensor.contiguous_values_as_f64()?;
+                    let lhs_values = Self::operand_values_cow(&self.nodes[lhs.0].tensor)?;
+                    let rhs_values = Self::operand_values_cow(&self.nodes[rhs.0].tensor)?;
                     let m = lhs_values.len();
                     let n = rhs_values.len();
                     let out_numel = Self::checked_mul_usize(
@@ -17515,12 +17518,12 @@ impl TensorTape {
                     let grad_input = self.cg_sum_to_shape(grad_input, &input_shape)?;
                     self.cg_accumulate(input, &mut grad_nodes, grad_input)?;
 
-                    let mat2_t = self.cg_transpose_2d(mat2)?;
+                    let mat2_t = self.cg_transpose_last2(mat2)?;
                     let grad_mat1 = self.cg_matmul_2d(incoming_id, mat2_t)?;
                     let grad_mat1 = self.cg_mul_scalar(grad_mat1, alpha)?;
                     self.cg_accumulate(mat1, &mut grad_nodes, grad_mat1)?;
 
-                    let mat1_t = self.cg_transpose_2d(mat1)?;
+                    let mat1_t = self.cg_transpose_last2(mat1)?;
                     let grad_mat2 = self.cg_matmul_2d(mat1_t, incoming_id)?;
                     let grad_mat2 = self.cg_mul_scalar(grad_mat2, alpha)?;
                     self.cg_accumulate(mat2, &mut grad_nodes, grad_mat2)?;
@@ -17562,7 +17565,7 @@ impl TensorTape {
                     let grad_mat = self.cg_mul_scalar(grad_mat, alpha)?;
                     self.cg_accumulate(mat, &mut grad_nodes, grad_mat)?;
 
-                    let mat_t = self.cg_transpose_2d(mat)?;
+                    let mat_t = self.cg_transpose_last2(mat)?;
                     let grad_vec = self.cg_matmul_2d(mat_t, grad_col)?;
                     let grad_vec = self.cg_reshape(grad_vec, vec![k])?;
                     let grad_vec = self.cg_mul_scalar(grad_vec, alpha)?;
@@ -18375,9 +18378,9 @@ impl TensorTape {
                 }
                 TensorNodeOp::MatMul { lhs, rhs } => {
                     // d(A@B)/dA = grad @ B^T ; d(A@B)/dB = A^T @ grad.
-                    let rhs_t = self.cg_transpose_2d(rhs)?;
+                    let rhs_t = self.cg_transpose_last2(rhs)?;
                     let grad_lhs = self.cg_matmul_2d(incoming_id, rhs_t)?;
-                    let lhs_t = self.cg_transpose_2d(lhs)?;
+                    let lhs_t = self.cg_transpose_last2(lhs)?;
                     let grad_rhs = self.cg_matmul_2d(lhs_t, incoming_id)?;
                     self.cg_accumulate(lhs, &mut grad_nodes, grad_lhs)?;
                     self.cg_accumulate(rhs, &mut grad_nodes, grad_rhs)?;
@@ -20598,49 +20601,6 @@ impl TensorTape {
         Ok(out)
     }
 
-    /// Helper: 2-D transpose for create_graph backward, recording a `Transpose` op
-    /// (dim0=0, dim1=1) so a further backward differentiates it via the first-order
-    /// transpose rule (which is its own adjoint). Produces contiguous transposed
-    /// values for downstream matmuls.
-    fn cg_transpose_2d(&mut self, input: TensorNodeId) -> Result<TensorNodeId, AutogradError> {
-        let (requires_grad, data, shape, device) = {
-            let node = self.node(input)?;
-            (
-                node.requires_grad,
-                node.tensor.contiguous_values_as_f64()?,
-                node.tensor.meta().shape().to_vec(),
-                node.tensor.meta().device(),
-            )
-        };
-        let r = shape[0];
-        let c = shape[1];
-        let mut result = vec![0.0; r * c];
-        for i in 0..r {
-            for j in 0..c {
-                result[j * r + i] = data[i * c + j];
-            }
-        }
-        let meta = ft_core::TensorMeta::from_shape(vec![c, r], DType::F64, device);
-        let out = TensorNodeId(self.nodes.len());
-        self.nodes.push(TensorNode {
-            tensor: DenseTensor::from_storage(meta, result)?,
-            requires_grad,
-            op: TensorNodeOp::Transpose {
-                input,
-                dim0: 0,
-                dim1: 1,
-            },
-        });
-        self.transpose_input_versions.insert(
-            out.0,
-            (
-                self.nodes[input.0].tensor.version(),
-                self.nodes[out.0].tensor.version(),
-            ),
-        );
-        Ok(out)
-    }
-
     /// Helper: 2-D matmul for create_graph backward, recording a direct `MatMul`
     /// node in F64 gradient space and tracking operand versions for mutation checks.
     fn cg_matmul_2d(
@@ -20655,8 +20615,8 @@ impl TensorTape {
                 l.requires_grad || r.requires_grad,
                 l.tensor.meta().shape().to_vec(),
                 r.tensor.meta().shape().to_vec(),
-                l.tensor.contiguous_values_as_f64()?,
-                r.tensor.contiguous_values_as_f64()?,
+                Self::operand_values_cow(&l.tensor)?,
+                Self::operand_values_cow(&r.tensor)?,
                 l.tensor.meta().device(),
             )
         };
@@ -20984,7 +20944,7 @@ impl TensorTape {
             (
                 node.requires_grad,
                 node.tensor.meta().shape().to_vec(),
-                node.tensor.contiguous_values_as_f64()?,
+                Self::operand_values_cow(&node.tensor)?.into_owned(),
                 node.tensor.meta().device(),
             )
         };
@@ -25006,6 +24966,117 @@ mod tests {
         let report = tape.backward(out).expect("logical strided gradients");
         assert_eq!(report.gradient(lhs).unwrap(), &[0.5; 4]);
         assert_eq!(report.gradient(rhs).unwrap(), &[-0.25, -0.5, -1.25, -1.5]);
+    }
+
+    #[test]
+    fn strided_matmul_preserves_weighted_gradients_and_mixed_derivatives() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F64, DType::F32, DType::F16, DType::BF16] {
+                let mut tape = TensorTape::new();
+                let leaf = |tape: &mut TensorTape, shape, strides, storage| {
+                    let meta =
+                        TensorMeta::from_shape_and_strides(shape, strides, 1, dtype, Device::Cpu)
+                            .unwrap();
+                    let data = TensorTape::reduction_values_storage(dtype, storage);
+                    tape.leaf_tensor(DenseTensor::from_typed_storage(meta, data).unwrap(), true)
+                };
+                // A is row-padded; B stores transposed columns with a gap between them.
+                let a = leaf(
+                    &mut tape,
+                    vec![2, 3],
+                    vec![4, 1],
+                    vec![99., 1., 2., 3., 99., 4., 5., 6.],
+                );
+                let b = leaf(
+                    &mut tape,
+                    vec![3, 2],
+                    vec![1, 4],
+                    vec![99., 2., 4., 6., 99., 3., 5., 7.],
+                );
+                let (out, _) = tape.matmul(a, b, mode).unwrap();
+                assert_eq!(tape.tensor_meta(out).unwrap().dtype(), dtype);
+                assert_eq!(tape.values_lossy_f64(out).unwrap(), [28., 34., 64., 79.]);
+                let weights = tape.leaf(vec![1., 2., 3., 4.], vec![2, 2], false).unwrap();
+                let (weighted, _) = tape.mul(out, weights, mode).unwrap();
+                let (loss, _) = tape.sum(weighted, mode).unwrap();
+                let options = BackwardOptions::for_mode(mode).with_retain_graph(true);
+                let first = tape.backward_with_options(loss, options).unwrap();
+                let recorded = tape
+                    .backward_with_options(loss, options.with_create_graph(true))
+                    .unwrap();
+                for report in [&first, &recorded] {
+                    assert_eq!(report.gradient(a).unwrap(), &[8., 14., 20., 18., 32., 46.]);
+                    assert_eq!(report.gradient(b).unwrap(), &[13., 18., 17., 24., 21., 30.]);
+                }
+                for (source, target, expected) in [
+                    (a, b, [4., 6., 4., 6., 4., 6.]),
+                    (b, a, [3., 3., 3., 7., 7., 7.]),
+                ] {
+                    let grad = recorded.gradient_node(source).unwrap();
+                    let (grad_sum, _) = tape.sum(grad, mode).unwrap();
+                    let mixed = tape.backward_with_options(grad_sum, options).unwrap();
+                    assert_eq!(mixed.gradient(target).unwrap(), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strided_dot_and_outer_preserve_logical_vector_derivatives() {
+        use ft_dispatch::BinaryOp;
+
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F64, DType::F32, DType::F16, DType::BF16] {
+                for op in [BinaryOp::Dot, BinaryOp::Outer] {
+                    let mut tape = TensorTape::new();
+                    let mut leaf = |storage| {
+                        let meta = TensorMeta::from_shape_and_strides(
+                            vec![3],
+                            vec![2],
+                            1,
+                            dtype,
+                            Device::Cpu,
+                        )
+                        .unwrap();
+                        let data = TensorTape::reduction_values_storage(dtype, storage);
+                        tape.leaf_tensor(DenseTensor::from_typed_storage(meta, data).unwrap(), true)
+                    };
+                    let x = leaf(vec![99., 1., 99., 2., 99., 3.]);
+                    let y = leaf(vec![99., 4., 99., 5., 99., 6.]);
+                    let (out, expected_out, dx, dy, mixed): (_, &[f64], _, _, _) = match op {
+                        BinaryOp::Dot => (
+                            tape.dot(x, y, mode).unwrap().0,
+                            &[32.],
+                            [4., 5., 6.],
+                            [1., 2., 3.],
+                            [1.; 3],
+                        ),
+                        _ => (
+                            tape.outer(x, y, mode).unwrap().0,
+                            &[4., 5., 6., 8., 10., 12., 12., 15., 18.],
+                            [15.; 3],
+                            [6.; 3],
+                            [3.; 3],
+                        ),
+                    };
+                    assert_eq!(tape.tensor_meta(out).unwrap().dtype(), dtype);
+                    assert_eq!(tape.values_lossy_f64(out).unwrap(), expected_out);
+                    let (loss, _) = tape.sum(out, mode).unwrap();
+                    let options = BackwardOptions::for_mode(mode).with_retain_graph(true);
+                    let first = tape.backward_with_options(loss, options).unwrap();
+                    let recorded = tape
+                        .backward_with_options(loss, options.with_create_graph(true))
+                        .unwrap();
+                    for report in [&first, &recorded] {
+                        assert_eq!(report.gradient(x).unwrap(), dx);
+                        assert_eq!(report.gradient(y).unwrap(), dy);
+                    }
+                    let (grad_sum, _) = tape.sum(recorded.gradient_node(x).unwrap(), mode).unwrap();
+                    let second = tape.backward_with_options(grad_sum, options).unwrap();
+                    assert_eq!(second.gradient(y).unwrap(), mixed);
+                }
+            }
+        }
     }
 
     #[test]
