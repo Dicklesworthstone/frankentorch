@@ -8466,7 +8466,8 @@ impl FrankenTorchSession {
                         tape,
                         scale,
                         is_causal,
-                        mask.as_ref().map(|(values, stride)| (values.as_slice(), *stride)),
+                        mask.as_ref()
+                            .map(|(values, stride)| (values.as_slice(), *stride)),
                         mode,
                     )
                 },
@@ -8964,12 +8965,7 @@ impl FrankenTorchSession {
                     && d_k_dim > 0
                     && d_v > 0
                 {
-                    return self.sdpa_fused_training(
-                        [query, key, value],
-                        scale,
-                        is_causal,
-                        None,
-                    );
+                    return self.sdpa_fused_training([query, key, value], scale, is_causal, None);
                 }
             }
         }
@@ -9007,12 +9003,7 @@ impl FrankenTorchSession {
                     && d_k_dim > 0
                     && d_v > 0
                 {
-                    return self.sdpa_fused_training(
-                        [query, key, value],
-                        scale,
-                        is_causal,
-                        None,
-                    );
+                    return self.sdpa_fused_training([query, key, value], scale, is_causal, None);
                 }
             }
         }
@@ -9456,17 +9447,11 @@ impl FrankenTorchSession {
         let nh = h / patch_size;
         let nw = w / patch_size;
         let num_patches = Self::checked_mul(nh, nw, "patch_embed: patch count overflow")?;
-        let patch_area = Self::checked_mul(
-            patch_size,
-            patch_size,
-            "patch_embed: patch area overflow",
-        )?;
+        let patch_area =
+            Self::checked_mul(patch_size, patch_size, "patch_embed: patch area overflow")?;
         let patch_dim = Self::checked_mul(c, patch_area, "patch_embed: patch dimension overflow")?;
-        let sample_len = Self::checked_mul(
-            num_patches,
-            patch_dim,
-            "patch_embed: sample size overflow",
-        )?;
+        let sample_len =
+            Self::checked_mul(num_patches, patch_dim, "patch_embed: sample size overflow")?;
         Self::checked_mul(b, sample_len, "patch_embed: output size overflow")?;
 
         // A logical contiguous copy handles strided/offset image storage while
@@ -9512,13 +9497,15 @@ impl FrankenTorchSession {
         let nh = h / window_size;
         let nw = w / window_size;
         let num_windows = Self::checked_mul(nh, nw, "window_partition: window count overflow")?;
-        let total_windows = Self::checked_mul(b, num_windows, "window_partition: batch size overflow")?;
+        let total_windows =
+            Self::checked_mul(b, num_windows, "window_partition: batch size overflow")?;
         let window_area = Self::checked_mul(
             window_size,
             window_size,
             "window_partition: window area overflow",
         )?;
-        let window_len = Self::checked_mul(c, window_area, "window_partition: window size overflow")?;
+        let window_len =
+            Self::checked_mul(c, window_area, "window_partition: window size overflow")?;
         let sample_len = Self::checked_mul(
             num_windows,
             window_len,
@@ -9585,10 +9572,7 @@ impl FrankenTorchSession {
         } else {
             self.tensor_detach(windows)?
         };
-        let split = self.tensor_reshape(
-            windows,
-            vec![b, nh, nw, window_size, window_size, c],
-        )?;
+        let split = self.tensor_reshape(windows, vec![b, nh, nw, window_size, window_size, c])?;
         let images = self.tensor_permute(split, vec![0, 1, 3, 2, 4, 5])?;
         self.tensor_reshape(images, vec![b, h, w, c])
     }
@@ -9716,8 +9700,16 @@ impl FrankenTorchSession {
                 "apply_rotary_pos_emb: head_dim must be positive and even",
             ));
         }
-        let seq_len = if q_shape.len() == 1 { 1 } else { q_shape[q_shape.len() - 2] };
-        let k_seq_len = if k_shape.len() < 2 { 1 } else { k_shape[k_shape.len() - 2] };
+        let seq_len = if q_shape.len() == 1 {
+            1
+        } else {
+            q_shape[q_shape.len() - 2]
+        };
+        let k_seq_len = if k_shape.len() < 2 {
+            1
+        } else {
+            k_shape[k_shape.len() - 2]
+        };
         if k_shape.last() != Some(&head_dim) || k_seq_len != seq_len {
             return Err(Self::incompatible_tensor_args(
                 "apply_rotary_pos_emb: q and k must have matching sequence and head dimensions",
@@ -9742,7 +9734,10 @@ impl FrankenTorchSession {
             ));
         }
         for cache in [cos_cached, sin_cached] {
-            if !matches!(self.tensor_dtype(cache)?, DType::F64 | DType::F32 | DType::F16 | DType::BF16) {
+            if !matches!(
+                self.tensor_dtype(cache)?,
+                DType::F64 | DType::F32 | DType::F16 | DType::BF16
+            ) {
                 return Err(Self::incompatible_tensor_args(
                     "apply_rotary_pos_emb: caches must have real floating dtypes",
                 ));
@@ -9757,19 +9752,28 @@ impl FrankenTorchSession {
         let (cache_rows, cache_width) = match cache_shape.as_slice() {
             [width] if seq_len == 1 => (1, *width),
             [rows, width] => (*rows, *width),
-            _ => return Err(Self::incompatible_tensor_args(
-                "apply_rotary_pos_emb: caches must be [max_seq, head_dim/2] or [max_seq, head_dim]",
-            )),
+            _ => {
+                return Err(Self::incompatible_tensor_args(
+                    "apply_rotary_pos_emb: caches must be [max_seq, head_dim/2] or [max_seq, head_dim]",
+                ));
+            }
         };
         if cache_width != head_dim / 2 && cache_width != head_dim {
             return Err(Self::incompatible_tensor_args(
                 "apply_rotary_pos_emb: cache width must be head_dim/2 or head_dim",
             ));
         }
-        let tile = Self::checked_mul(seq_len, head_dim, "apply_rotary_pos_emb: sequence size overflow")?;
+        let tile = Self::checked_mul(
+            seq_len,
+            head_dim,
+            "apply_rotary_pos_emb: sequence size overflow",
+        )?;
         let (position_values, position_batch) = if let Some(ids) = position_ids {
             if self.tensor_device(ids)? != device
-                || !matches!(self.tensor_dtype(ids)?, DType::F64 | DType::F32 | DType::F16 | DType::BF16)
+                || !matches!(
+                    self.tensor_dtype(ids)?,
+                    DType::F64 | DType::F32 | DType::F16 | DType::BF16
+                )
             {
                 return Err(Self::incompatible_tensor_args(
                     "apply_rotary_pos_emb: position_ids must be real floating index storage on the same device",
@@ -9780,27 +9784,39 @@ impl FrankenTorchSession {
                 [length] if *length == seq_len => None,
                 [1, length] if *length == seq_len => None,
                 [batch, length] if *length == seq_len => Some(*batch),
-                _ => return Err(Self::incompatible_tensor_args(
-                    "apply_rotary_pos_emb: position_ids must be [seq_len] or [batch, seq_len]",
-                )),
+                _ => {
+                    return Err(Self::incompatible_tensor_args(
+                        "apply_rotary_pos_emb: position_ids must be [seq_len] or [batch, seq_len]",
+                    ));
+                }
             };
             if let Some(batch) = batch {
-                if q_shape.len() < 3 || k_shape.len() < 3
-                    || q_shape[0] != batch || k_shape[0] != batch
+                if q_shape.len() < 3
+                    || k_shape.len() < 3
+                    || q_shape[0] != batch
+                    || k_shape[0] != batch
                 {
                     return Err(Self::incompatible_tensor_args(
                         "apply_rotary_pos_emb: position batch must match q and k",
                     ));
                 }
             }
-            let values = self.tensor_tape.tensor(ids)?.to_contiguous()?.contiguous_values_as_f64()?;
+            let values = self
+                .tensor_tape
+                .tensor(ids)?
+                .to_contiguous()?
+                .contiguous_values_as_f64()?;
             Self::validate_index_tensor_values(&[cache_rows, cache_width], 0, &values)?;
             if values.iter().any(|&position| position < 0.0) {
                 return Err(Self::incompatible_tensor_args(
                     "apply_rotary_pos_emb: positions must be nonnegative",
                 ));
             }
-            Self::checked_mul(values.len(), head_dim, "apply_rotary_pos_emb: selected cache size overflow")?;
+            Self::checked_mul(
+                values.len(),
+                head_dim,
+                "apply_rotary_pos_emb: selected cache size overflow",
+            )?;
             (Some(values), batch)
         } else {
             if cache_rows < seq_len {
@@ -9815,37 +9831,42 @@ impl FrankenTorchSession {
         // strided/offset operands connected to their original trainable storage.
         let q = self.tensor_contiguous(q)?;
         let k = self.tensor_contiguous(k)?;
-        let prepare_cache = |session: &mut Self, cache: TensorNodeId| -> Result<TensorNodeId, AutogradError> {
-            let cache = session.tensor_contiguous(cache)?;
-            let cache = if cache_shape.len() == 1 {
-                session.tensor_reshape(cache, vec![cache_rows, cache_width])?
-            } else {
-                cache
+        let prepare_cache =
+            |session: &mut Self, cache: TensorNodeId| -> Result<TensorNodeId, AutogradError> {
+                let cache = session.tensor_contiguous(cache)?;
+                let cache = if cache_shape.len() == 1 {
+                    session.tensor_reshape(cache, vec![cache_rows, cache_width])?
+                } else {
+                    cache
+                };
+                let cache = if let Some(values) = &position_values {
+                    session.tensor_tape.index_select(cache, 0, values)?
+                } else if cache_rows != seq_len {
+                    session.tensor_narrow(cache, 0, 0, seq_len)?
+                } else {
+                    cache
+                };
+                let cache = if cache_width == head_dim / 2 {
+                    session.tensor_cat(&[cache, cache], 1)?
+                } else {
+                    cache
+                };
+                session.tensor_to_dtype(cache, dtype)
             };
-            let cache = if let Some(values) = &position_values {
-                session.tensor_tape.index_select(cache, 0, values)?
-            } else if cache_rows != seq_len {
-                session.tensor_narrow(cache, 0, 0, seq_len)?
-            } else {
-                cache
-            };
-            let cache = if cache_width == head_dim / 2 {
-                session.tensor_cat(&[cache, cache], 1)?
-            } else {
-                cache
-            };
-            session.tensor_to_dtype(cache, dtype)
-        };
         let cos = prepare_cache(self, cos_cached)?;
         let sin = prepare_cache(self, sin_cached)?;
 
         // Preserve the fused full-width F64 inference path. Selected half-width
         // caches now also reach it after differentiable preparation above.
-        if q_shape.len() >= 2 && k_shape.len() >= 2
-            && position_batch.is_none() && tile > 0
+        if q_shape.len() >= 2
+            && k_shape.len() >= 2
+            && position_batch.is_none()
+            && tile > 0
             && dtype == DType::F64
-            && !self.tensor_requires_grad(q)? && !self.tensor_requires_grad(k)?
-            && !self.tensor_requires_grad(cos)? && !self.tensor_requires_grad(sin)?
+            && !self.tensor_requires_grad(q)?
+            && !self.tensor_requires_grad(k)?
+            && !self.tensor_requires_grad(cos)?
+            && !self.tensor_requires_grad(sin)?
         {
             let built = {
                 let qv = self.tensor_tape.tensor(q)?.contiguous_values()?;
@@ -9856,12 +9877,15 @@ impl FrankenTorchSession {
                     use rayon::prelude::*;
                     let half = head_dim / 2;
                     let fuse = |x: &[f64]| -> Vec<f64> {
-                        x.par_iter().enumerate().map(|(f, &xf)| {
-                            let inner = f % tile;
-                            let i = f % head_dim;
-                            let rot = if i < half { -x[f + half] } else { x[f - half] };
-                            xf * cv[inner] + rot * sv[inner]
-                        }).collect()
+                        x.par_iter()
+                            .enumerate()
+                            .map(|(f, &xf)| {
+                                let inner = f % tile;
+                                let i = f % head_dim;
+                                let rot = if i < half { -x[f + half] } else { x[f - half] };
+                                xf * cv[inner] + rot * sv[inner]
+                            })
+                            .collect()
                     };
                     Some((fuse(qv), fuse(kv)))
                 } else {
@@ -9874,7 +9898,10 @@ impl FrankenTorchSession {
                 return Ok((q_out, k_out));
             }
         }
-        let cache_for = |session: &mut Self, cache: TensorNodeId, shape: &[usize]| -> Result<TensorNodeId, AutogradError> {
+        let cache_for = |session: &mut Self,
+                         cache: TensorNodeId,
+                         shape: &[usize]|
+         -> Result<TensorNodeId, AutogradError> {
             let target = if let Some(batch) = position_batch {
                 let mut target = vec![1; shape.len()];
                 target[0] = batch;
@@ -9892,7 +9919,10 @@ impl FrankenTorchSession {
                 session.tensor_reshape(cache, target)
             }
         };
-        let rotate = |session: &mut Self, input: TensorNodeId, shape: &[usize]| -> Result<TensorNodeId, AutogradError> {
+        let rotate = |session: &mut Self,
+                      input: TensorNodeId,
+                      shape: &[usize]|
+         -> Result<TensorNodeId, AutogradError> {
             let cos = cache_for(session, cos, shape)?;
             let sin = cache_for(session, sin, shape)?;
             let dim = shape.len() - 1;
@@ -9931,10 +9961,14 @@ impl FrankenTorchSession {
         }
         let half_dim = head_dim / 2;
         let table_len = Self::checked_mul(
-            max_seq_len, half_dim, "precompute_rope_freqs: table size overflow",
+            max_seq_len,
+            half_dim,
+            "precompute_rope_freqs: table size overflow",
         )?;
         let table_bytes = Self::checked_mul(
-            table_len, std::mem::size_of::<f64>(), "precompute_rope_freqs: allocation size overflow",
+            table_len,
+            std::mem::size_of::<f64>(),
+            "precompute_rope_freqs: allocation size overflow",
         )?;
         if table_bytes > isize::MAX as usize {
             return Err(Self::incompatible_tensor_args(
@@ -17988,36 +18022,70 @@ impl FrankenTorchSession {
         let native_targets = Arc::clone(&targets);
         let graph_targets = Arc::clone(&targets);
         let mode = self.mode();
-        let create_graph = move |_ctx: &FunctionCtx, grads: &[TensorNodeId], inputs: &[TensorNodeId], tape: &mut TensorTape| {
-            Self::cross_entropy_create_graph(tape, inputs[0], grads[0], &graph_targets, classes, mode)
+        let create_graph = move |_ctx: &FunctionCtx,
+                                 grads: &[TensorNodeId],
+                                 inputs: &[TensorNodeId],
+                                 tape: &mut TensorTape| {
+            Self::cross_entropy_create_graph(
+                tape,
+                inputs[0],
+                grads[0],
+                &graph_targets,
+                classes,
+                mode,
+            )
         };
         let per_row = if dtype == DType::F32 {
-            self.tensor_tape.apply_function_f32_output_with_create_graph_borrowed_inputs(
-                &[input],
-                |_ctx, inputs| {
-                    let loss = ft_kernel_cpu::cross_entropy_forward_f32(inputs[0].0, &targets, positions, classes);
-                    Ok((loss, vec![positions]))
-                },
-                move |_ctx, grads, inputs| {
-                    let incoming = narrow_f64_to_f32(grads[0]);
-                    let grad = ft_kernel_cpu::cross_entropy_backward_f32(inputs[0].0, &native_targets, &incoming, positions, classes);
-                    Ok(vec![Some(widen_f32_to_f64(&grad))])
-                },
-                create_graph,
-            )?
+            self.tensor_tape
+                .apply_function_f32_output_with_create_graph_borrowed_inputs(
+                    &[input],
+                    |_ctx, inputs| {
+                        let loss = ft_kernel_cpu::cross_entropy_forward_f32(
+                            inputs[0].0,
+                            &targets,
+                            positions,
+                            classes,
+                        );
+                        Ok((loss, vec![positions]))
+                    },
+                    move |_ctx, grads, inputs| {
+                        let incoming = narrow_f64_to_f32(grads[0]);
+                        let grad = ft_kernel_cpu::cross_entropy_backward_f32(
+                            inputs[0].0,
+                            &native_targets,
+                            &incoming,
+                            positions,
+                            classes,
+                        );
+                        Ok(vec![Some(widen_f32_to_f64(&grad))])
+                    },
+                    create_graph,
+                )?
         } else {
-            self.tensor_tape.apply_function_with_create_graph_borrowed_inputs(
-                &[input],
-                |_ctx, inputs| {
-                    let loss = ft_kernel_cpu::cross_entropy_forward_f64(inputs[0].0, &targets, positions, classes);
-                    Ok((loss, vec![positions]))
-                },
-                move |_ctx, grads, inputs| {
-                    let grad = ft_kernel_cpu::cross_entropy_backward_f64(inputs[0].0, &native_targets, grads[0], positions, classes);
-                    Ok(vec![Some(grad)])
-                },
-                create_graph,
-            )?
+            self.tensor_tape
+                .apply_function_with_create_graph_borrowed_inputs(
+                    &[input],
+                    |_ctx, inputs| {
+                        let loss = ft_kernel_cpu::cross_entropy_forward_f64(
+                            inputs[0].0,
+                            &targets,
+                            positions,
+                            classes,
+                        );
+                        Ok((loss, vec![positions]))
+                    },
+                    move |_ctx, grads, inputs| {
+                        let grad = ft_kernel_cpu::cross_entropy_backward_f64(
+                            inputs[0].0,
+                            &native_targets,
+                            grads[0],
+                            positions,
+                            classes,
+                        );
+                        Ok(vec![Some(grad)])
+                    },
+                    create_graph,
+                )?
         };
         let loss = match reduction {
             "none" => per_row,
@@ -61537,6 +61605,20 @@ impl FrankenTorchSession {
     /// Return whether this tensor currently tracks gradients.
     pub fn tensor_requires_grad(&self, node: TensorNodeId) -> Result<bool, AutogradError> {
         self.tensor_tape.tensor_requires_grad(node)
+    }
+
+    /// Register original operands whose forward values a composed operation
+    /// saves for backward. Call immediately after recording `output`, before
+    /// mutating any saved operand, including frozen inputs needed by a gradient.
+    /// This preserves version checks across materialized casts and broadcasts
+    /// without inserting another operation or changing higher derivatives.
+    pub fn tensor_save_input_versions(
+        &mut self,
+        output: TensorNodeId,
+        saved_inputs: &[TensorNodeId],
+    ) -> Result<(), AutogradError> {
+        self.tensor_tape
+            .save_tensor_input_versions(output, saved_inputs)
     }
 
     /// Return whether this tensor is a leaf (user-created or detached in-place).
@@ -143101,14 +143183,25 @@ mod tests {
                     ] {
                         let mut s = FrankenTorchSession::new(mode);
                         let x = probability_bce_tensor(
-                            &mut s, &[-100.0, 100.0, 100.0, -100.0], vec![4], dtype, true,
+                            &mut s,
+                            &[-100.0, 100.0, 100.0, -100.0],
+                            vec![4],
+                            dtype,
+                            true,
                         );
                         let t = probability_bce_tensor(
-                            &mut s, &[1.0, 0.0, 1.0, 0.0], vec![4], dtype, false,
+                            &mut s,
+                            &[1.0, 0.0, 1.0, 0.0],
+                            vec![4],
+                            dtype,
+                            false,
                         );
                         let loss = s.focal_loss(x, t, alpha, gamma).unwrap();
                         assert_eq!(s.tensor_dtype(loss).unwrap(), dtype);
-                        assert!((s.tensor_values_lossy_f64(loss).unwrap()[0] - expected_loss).abs() < 1e-6);
+                        assert!(
+                            (s.tensor_values_lossy_f64(loss).unwrap()[0] - expected_loss).abs()
+                                < 1e-6
+                        );
                         let report = s.tensor_backward(loss).unwrap();
                         for (value, expected) in report.gradient(x).unwrap().iter().zip(dx) {
                             assert!((value - expected).abs() < 1e-6);
@@ -144473,7 +144566,10 @@ mod tests {
         assert!((values[2] - 1.6518065).abs() < 1e-6);
 
         let before = s.autograd_graph_node_count();
-        assert!(s.tensor_poisson_nll_loss(x, x, true, false, 1e-8, "bad").is_err());
+        assert!(
+            s.tensor_poisson_nll_loss(x, x, true, false, 1e-8, "bad")
+                .is_err()
+        );
         assert_eq!(s.autograd_graph_node_count(), before);
     }
 

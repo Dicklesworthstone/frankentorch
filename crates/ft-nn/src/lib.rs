@@ -40,13 +40,12 @@ fn parameter_dtype_for_input(
     input: TensorNodeId,
 ) -> Result<DType, AutogradError> {
     let dtype = session.tensor_dtype(input)?;
-    let parameter_dtype = if session.is_autocast_enabled()
-        && matches!(dtype, DType::F16 | DType::BF16)
-    {
-        DType::F32
-    } else {
-        dtype
-    };
+    let parameter_dtype =
+        if session.is_autocast_enabled() && matches!(dtype, DType::F16 | DType::BF16) {
+            DType::F32
+        } else {
+            dtype
+        };
     validate_parameter_dtype(parameter_dtype)?;
     Ok(parameter_dtype)
 }
@@ -1331,7 +1330,11 @@ impl LazyLinear {
         if in_features == 0 {
             return Err(incompatible_error("LazyLinear requires in_features > 0"));
         }
-        checked_mul(in_features, self.out_features, "LazyLinear weight size overflow")?;
+        checked_mul(
+            in_features,
+            self.out_features,
+            "LazyLinear weight size overflow",
+        )?;
         let materialized = self.materialized.get_mut();
         if let Some(layer) = materialized.as_ref() {
             if layer.in_features != in_features || session.tensor_dtype(layer.weight)? != dtype {
@@ -1376,29 +1379,36 @@ impl Module for LazyLinear {
     ) -> Result<TensorNodeId, AutogradError> {
         let shape = session.tensor_shape(input)?;
         let Some((&in_features, leading_shape)) = shape.split_last() else {
-            return Err(incompatible_error("LazyLinear requires at least one input dimension"));
+            return Err(incompatible_error(
+                "LazyLinear requires at least one input dimension",
+            ));
         };
         if in_features == 0 {
             return Err(incompatible_error("LazyLinear requires in_features > 0"));
         }
         let dtype = parameter_dtype_for_input(session, input)?;
         if session.tensor_device(input)? != Device::Cpu {
-            return Err(incompatible_error("LazyLinear initialization requires a CPU input"));
+            return Err(incompatible_error(
+                "LazyLinear initialization requires a CPU input",
+            ));
         }
-        checked_mul(in_features, self.out_features, "LazyLinear weight size overflow")?;
+        checked_mul(
+            in_features,
+            self.out_features,
+            "LazyLinear weight size overflow",
+        )?;
         let rows = checked_shape_numel(leading_shape, "LazyLinear input size overflow")?;
         checked_mul(rows, self.out_features, "LazyLinear output size overflow")?;
 
         let mut materialized = self.materialized.borrow_mut();
-        if let Some(layer) = materialized.as_ref() {
-            if layer.in_features != in_features
+        if let Some(layer) = materialized.as_ref()
+            && (layer.in_features != in_features
                 || session.tensor_dtype(layer.weight)? != dtype
-                || session.tensor_device(layer.weight)? != Device::Cpu
-            {
-                return Err(incompatible_error(
-                    "LazyLinear input must match its materialized feature size, dtype and device",
-                ));
-            }
+                || session.tensor_device(layer.weight)? != Device::Cpu)
+        {
+            return Err(incompatible_error(
+                "LazyLinear input must match its materialized feature size, dtype and device",
+            ));
         }
         // Linear's no-grad F64 kernel reads contiguous values. Normalize only
         // after preflight, before either initialization or eager dispatch.
@@ -3895,19 +3905,88 @@ impl Module for EmbeddingBag {
     }
 }
 
+/// Keep original operands protected after normalization's casts and expanded
+/// affine tensors have materialized copies. Guard only values the adjoint uses,
+/// so bias-only training and later running-stat updates remain valid.
+fn guard_batch_norm_output(
+    session: &mut FrankenTorchSession,
+    output: TensorNodeId,
+    input: TensorNodeId,
+    weight: TensorNodeId,
+    running_moments: [TensorNodeId; 2],
+    training: bool,
+) -> Result<TensorNodeId, AutogradError> {
+    if !session.is_grad_enabled()
+        || !session.tensor_requires_grad(output)?
+        || session.tensor_shape(output)?.contains(&0)
+    {
+        return Ok(output);
+    }
+    let input_grad = session.tensor_requires_grad(input)?;
+    let weight_grad = session.tensor_requires_grad(weight)?;
+    let mut saved = Vec::with_capacity(4);
+    if input_grad || weight_grad {
+        saved.push(input);
+    }
+    if input_grad {
+        saved.push(weight);
+    }
+    if !training {
+        if weight_grad {
+            saved.push(running_moments[0]);
+        }
+        if input_grad || weight_grad {
+            saved.push(running_moments[1]);
+        }
+    }
+    if !saved.is_empty() {
+        session.tensor_save_input_versions(output, &saved)?;
+    }
+    Ok(output)
+}
+
+fn batch_norm_samples(input_shape: &[usize]) -> Result<usize, AutogradError> {
+    if input_shape.contains(&0) {
+        return Ok(0);
+    }
+    input_shape
+        .iter()
+        .enumerate()
+        .filter(|(axis, _)| *axis != 1)
+        .try_fold(1usize, |count, (_, &size)| {
+            checked_mul(count, size, "BatchNorm sample count overflow")
+        })
+}
+
 fn validate_batch_norm_operands(
     session: &FrankenTorchSession,
     input: TensorNodeId,
     num_features: usize,
     parameters: [TensorNodeId; 2],
     buffers: [TensorNodeId; 3],
-) -> Result<(), AutogradError> {
-    if session.tensor_shape(input)?.get(1).copied() != Some(num_features) {
+    training: bool,
+) -> Result<DType, AutogradError> {
+    let input_shape = session.tensor_shape(input)?;
+    if input_shape.get(1).copied() != Some(num_features) {
         return Err(incompatible_error(
             "BatchNorm input channel dimension does not match num_features",
         ));
     }
-    let dtype = session.tensor_dtype(input)?;
+    let samples = batch_norm_samples(&input_shape)?;
+    if training && samples == 1 {
+        return Err(incompatible_error(
+            "BatchNorm training requires more than one value per channel",
+        ));
+    }
+    let input_dtype = session.tensor_dtype(input)?;
+    // PyTorch's CPU mixed-dtype BatchNorm accepts half activations with F32
+    // affine parameters and running moments, both inside and outside autocast.
+    // Statistics and affine arithmetic stay in F32; only the output is rounded
+    // back to the activation dtype. Never downcast the registered parameters.
+    let dtype = match input_dtype {
+        DType::F16 | DType::BF16 => DType::F32,
+        _ => input_dtype,
+    };
     let device = session.tensor_device(input)?;
     validate_parameter_dtype(dtype)?;
     for node in parameters.into_iter().chain(buffers[..2].iter().copied()) {
@@ -3916,7 +3995,7 @@ fn validate_batch_norm_operands(
             || session.tensor_device(node)? != device
         {
             return Err(incompatible_error(
-                "BatchNorm parameters and running moments must match the input dtype, device, and channels",
+                "BatchNorm parameters and running moments must match the computation dtype, input device, and channels",
             ));
         }
     }
@@ -3937,39 +4016,46 @@ fn validate_batch_norm_operands(
             "BatchNorm batch counter must be a finite nonnegative integer",
         ));
     }
-    Ok(())
+    // The checkpoint counter is F64, so advancing at 2^53 would silently
+    // repeat a value and corrupt the cumulative-average schedule.
+    if training && count >= 9_007_199_254_740_992.0 {
+        return Err(incompatible_error(
+            "BatchNorm batch counter cannot advance exactly in F64 storage",
+        ));
+    }
+    Ok(dtype)
 }
 
 fn update_batch_norm_statistics(
     session: &mut FrankenTorchSession,
-    batch_mean: TensorNodeId,
-    batch_var: TensorNodeId,
+    batch_statistics: Option<(TensorNodeId, TensorNodeId)>,
     samples: usize,
     momentum: Option<f64>,
     buffers: [TensorNodeId; 3],
 ) -> Result<(Vec<f64>, Vec<f64>, u64), AutogradError> {
-    let mean = session.tensor_values_lossy_f64(batch_mean)?;
-    let variance = session.tensor_values_lossy_f64(batch_var)?;
     // Serialized buffers are authoritative, including after a state-dict load
     // into a fresh module. Cached getters must not reset restored history.
     let mut running_mean = session.tensor_values_lossy_f64(buffers[0])?;
     let mut running_var = session.tensor_values_lossy_f64(buffers[1])?;
     let count = (session.tensor_values(buffers[2])?[0] as u64).saturating_add(1);
-    let factor = momentum.unwrap_or_else(|| 1.0 / count as f64);
-    let bessel_factor = if samples > 1 {
-        samples as f64 / (samples as f64 - 1.0)
-    } else {
-        1.0
-    };
-    for i in 0..running_mean.len() {
-        running_mean[i] = (1.0 - factor) * running_mean[i] + factor * mean[i];
-        running_var[i] = (1.0 - factor) * running_var[i] + factor * variance[i] * bessel_factor;
+    if let Some((batch_mean, batch_var)) = batch_statistics {
+        let mean = session.tensor_values_lossy_f64(batch_mean)?;
+        let variance = session.tensor_values_lossy_f64(batch_var)?;
+        let factor = momentum.unwrap_or_else(|| 1.0 / count as f64);
+        let bessel_factor = samples as f64 / (samples as f64 - 1.0);
+        for i in 0..running_mean.len() {
+            running_mean[i] = (1.0 - factor) * running_mean[i] + factor * mean[i];
+            running_var[i] = (1.0 - factor) * running_var[i] + factor * variance[i] * bessel_factor;
+        }
+        // Keep registered buffer IDs stable and round F32 running moments on
+        // every write. Empty batches must not write or change their versions.
+        session.with_no_grad(|session| -> Result<(), AutogradError> {
+            session.tensor_update_param_values(buffers[0], running_mean)?;
+            session.tensor_update_param_values(buffers[1], running_var)
+        })?;
     }
-    // Keep registered buffer IDs stable and round F32 running moments on each
-    // write, so resumed and uninterrupted training use identical stored state.
-    session.with_no_grad(|session| -> Result<(), AutogradError> {
-        session.tensor_update_param_values(buffers[0], running_mean)?;
-        session.tensor_update_param_values(buffers[1], running_var)?;
+    // PyTorch advances num_batches_tracked even for an empty training batch.
+    session.with_no_grad(|session| {
         session.tensor_update_param_values(buffers[2], vec![count as f64])
     })?;
     Ok((
@@ -3977,6 +4063,24 @@ fn update_batch_norm_statistics(
         session.tensor_values_lossy_f64(buffers[1])?,
         count,
     ))
+}
+
+/// Preserve the empty activation and all affine gradient edges without taking
+/// undefined empty reductions or consulting the running moments.
+fn batch_norm_empty_output(
+    session: &mut FrankenTorchSession,
+    input: TensorNodeId,
+    input_shape: &[usize],
+    parameters: [TensorNodeId; 2],
+) -> Result<TensorNodeId, AutogradError> {
+    let mut affine_shape = vec![1; input_shape.len()];
+    affine_shape[1] = input_shape[1];
+    let weight = session.tensor_reshape(parameters[0], affine_shape.clone())?;
+    let bias = session.tensor_reshape(parameters[1], affine_shape)?;
+    let weight = session.tensor_expand(weight, input_shape.to_vec())?;
+    let bias = session.tensor_expand(bias, input_shape.to_vec())?;
+    let scaled = session.tensor_mul(input, weight)?;
+    session.tensor_add(scaled, bias)
 }
 
 /// Batch Normalization over a batch of 2D inputs `[N, C]`.
@@ -4143,6 +4247,23 @@ impl BatchNorm1d {
     ) -> Result<TensorNodeId, AutogradError> {
         let n = input_shape[0];
         let c = input_shape[1];
+        if n == 0 {
+            let (mean, variance, count) = update_batch_norm_statistics(
+                session,
+                None,
+                0,
+                self.momentum,
+                [
+                    *self.running_mean_buffer.borrow(),
+                    *self.running_var_buffer.borrow(),
+                    *self.num_batches_tracked_buffer.borrow(),
+                ],
+            )?;
+            self.running_mean.replace(mean);
+            self.running_var.replace(variance);
+            self.num_batches_tracked.set(count);
+            return batch_norm_empty_output(session, input, input_shape, [self.weight, self.bias]);
+        }
 
         // Batch mean: mean_dim(input, 0) -> [C]
         let batch_mean = session.tensor_mean_dim(input, 0)?;
@@ -4158,8 +4279,7 @@ impl BatchNorm1d {
 
         let (mean, variance, count) = update_batch_norm_statistics(
             session,
-            batch_mean,
-            batch_var,
+            Some((batch_mean, batch_var)),
             n,
             self.momentum,
             [
@@ -4202,6 +4322,9 @@ impl BatchNorm1d {
     ) -> Result<TensorNodeId, AutogradError> {
         let n = input_shape[0];
         let c = input_shape[1];
+        if n == 0 {
+            return batch_norm_empty_output(session, input, input_shape, [self.weight, self.bias]);
+        }
 
         // Running-stat buffers are maintained as non-grad tensors.
         let mean_t = *self.running_mean_buffer.borrow();
@@ -4270,7 +4393,7 @@ impl Module for BatchNorm1d {
             )));
         }
 
-        validate_batch_norm_operands(
+        let computation_dtype = validate_batch_norm_operands(
             session,
             input,
             self.num_features,
@@ -4280,7 +4403,13 @@ impl Module for BatchNorm1d {
                 *self.running_var_buffer.borrow(),
                 *self.num_batches_tracked_buffer.borrow(),
             ],
+            self.training.get(),
         )?;
+        let original_input = input;
+        let output_dtype = session.tensor_dtype(input)?;
+        // Preflight every parameter and buffer before recording this cast, so
+        // malformed mixed-precision models leave graph and running state intact.
+        let input = session.tensor_to_dtype(input, computation_dtype)?;
 
         // Fold the optional length dim into the batch: `[N, C, L]` is
         // permuted to `[N, L, C]` and flattened to `[N*L, C]` so the
@@ -4304,13 +4433,25 @@ impl Module for BatchNorm1d {
             self.forward_eval(session, flat_input, &[flat_n, c])?
         };
 
-        match length {
-            None => Ok(normalized),
+        let output = match length {
+            None => normalized,
             Some(l) => {
                 let back = session.tensor_reshape(normalized, vec![n, l, c])?;
-                session.tensor_permute(back, vec![0, 2, 1])
+                session.tensor_permute(back, vec![0, 2, 1])?
             }
-        }
+        };
+        let output = session.tensor_to_dtype(output, output_dtype)?;
+        guard_batch_norm_output(
+            session,
+            output,
+            original_input,
+            self.weight,
+            [
+                *self.running_mean_buffer.borrow(),
+                *self.running_var_buffer.borrow(),
+            ],
+            self.training.get(),
+        )
     }
 
     fn parameters(&self) -> Vec<TensorNodeId> {
@@ -5032,11 +5173,15 @@ fn validate_lazy_convolution_input<const D: usize>(
     let channel_dim = usize::from(shape.len() == D + 2);
     let in_channels = shape[channel_dim];
     if in_channels == 0 || out_channels == 0 {
-        return Err(incompatible_error("lazy convolution channels must be positive"));
+        return Err(incompatible_error(
+            "lazy convolution channels must be positive",
+        ));
     }
     let dtype = parameter_dtype_for_input(session, input)?;
     if session.tensor_device(input)? != Device::Cpu {
-        return Err(incompatible_error("lazy convolution initialization requires a CPU input"));
+        return Err(incompatible_error(
+            "lazy convolution initialization requires a CPU input",
+        ));
     }
 
     let mut kernel_volume = 1usize;
@@ -5055,24 +5200,54 @@ fn validate_lazy_convolution_input<const D: usize>(
             "lazy convolution padded extent overflow",
         )?;
         if padded < kernel[axis] {
-            return Err(incompatible_error("lazy convolution kernel exceeds the padded input"));
+            return Err(incompatible_error(
+                "lazy convolution kernel exceeds the padded input",
+            ));
         }
         let output = checked_add(
             (padded - kernel[axis]) / stride[axis],
             1,
             "lazy convolution output extent overflow",
         )?;
-        kernel_volume = checked_mul(kernel_volume, kernel[axis], "lazy convolution kernel size overflow")?;
-        padded_volume = checked_mul(padded_volume, padded, "lazy convolution padded size overflow")?;
-        output_volume = checked_mul(output_volume, output, "lazy convolution output size overflow")?;
+        kernel_volume = checked_mul(
+            kernel_volume,
+            kernel[axis],
+            "lazy convolution kernel size overflow",
+        )?;
+        padded_volume = checked_mul(
+            padded_volume,
+            padded,
+            "lazy convolution padded size overflow",
+        )?;
+        output_volume = checked_mul(
+            output_volume,
+            output,
+            "lazy convolution output size overflow",
+        )?;
     }
     let batch = if channel_dim == 1 { shape[0] } else { 1 };
-    let padded_plane = checked_mul(in_channels, padded_volume, "lazy convolution padded size overflow")?;
+    let padded_plane = checked_mul(
+        in_channels,
+        padded_volume,
+        "lazy convolution padded size overflow",
+    )?;
     checked_mul(batch, padded_plane, "lazy convolution padded size overflow")?;
-    let output_plane = checked_mul(out_channels, output_volume, "lazy convolution output size overflow")?;
+    let output_plane = checked_mul(
+        out_channels,
+        output_volume,
+        "lazy convolution output size overflow",
+    )?;
     checked_mul(batch, output_plane, "lazy convolution output size overflow")?;
-    let fan_in = checked_mul(in_channels, kernel_volume, "lazy convolution fan-in overflow")?;
-    checked_mul(out_channels, fan_in, "lazy convolution weight size overflow")?;
+    let fan_in = checked_mul(
+        in_channels,
+        kernel_volume,
+        "lazy convolution fan-in overflow",
+    )?;
+    checked_mul(
+        out_channels,
+        fan_in,
+        "lazy convolution weight size overflow",
+    )?;
     Ok((in_channels, dtype))
 }
 
@@ -5137,7 +5312,12 @@ impl Module for LazyConv1d {
         input: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
         let (in_channels, dtype) = validate_lazy_convolution_input(
-            session, input, self.out_channels, [self.kernel_size], [self.stride], [self.padding],
+            session,
+            input,
+            self.out_channels,
+            [self.kernel_size],
+            [self.stride],
+            [self.padding],
         )?;
         let mut materialized = self.materialized.borrow_mut();
         if let Some(layer) = materialized.as_ref() {
@@ -5163,7 +5343,11 @@ impl Module for LazyConv1d {
     }
 
     fn named_parameters_own(&self) -> Vec<(&'static str, TensorNodeId)> {
-        self.materialized.borrow().as_ref().map(|m| m.named_parameters_own()).unwrap_or_default()
+        self.materialized
+            .borrow()
+            .as_ref()
+            .map(|m| m.named_parameters_own())
+            .unwrap_or_default()
     }
 }
 
@@ -5259,7 +5443,11 @@ impl Module for LazyConv2d {
     }
 
     fn named_parameters_own(&self) -> Vec<(&'static str, TensorNodeId)> {
-        self.materialized.borrow().as_ref().map(|m| m.named_parameters_own()).unwrap_or_default()
+        self.materialized
+            .borrow()
+            .as_ref()
+            .map(|m| m.named_parameters_own())
+            .unwrap_or_default()
     }
 }
 
@@ -5355,7 +5543,11 @@ impl Module for LazyConv3d {
     }
 
     fn named_parameters_own(&self) -> Vec<(&'static str, TensorNodeId)> {
-        self.materialized.borrow().as_ref().map(|m| m.named_parameters_own()).unwrap_or_default()
+        self.materialized
+            .borrow()
+            .as_ref()
+            .map(|m| m.named_parameters_own())
+            .unwrap_or_default()
     }
 }
 
@@ -11062,7 +11254,24 @@ impl BatchNorm2d {
         let c = input_shape[1];
         let h = input_shape[2];
         let w = input_shape[3];
-        let m = n * h * w; // number of elements per channel
+        let m = batch_norm_samples(input_shape)?;
+        if m == 0 {
+            let (mean, variance, count) = update_batch_norm_statistics(
+                session,
+                None,
+                0,
+                self.momentum,
+                [
+                    *self.running_mean_buffer.borrow(),
+                    *self.running_var_buffer.borrow(),
+                    *self.num_batches_tracked_buffer.borrow(),
+                ],
+            )?;
+            self.running_mean.replace(mean);
+            self.running_var.replace(variance);
+            self.num_batches_tracked.set(count);
+            return batch_norm_empty_output(session, input, input_shape, [self.weight, self.bias]);
+        }
 
         // Permute [N, C, H, W] -> [N, H, W, C] then reshape to [N*H*W, C]
         let perm = session.tensor_permute(input, vec![0, 2, 3, 1])?;
@@ -11082,8 +11291,7 @@ impl BatchNorm2d {
 
         let (mean, variance, count) = update_batch_norm_statistics(
             session,
-            batch_mean,
-            batch_var,
+            Some((batch_mean, batch_var)),
             m,
             self.momentum,
             [
@@ -11132,7 +11340,10 @@ impl BatchNorm2d {
         let c = input_shape[1];
         let h = input_shape[2];
         let w = input_shape[3];
-        let m = n * h * w;
+        let m = batch_norm_samples(input_shape)?;
+        if m == 0 {
+            return batch_norm_empty_output(session, input, input_shape, [self.weight, self.bias]);
+        }
 
         // Permute [N, C, H, W] -> [N, H, W, C] then reshape to [N*H*W, C]
         let perm = session.tensor_permute(input, vec![0, 2, 3, 1])?;
@@ -11204,7 +11415,7 @@ impl Module for BatchNorm2d {
             )));
         }
 
-        validate_batch_norm_operands(
+        let computation_dtype = validate_batch_norm_operands(
             session,
             input,
             self.num_features,
@@ -11214,13 +11425,28 @@ impl Module for BatchNorm2d {
                 *self.running_var_buffer.borrow(),
                 *self.num_batches_tracked_buffer.borrow(),
             ],
+            self.training.get(),
         )?;
-
-        if self.training.get() {
-            self.forward_train(session, input, &input_shape)
+        let original_input = input;
+        let output_dtype = session.tensor_dtype(input)?;
+        let input = session.tensor_to_dtype(input, computation_dtype)?;
+        let output = if self.training.get() {
+            self.forward_train(session, input, &input_shape)?
         } else {
-            self.forward_eval(session, input, &input_shape)
-        }
+            self.forward_eval(session, input, &input_shape)?
+        };
+        let output = session.tensor_to_dtype(output, output_dtype)?;
+        guard_batch_norm_output(
+            session,
+            output,
+            original_input,
+            self.weight,
+            [
+                *self.running_mean_buffer.borrow(),
+                *self.running_var_buffer.borrow(),
+            ],
+            self.training.get(),
+        )
     }
 
     fn parameters(&self) -> Vec<TensorNodeId> {
@@ -11434,6 +11660,7 @@ impl Module for BatchNorm3d {
                 *self.inner.running_var_buffer.borrow(),
                 *self.inner.num_batches_tracked_buffer.borrow(),
             ],
+            self.inner.training.get(),
         )?;
 
         let (n, c, d, h, w) = (
@@ -11444,12 +11671,25 @@ impl Module for BatchNorm3d {
             input_shape[4],
         );
 
-        // Reshape [N, C, D, H, W] -> [N, C, D*H, W] (merge D and H)
-        let reshaped = session.tensor_reshape(input, vec![n, c, d * h, w])?;
+        // Reshape [N, C, D, H, W] -> [N, C, D*H, W] (merge D and H).
+        let merged_height = checked_mul(d, h, "BatchNorm3d merged spatial size overflow")?;
+        let reshaped = session.tensor_reshape(input, vec![n, c, merged_height, w])?;
         // Apply BatchNorm2d
         let normed = self.inner.forward(session, reshaped)?;
-        // Reshape back to [N, C, D, H, W]
-        session.tensor_reshape(normed, vec![n, c, d, h, w])
+        // Reshape back to [N, C, D, H, W]. The inner guard protects its
+        // reshaped input; also retain the original 5D activation's version.
+        let output = session.tensor_reshape(normed, vec![n, c, d, h, w])?;
+        guard_batch_norm_output(
+            session,
+            output,
+            input,
+            self.inner.weight,
+            [
+                *self.inner.running_mean_buffer.borrow(),
+                *self.inner.running_var_buffer.borrow(),
+            ],
+            self.inner.training.get(),
+        )
     }
 
     fn parameters(&self) -> Vec<TensorNodeId> {
@@ -23086,7 +23326,11 @@ mod tests {
             0 => Box::new(LazyLinear::new(out_features, bias)),
             1 => Box::new(LazyConv1d::new(out_features, kernel, stride, padding, bias)),
             2 => Box::new(LazyConv2d::new(
-                out_features, (kernel, kernel), (stride, stride), (padding, padding), bias,
+                out_features,
+                (kernel, kernel),
+                (stride, stride),
+                (padding, padding),
+                bias,
             )),
             3 => Box::new(LazyConv3d::new(
                 out_features,
@@ -23108,13 +23352,20 @@ mod tests {
                     session.manual_seed(0x1a2b_3c4d);
                     let values = vec![-1.0, 0.5, 2.0, 0.25, -0.5, 1.5];
                     let input = packed_recurrent_test_leaf(
-                        &mut session, values.clone(), vec![2, 3], dtype, input_grad,
+                        &mut session,
+                        values.clone(),
+                        vec![2, 3],
+                        dtype,
+                        input_grad,
                     );
                     let mut eager_session = session.clone();
-                    let eager = Linear::new_with_dtype(&mut eager_session, 3, 2, true, dtype).unwrap();
+                    let eager =
+                        Linear::new_with_dtype(&mut eager_session, 3, 2, true, dtype).unwrap();
                     let mut lazy = LazyLinear::new(2, true);
                     assert!(!lazy.is_materialized());
-                    let inference = session.with_no_grad(|s| lazy.forward_lazy(s, input)).unwrap();
+                    let inference = session
+                        .with_no_grad(|s| lazy.forward_lazy(s, input))
+                        .unwrap();
                     assert!(lazy.is_materialized());
                     assert_eq!(session.tensor_dtype(inference).unwrap(), dtype);
                     assert!(!session.tensor_requires_grad(inference).unwrap());
@@ -23130,13 +23381,20 @@ mod tests {
                     }
                     let next = session.rand(vec![8], false).unwrap();
                     let expected_next = eager_session.rand(vec![8], false).unwrap();
-                    assert_eq!(session.tensor_values(next).unwrap(), eager_session.tensor_values(expected_next).unwrap());
+                    assert_eq!(
+                        session.tensor_values(next).unwrap(),
+                        eager_session.tensor_values(expected_next).unwrap()
+                    );
 
                     let weight = vec![0.5, -0.25, 1.0, -0.75, 0.5, 0.25];
                     let bias = vec![0.125, -0.5];
                     let seed = vec![0.75, -0.5, 2.0, 1.25];
-                    session.tensor_update_param_values(parameters[0], weight.clone()).unwrap();
-                    session.tensor_update_param_values(parameters[1], bias.clone()).unwrap();
+                    session
+                        .tensor_update_param_values(parameters[0], weight.clone())
+                        .unwrap();
+                    session
+                        .tensor_update_param_values(parameters[1], bias.clone())
+                        .unwrap();
                     let mut expected = vec![0.0; 4];
                     let mut dx = vec![0.0; 6];
                     let mut dw = vec![0.0; 6];
@@ -23146,16 +23404,24 @@ mod tests {
                             expected[row * 2 + out] = bias[out];
                             db[out] += seed[row * 2 + out];
                             for feature in 0..3 {
-                                expected[row * 2 + out] += values[row * 3 + feature] * weight[out * 3 + feature];
-                                dx[row * 3 + feature] += seed[row * 2 + out] * weight[out * 3 + feature];
-                                dw[out * 3 + feature] += seed[row * 2 + out] * values[row * 3 + feature];
+                                expected[row * 2 + out] +=
+                                    values[row * 3 + feature] * weight[out * 3 + feature];
+                                dx[row * 3 + feature] +=
+                                    seed[row * 2 + out] * weight[out * 3 + feature];
+                                dw[out * 3 + feature] +=
+                                    seed[row * 2 + out] * values[row * 3 + feature];
                             }
                         }
                     }
                     let output = lazy.forward(&mut session, input).unwrap();
                     assert_eq!(lazy.parameters(), parameters);
-                    assert_typed_convolution_close(&session.tensor_values_lossy_f64(output).unwrap(), &expected, dtype);
-                    let upstream = packed_recurrent_test_leaf(&mut session, seed, vec![2, 2], dtype, false);
+                    assert_typed_convolution_close(
+                        &session.tensor_values_lossy_f64(output).unwrap(),
+                        &expected,
+                        dtype,
+                    );
+                    let upstream =
+                        packed_recurrent_test_leaf(&mut session, seed, vec![2, 2], dtype, false);
                     let weighted = session.tensor_mul(output, upstream).unwrap();
                     let loss = session.tensor_sum(weighted).unwrap();
                     let report = session.tensor_backward(loss).unwrap();
@@ -23164,8 +23430,16 @@ mod tests {
                     } else {
                         assert!(report.gradient(input).is_none());
                     }
-                    assert_typed_convolution_close(report.gradient(parameters[0]).unwrap(), &dw, dtype);
-                    assert_typed_convolution_close(report.gradient(parameters[1]).unwrap(), &db, dtype);
+                    assert_typed_convolution_close(
+                        report.gradient(parameters[0]).unwrap(),
+                        &dw,
+                        dtype,
+                    );
+                    assert_typed_convolution_close(
+                        report.gradient(parameters[1]).unwrap(),
+                        &db,
+                        dtype,
+                    );
                 }
             }
         }
@@ -23186,12 +23460,9 @@ mod tests {
                 );
                 let input = session.tensor_transpose(base, 0, 1).unwrap();
                 let mut eager_session = session.clone();
-                let eager =
-                    Linear::new_with_dtype(&mut eager_session, 3, 2, true, dtype).unwrap();
+                let eager = Linear::new_with_dtype(&mut eager_session, 3, 2, true, dtype).unwrap();
                 let lazy = LazyLinear::new(2, true);
-                let inference = session
-                    .with_no_grad(|s| lazy.forward(s, input))
-                    .unwrap();
+                let inference = session.with_no_grad(|s| lazy.forward(s, input)).unwrap();
                 let expected_inference = eager_session
                     .with_no_grad(|s| {
                         let contiguous = s.tensor_contiguous(input)?;
@@ -23293,9 +23564,17 @@ mod tests {
                         let values: Vec<_> = (0..shape.iter().product::<usize>())
                             .map(|i| ((i * 7 % 19) as f64 - 9.0) * 0.125)
                             .collect();
-                        let base = packed_recurrent_test_leaf(&mut session, values, shape.clone(), dtype, input_grad);
+                        let base = packed_recurrent_test_leaf(
+                            &mut session,
+                            values,
+                            shape.clone(),
+                            dtype,
+                            input_grad,
+                        );
                         let input = if strided {
-                            session.tensor_transpose(base, shape.len() - 2, shape.len() - 1).unwrap()
+                            session
+                                .tensor_transpose(base, shape.len() - 2, shape.len() - 1)
+                                .unwrap()
                         } else {
                             base
                         };
@@ -23309,12 +23588,26 @@ mod tests {
                             assert!(session.tensor_is_leaf(parameter).unwrap());
                             assert!(session.tensor_requires_grad(parameter).unwrap());
                         }
-                        let weight_len: usize = session.tensor_shape(parameters[0]).unwrap().iter().product();
-                        let weight: Vec<_> = (0..weight_len).map(|i| ((i * 3 % 13) as f64 - 6.0) * 0.125).collect();
-                        let bias_values = if bias { vec![-0.25, 0.125, 0.5, -0.375] } else { vec![] };
-                        session.tensor_update_param_values(parameters[0], weight.clone()).unwrap();
+                        let weight_len: usize = session
+                            .tensor_shape(parameters[0])
+                            .unwrap()
+                            .iter()
+                            .product();
+                        let weight: Vec<_> = (0..weight_len)
+                            .map(|i| ((i * 3 % 13) as f64 - 6.0) * 0.125)
+                            .collect();
+                        let bias_values = if bias {
+                            vec![-0.25, 0.125, 0.5, -0.375]
+                        } else {
+                            vec![]
+                        };
+                        session
+                            .tensor_update_param_values(parameters[0], weight.clone())
+                            .unwrap();
                         if bias {
-                            session.tensor_update_param_values(parameters[1], bias_values.clone()).unwrap();
+                            session
+                                .tensor_update_param_values(parameters[1], bias_values.clone())
+                                .unwrap();
                         }
                         let mut output_shape = if unbatched { vec![4] } else { vec![2, 4] };
                         output_shape.extend(vec![5; dimensions]);
@@ -23322,25 +23615,54 @@ mod tests {
                             .map(|i| ((i * 5 % 17) as f64 - 8.0) * 0.125)
                             .collect();
                         let case = TypedConvolutionCase {
-                            dimensions, groups: 1, stride: 1, padding: 1, dilation: 1,
-                            padding_mode: PaddingMode::Zeros, bias,
+                            dimensions,
+                            groups: 1,
+                            stride: 1,
+                            padding: 1,
+                            dilation: 1,
+                            padding_mode: PaddingMode::Zeros,
+                            bias,
                         };
-                        let expected = typed_convolution_reference(case, &values, &weight, &bias_values, &seed);
+                        let expected = typed_convolution_reference(
+                            case,
+                            &values,
+                            &weight,
+                            &bias_values,
+                            &seed,
+                        );
                         let output = model.forward(&mut session, input).unwrap();
                         assert_eq!(session.tensor_shape(output).unwrap(), output_shape);
                         assert_eq!(session.tensor_dtype(output).unwrap(), dtype);
-                        assert_typed_convolution_close(&session.tensor_values_lossy_f64(output).unwrap(), &expected[0], dtype);
-                        let seed = packed_recurrent_test_leaf(&mut session, seed, output_shape, dtype, false);
+                        assert_typed_convolution_close(
+                            &session.tensor_values_lossy_f64(output).unwrap(),
+                            &expected[0],
+                            dtype,
+                        );
+                        let seed = packed_recurrent_test_leaf(
+                            &mut session,
+                            seed,
+                            output_shape,
+                            dtype,
+                            false,
+                        );
                         let weighted = session.tensor_mul(output, seed).unwrap();
                         let loss = session.tensor_sum(weighted).unwrap();
                         let report = session.tensor_backward(loss).unwrap();
                         if input_grad {
-                            assert_typed_convolution_close(report.gradient(input).unwrap(), &expected[1], dtype);
+                            assert_typed_convolution_close(
+                                report.gradient(input).unwrap(),
+                                &expected[1],
+                                dtype,
+                            );
                         } else {
                             assert!(report.gradient(input).is_none());
                         }
                         for (index, &parameter) in parameters.iter().enumerate() {
-                            assert_typed_convolution_close(report.gradient(parameter).unwrap(), &expected[index + 2], dtype);
+                            assert_typed_convolution_close(
+                                report.gradient(parameter).unwrap(),
+                                &expected[index + 2],
+                                dtype,
+                            );
                         }
                         assert_eq!(model.parameters(), parameters);
                     }
@@ -23357,8 +23679,18 @@ mod tests {
             let mut shape = vec![2, 4];
             shape.extend(vec![4; dimensions]);
             let values = vec![1.0; shape.iter().product()];
-            let valid = session.tensor_variable_f32(values.iter().map(|&v| v as f32).collect(), shape.clone(), true).unwrap();
-            let wrong_device = DenseTensor::from_contiguous_values(values.clone(), shape.clone(), Device::Metal).unwrap().to_dtype(DType::F32).unwrap();
+            let valid = session
+                .tensor_variable_f32(
+                    values.iter().map(|&v| v as f32).collect(),
+                    shape.clone(),
+                    true,
+                )
+                .unwrap();
+            let wrong_device =
+                DenseTensor::from_contiguous_values(values.clone(), shape.clone(), Device::Metal)
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap();
             let wrong_device = session.tensor_variable_from_storage(wrong_device, true);
             let half = session.tensor_to_dtype(valid, DType::F16).unwrap();
             let scalar = session.tensor_variable(vec![1.0], vec![], true).unwrap();
@@ -23367,36 +23699,62 @@ mod tests {
             let empty_spatial = session.tensor_variable(vec![], empty_shape, true).unwrap();
             let mut zero_channel_shape = shape.clone();
             zero_channel_shape[1] = 0;
-            let zero_channels = session.tensor_variable(vec![], zero_channel_shape, true).unwrap();
+            let zero_channels = session
+                .tensor_variable(vec![], zero_channel_shape, true)
+                .unwrap();
             let model = lazy_test_module(dimensions, 3, 2, 1, 0, true);
             let mut untouched = session.clone();
             let before = session.autograd_graph_node_count();
-            for input in [wrong_device, half, scalar, empty_spatial, zero_channels, TensorNodeId(usize::MAX)] {
-                assert!(model.forward(&mut session, input).is_err(), "dimensions={dimensions}");
+            for input in [
+                wrong_device,
+                half,
+                scalar,
+                empty_spatial,
+                zero_channels,
+                TensorNodeId(usize::MAX),
+            ] {
+                assert!(
+                    model.forward(&mut session, input).is_err(),
+                    "dimensions={dimensions}"
+                );
                 assert_eq!(session.autograd_graph_node_count(), before);
                 assert!(model.parameters().is_empty());
             }
             for (out, kernel, stride, padding) in [
-                (usize::MAX, 2, 1, 0), (3, 0, 1, 0), (3, 2, 0, 0),
-                (3, 2, 1, usize::MAX), (3, 5, 1, 0), (0, 2, 1, 0),
+                (usize::MAX, 2, 1, 0),
+                (3, 0, 1, 0),
+                (3, 2, 0, 0),
+                (3, 2, 1, usize::MAX),
+                (3, 5, 1, 0),
+                (0, 2, 1, 0),
             ] {
                 if dimensions == 0 && out != usize::MAX {
                     continue;
                 }
                 let invalid = lazy_test_module(dimensions, out, kernel, stride, padding, true);
-                assert!(invalid.forward(&mut session, valid).is_err(), "dimensions={dimensions}, kernel={kernel}, stride={stride}, padding={padding}");
+                assert!(
+                    invalid.forward(&mut session, valid).is_err(),
+                    "dimensions={dimensions}, kernel={kernel}, stride={stride}, padding={padding}"
+                );
                 assert!(invalid.parameters().is_empty());
                 assert_eq!(session.autograd_graph_node_count(), before);
             }
             let next = session.rand(vec![8], false).unwrap();
             let expected = untouched.rand(vec![8], false).unwrap();
-            assert_eq!(session.tensor_values(next).unwrap(), untouched.tensor_values(expected).unwrap());
+            assert_eq!(
+                session.tensor_values(next).unwrap(),
+                untouched.tensor_values(expected).unwrap()
+            );
             model.forward(&mut session, valid).unwrap();
             let parameters = model.parameters();
             assert!(!parameters.is_empty());
-            let wrong_dtype = session.tensor_variable(values, shape.clone(), true).unwrap();
+            let wrong_dtype = session
+                .tensor_variable(values, shape.clone(), true)
+                .unwrap();
             shape[1] = 5;
-            let changed_features = session.tensor_variable_f32(vec![1.0; shape.iter().product()], shape, true).unwrap();
+            let changed_features = session
+                .tensor_variable_f32(vec![1.0; shape.iter().product()], shape, true)
+                .unwrap();
             let before = session.autograd_graph_node_count();
             for input in [wrong_dtype, changed_features] {
                 assert!(model.forward(&mut session, input).is_err());
@@ -23425,7 +23783,13 @@ mod tests {
                 let report = session.tensor_backward(loss).unwrap();
                 assert!(report.gradient(input).unwrap().is_empty());
                 for parameter in model.parameters() {
-                    assert!(report.gradient(parameter).unwrap().iter().all(|&v| v == 0.0));
+                    assert!(
+                        report
+                            .gradient(parameter)
+                            .unwrap()
+                            .iter()
+                            .all(|&v| v == 0.0)
+                    );
                 }
             }
         }
@@ -23440,29 +23804,60 @@ mod tests {
                     session.manual_seed(123);
                     let mut shape = vec![2, 4];
                     shape.extend(vec![4; dimensions]);
-                    let values: Vec<_> = (0..shape.iter().product::<usize>()).map(|i| ((i % 11) as f64 - 5.0) * 0.125).collect();
-                    let input = packed_recurrent_test_leaf(&mut session, values.clone(), shape.clone(), dtype, true);
+                    let values: Vec<_> = (0..shape.iter().product::<usize>())
+                        .map(|i| ((i % 11) as f64 - 5.0) * 0.125)
+                        .collect();
+                    let input = packed_recurrent_test_leaf(
+                        &mut session,
+                        values.clone(),
+                        shape.clone(),
+                        dtype,
+                        true,
+                    );
                     let mut model = Sequential::new();
                     model.push(lazy_test_module(dimensions, 3, 2, 1, 0, true));
                     session.with_no_grad(|s| model.forward(s, input)).unwrap();
-                    assert_eq!(named_parameters(&model, "").iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["0.weight", "0.bias"]);
+                    assert_eq!(
+                        named_parameters(&model, "")
+                            .iter()
+                            .map(|(name, _)| name.as_str())
+                            .collect::<Vec<_>>(),
+                        ["0.weight", "0.bias"]
+                    );
                     let state = model.state_dict(&session).unwrap();
-                    let typed = state.iter().map(|(name, tensor)| (name.clone(), ft_serialize::TypedStateEntry::Dense(tensor.clone()))).collect();
+                    let typed = state
+                        .iter()
+                        .map(|(name, tensor)| {
+                            (
+                                name.clone(),
+                                ft_serialize::TypedStateEntry::Dense(tensor.clone()),
+                            )
+                        })
+                        .collect();
                     let bytes = ft_serialize::encode_typed_state_dict_to_bytes(&typed).unwrap();
                     let checkpoint = ft_serialize::load_state_dict_from_bytes(&bytes).unwrap();
 
                     let mut resumed = FrankenTorchSession::new(mode);
                     resumed.manual_seed(456);
                     resumed.tensor_variable(vec![1.0], vec![1], false).unwrap();
-                    let restored_input = packed_recurrent_test_leaf(&mut resumed, values, shape, dtype, true);
+                    let restored_input =
+                        packed_recurrent_test_leaf(&mut resumed, values, shape, dtype, true);
                     let mut restored = Sequential::new();
                     restored.push(lazy_test_module(dimensions, 3, 2, 1, 0, true));
-                    assert!(restored.load_state_dict(&mut resumed, &checkpoint, true).is_err());
+                    assert!(
+                        restored
+                            .load_state_dict(&mut resumed, &checkpoint, true)
+                            .is_err()
+                    );
                     assert!(restored.parameters().is_empty());
-                    resumed.with_no_grad(|s| restored.forward(s, restored_input)).unwrap();
+                    resumed
+                        .with_no_grad(|s| restored.forward(s, restored_input))
+                        .unwrap();
                     let restored_parameters = restored.parameters();
                     assert_ne!(model.parameters(), restored_parameters);
-                    restored.load_state_dict(&mut resumed, &checkpoint, true).unwrap();
+                    restored
+                        .load_state_dict(&mut resumed, &checkpoint, true)
+                        .unwrap();
                     assert_eq!(restored.parameters(), restored_parameters);
                     for &parameter in &restored_parameters {
                         assert!(resumed.tensor_requires_grad(parameter).unwrap());
@@ -23471,16 +23866,29 @@ mod tests {
                     }
                     let output = model.forward(&mut session, input).unwrap();
                     let restored_output = restored.forward(&mut resumed, restored_input).unwrap();
-                    assert_eq!(session.tensor_values_lossy_f64(output).unwrap(), resumed.tensor_values_lossy_f64(restored_output).unwrap());
+                    assert_eq!(
+                        session.tensor_values_lossy_f64(output).unwrap(),
+                        resumed.tensor_values_lossy_f64(restored_output).unwrap()
+                    );
                     let square = session.tensor_mul(output, output).unwrap();
                     let loss = session.tensor_sum(square).unwrap();
-                    let restored_square = resumed.tensor_mul(restored_output, restored_output).unwrap();
+                    let restored_square = resumed
+                        .tensor_mul(restored_output, restored_output)
+                        .unwrap();
                     let restored_loss = resumed.tensor_sum(restored_square).unwrap();
                     let report = session.tensor_backward(loss).unwrap();
                     let restored_report = resumed.tensor_backward(restored_loss).unwrap();
-                    assert_eq!(report.gradient(input), restored_report.gradient(restored_input));
-                    for (&parameter, &restored_parameter) in model.parameters().iter().zip(&restored_parameters) {
-                        assert_eq!(report.gradient(parameter), restored_report.gradient(restored_parameter));
+                    assert_eq!(
+                        report.gradient(input),
+                        restored_report.gradient(restored_input)
+                    );
+                    for (&parameter, &restored_parameter) in
+                        model.parameters().iter().zip(&restored_parameters)
+                    {
+                        assert_eq!(
+                            report.gradient(parameter),
+                            restored_report.gradient(restored_parameter)
+                        );
                     }
                 }
             }
@@ -23492,19 +23900,34 @@ mod tests {
         let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
         let mut lazy = LazyLinear::new(2, false);
         let before = session.autograd_graph_node_count();
-        assert!(lazy.materialize_with_dtype(&mut session, 3, DType::F16).is_err());
-        assert!(lazy.materialize_with_dtype(&mut session, 0, DType::F32).is_err());
+        assert!(
+            lazy.materialize_with_dtype(&mut session, 3, DType::F16)
+                .is_err()
+        );
+        assert!(
+            lazy.materialize_with_dtype(&mut session, 0, DType::F32)
+                .is_err()
+        );
         assert_eq!(session.autograd_graph_node_count(), before);
-        lazy.materialize_with_dtype(&mut session, 3, DType::F32).unwrap();
+        lazy.materialize_with_dtype(&mut session, 3, DType::F32)
+            .unwrap();
         let parameters = lazy.parameters();
         let before = session.autograd_graph_node_count();
-        lazy.materialize_with_dtype(&mut session, 3, DType::F32).unwrap();
-        assert!(lazy.materialize_with_dtype(&mut session, 4, DType::F32).is_err());
+        lazy.materialize_with_dtype(&mut session, 3, DType::F32)
+            .unwrap();
+        assert!(
+            lazy.materialize_with_dtype(&mut session, 4, DType::F32)
+                .is_err()
+        );
         assert!(lazy.materialize(&mut session, 3).is_err());
         assert_eq!(session.autograd_graph_node_count(), before);
         assert_eq!(lazy.parameters(), parameters);
-        session.tensor_update_param_values(parameters[0], vec![1.0, 2.0, -1.0, -2.0, 0.5, 1.0]).unwrap();
-        let input = session.tensor_variable_f32(vec![1.0, -2.0, 0.5], vec![3], true).unwrap();
+        session
+            .tensor_update_param_values(parameters[0], vec![1.0, 2.0, -1.0, -2.0, 0.5, 1.0])
+            .unwrap();
+        let input = session
+            .tensor_variable_f32(vec![1.0, -2.0, 0.5], vec![3], true)
+            .unwrap();
         let output = lazy.forward_lazy(&mut session, input).unwrap();
         assert_eq!(session.tensor_shape(output).unwrap(), vec![2]);
         assert_eq!(session.tensor_values_f32(output).unwrap(), vec![-3.5, -2.5]);
@@ -23513,7 +23936,10 @@ mod tests {
         assert_eq!(report.gradient(input).unwrap(), &[-1.0, 2.5, 0.0]);
         let mut legacy = LazyLinear::new(2, false);
         legacy.materialize(&mut session, 3).unwrap();
-        assert_eq!(session.tensor_dtype(legacy.parameters()[0]).unwrap(), DType::F64);
+        assert_eq!(
+            session.tensor_dtype(legacy.parameters()[0]).unwrap(),
+            DType::F64
+        );
     }
 
     fn typed_constructor_parameters(
@@ -27828,6 +28254,1127 @@ mod tests {
         }
     }
 
+    fn mixed_batchnorm_test_leaf(
+        session: &mut FrankenTorchSession,
+        values: Vec<f64>,
+        shape: Vec<usize>,
+        dtype: DType,
+        requires_grad: bool,
+    ) -> TensorNodeId {
+        let tensor = DenseTensor::from_contiguous_values(values, shape, Device::Cpu)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap();
+        session.tensor_variable_from_storage(tensor, requires_grad)
+    }
+
+    fn mixed_batchnorm_test_replace_values(
+        session: &mut FrankenTorchSession,
+        node: TensorNodeId,
+        values: Vec<f64>,
+    ) {
+        let meta = session.tensor_snapshot(node).unwrap().meta().clone();
+        let replacement =
+            DenseTensor::from_contiguous_values(values, meta.shape().to_vec(), meta.device())
+                .unwrap()
+                .to_dtype(meta.dtype())
+                .unwrap();
+        session.tensor_load_state(&[(node, replacement)]).unwrap();
+    }
+
+    // Independent scalar BatchNorm equations, reducing over batch and spatial
+    // positions. The weighted derivative is deliberately nonuniform so a lost
+    // normalization edge cannot pass via the zero gradient of output.sum().
+    fn mixed_batchnorm_reference(
+        input: &[f64],
+        shape: &[usize],
+        seed: &[f64],
+        weight: &[f64],
+        bias: &[f64],
+        eps: f64,
+    ) -> [Vec<f64>; 7] {
+        let channels = shape[1];
+        let spatial: usize = shape[2..].iter().product();
+        let count = (shape[0] * spatial) as f64;
+        let mut mean = vec![0.0; channels];
+        for (i, &value) in input.iter().enumerate() {
+            mean[i / spatial % channels] += value / count;
+        }
+        let mut variance = vec![0.0; channels];
+        for (i, &value) in input.iter().enumerate() {
+            let channel = i / spatial % channels;
+            variance[channel] += (value - mean[channel]).powi(2) / count;
+        }
+        let inverse: Vec<_> = variance.iter().map(|v| (v + eps).sqrt().recip()).collect();
+        let normalized: Vec<_> = input
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                let channel = i / spatial % channels;
+                (value - mean[channel]) * inverse[channel]
+            })
+            .collect();
+        let mut dw = vec![0.0; channels];
+        let mut db = vec![0.0; channels];
+        for (i, &value) in normalized.iter().enumerate() {
+            let channel = i / spatial % channels;
+            dw[channel] += seed[i] * value;
+            db[channel] += seed[i];
+        }
+        let output = normalized
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                let channel = i / spatial % channels;
+                value * weight[channel] + bias[channel]
+            })
+            .collect();
+        let dx = normalized
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                let channel = i / spatial % channels;
+                weight[channel]
+                    * inverse[channel]
+                    * (seed[i] - (db[channel] + value * dw[channel]) / count)
+            })
+            .collect();
+        [output, dx, dw, db, mean, variance, inverse]
+    }
+
+    fn assert_mixed_batchnorm_close(actual: &[f64], expected: &[f64], tolerance: f64) {
+        assert_eq!(actual.len(), expected.len());
+        for (&actual, &expected) in actual.iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() <= tolerance * expected.abs().max(1.0),
+                "mixed BatchNorm: {actual} != {expected}, tolerance={tolerance}",
+            );
+        }
+    }
+
+    #[test]
+    fn batchnorm_mixed_precision_strided_training_matches_independent_reference() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F16, DType::BF16] {
+                for autocast in [false, true] {
+                    for kind in 0..4 {
+                        let mut session = FrankenTorchSession::new(mode);
+                        let model = typed_batchnorm_test_module(
+                            &mut session,
+                            kind,
+                            2,
+                            Some(0.25),
+                            DType::F32,
+                        )
+                        .unwrap();
+                        let parameters = model.parameters();
+                        let buffers = named_buffers(model.as_ref(), "");
+                        let weight = [1.5, -0.5];
+                        let bias = [0.25, 0.75];
+                        session
+                            .tensor_update_param_values(parameters[0], weight.to_vec())
+                            .unwrap();
+                        session
+                            .tensor_update_param_values(parameters[1], bias.to_vec())
+                            .unwrap();
+                        let shape = typed_batchnorm_test_shape(kind);
+                        let numel: usize = shape.iter().product();
+                        // Squared deviations overflow F16. F32 accumulation is
+                        // necessary for the normalized outputs to stay finite.
+                        let values: Vec<_> = (0..numel)
+                            .map(|i| ((i * 5 % 17) as f64 - 8.0) * 64.0)
+                            .collect();
+                        // Construct a real offset/strided leaf: transpose()
+                        // materializes storage here and cannot exercise this path.
+                        let mut physical = vec![32768.0; numel * 2 + 1];
+                        for (index, &value) in values.iter().enumerate() {
+                            physical[1 + index * 2] = value;
+                        }
+                        let storage = DenseTensor::from_contiguous_values(
+                            physical,
+                            vec![numel * 2 + 1],
+                            Device::Cpu,
+                        )
+                        .unwrap()
+                        .to_dtype(dtype)
+                        .unwrap();
+                        let strides = ft_core::contiguous_strides(&shape)
+                            .into_iter()
+                            .map(|stride| stride * 2)
+                            .collect();
+                        let meta = ft_core::TensorMeta::from_shape_and_strides(
+                            shape.clone(),
+                            strides,
+                            1,
+                            dtype,
+                            Device::Cpu,
+                        )
+                        .unwrap();
+                        let tensor =
+                            DenseTensor::from_typed_storage(meta, storage.typed_storage().clone())
+                                .unwrap();
+                        assert!(!tensor.meta().is_contiguous());
+                        assert_eq!(tensor.meta().storage_offset(), 1);
+                        let input = session.tensor_variable_from_storage(tensor, true);
+                        let input_before = session.tensor_snapshot(input).unwrap();
+                        let seed: Vec<_> = (0..numel)
+                            .map(|i| (i * 7 % 11) as f64 / 4.0 - 1.0)
+                            .collect();
+                        let expected =
+                            mixed_batchnorm_reference(&values, &shape, &seed, &weight, &bias, 0.1);
+                        let output = if autocast {
+                            session.with_autocast(dtype, |s| model.forward(s, input))
+                        } else {
+                            model.forward(&mut session, input)
+                        }
+                        .unwrap();
+                        assert!(!session.is_autocast_enabled());
+                        assert_eq!(session.tensor_dtype(output).unwrap(), dtype);
+                        assert_eq!(session.tensor_shape(output).unwrap(), shape);
+                        let rounded = DenseTensor::from_contiguous_values(
+                            expected[0].clone(),
+                            shape.clone(),
+                            Device::Cpu,
+                        )
+                        .unwrap()
+                        .to_dtype(dtype)
+                        .unwrap()
+                        .contiguous_values_as_f64()
+                        .unwrap();
+                        assert_mixed_batchnorm_close(
+                            &session.tensor_values_lossy_f64(output).unwrap(),
+                            &rounded,
+                            1e-6,
+                        );
+                        let output_f32 = session.tensor_to_dtype(output, DType::F32).unwrap();
+                        let upstream =
+                            mixed_batchnorm_test_leaf(&mut session, seed, shape, DType::F32, false);
+                        let weighted = session.tensor_mul(output_f32, upstream).unwrap();
+                        let loss = session.tensor_sum(weighted).unwrap();
+                        let report = session.tensor_backward(loss).unwrap();
+                        for (node, reference) in [
+                            (input, &expected[1]),
+                            (parameters[0], &expected[2]),
+                            (parameters[1], &expected[3]),
+                        ] {
+                            assert_mixed_batchnorm_close(
+                                report.gradient(node).unwrap(),
+                                reference,
+                                2e-5,
+                            );
+                        }
+                        let input_after = session.tensor_snapshot(input).unwrap();
+                        assert_eq!(input_after.meta(), input_before.meta());
+                        assert_eq!(input_after.version(), input_before.version());
+                        assert_eq!(
+                            model_state_storage_bits(&input_after),
+                            model_state_storage_bits(&input_before),
+                            "logical gradients must leave offset and padding storage intact",
+                        );
+                        let state = module_state_dict(model.as_ref(), &session).unwrap();
+                        let samples = (numel / 2) as f64;
+                        for (name, reference) in [
+                            (
+                                "running_mean",
+                                expected[4]
+                                    .iter()
+                                    .map(|mean| mean * 0.25)
+                                    .collect::<Vec<_>>(),
+                            ),
+                            (
+                                "running_var",
+                                expected[5]
+                                    .iter()
+                                    .map(|variance| {
+                                        0.75 + 0.25 * variance * samples / (samples - 1.0)
+                                    })
+                                    .collect(),
+                            ),
+                        ] {
+                            assert_eq!(state[name].meta().dtype(), DType::F32);
+                            assert_mixed_batchnorm_close(
+                                &state[name].contiguous_values_as_f64().unwrap(),
+                                &reference,
+                                2e-6,
+                            );
+                        }
+                        assert_eq!(
+                            state["num_batches_tracked"].contiguous_values().unwrap(),
+                            &[1.0]
+                        );
+                        assert_eq!(model.parameters(), parameters);
+                        assert_eq!(named_buffers(model.as_ref(), ""), buffers);
+                        for parameter in parameters {
+                            assert_eq!(session.tensor_dtype(parameter).unwrap(), DType::F32);
+                            assert!(session.tensor_is_leaf(parameter).unwrap());
+                            assert!(session.tensor_requires_grad(parameter).unwrap());
+                        }
+                        model.eval();
+                        let evaluation = session.with_no_grad(|s| model.forward(s, input)).unwrap();
+                        assert!(!session.tensor_requires_grad(evaluation).unwrap());
+                        assert_eq!(session.tensor_dtype(evaluation).unwrap(), dtype);
+                        assert_batchnorm_test_state_equal(
+                            &module_state_dict(model.as_ref(), &session).unwrap(),
+                            &state,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batchnorm_mixed_precision_preflight_preserves_graph_and_buffers() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F16, DType::BF16] {
+                for kind in 0..4 {
+                    let mut session = FrankenTorchSession::new(mode);
+                    let shape = typed_batchnorm_test_shape(kind);
+                    let input = mixed_batchnorm_test_leaf(
+                        &mut session,
+                        vec![1.0; shape.iter().product()],
+                        shape,
+                        dtype,
+                        true,
+                    );
+                    for parameter_dtype in [DType::F64, DType::F32] {
+                        let model = typed_batchnorm_test_module(
+                            &mut session,
+                            kind,
+                            2,
+                            Some(0.25),
+                            parameter_dtype,
+                        )
+                        .unwrap();
+                        if parameter_dtype == DType::F32 {
+                            let counter = named_buffers(model.as_ref(), "")
+                                .into_iter()
+                                .find(|(name, _)| name == "num_batches_tracked")
+                                .unwrap()
+                                .1;
+                            session
+                                .tensor_update_param_values(counter, vec![-1.0])
+                                .unwrap();
+                        }
+                        let nodes = session.autograd_graph_node_count();
+                        let state = module_state_dict(model.as_ref(), &session).unwrap();
+                        session.with_autocast(dtype, |s| {
+                            s.with_no_grad(|s| {
+                                assert!(model.forward(s, input).is_err());
+                                assert!(!s.is_grad_enabled());
+                                assert_eq!(s.autocast_dtype(), Some(dtype));
+                            });
+                        });
+                        assert_eq!(session.autograd_graph_node_count(), nodes);
+                        assert!(session.is_grad_enabled());
+                        assert!(!session.is_autocast_enabled());
+                        assert_batchnorm_test_state_equal(
+                            &module_state_dict(model.as_ref(), &session).unwrap(),
+                            &state,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batchnorm_mixed_precision_conv_training_resumes_from_serialized_checkpoint() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F16, DType::BF16] {
+                for input_requires_grad in [false, true] {
+                    let make_model = |session: &mut FrankenTorchSession| {
+                        let conv = Conv2d::new_with_dtype(
+                            session,
+                            1,
+                            2,
+                            (1, 1),
+                            (1, 1),
+                            (0, 0),
+                            true,
+                            DType::F32,
+                        )
+                        .unwrap();
+                        let norm =
+                            BatchNorm2d::new_with_dtype(session, 2, 0.1, Some(0.25), DType::F32)
+                                .unwrap();
+                        let mut model = Sequential::new();
+                        model.push(Box::new(conv));
+                        model.push(Box::new(norm));
+                        model.push(Box::new(ReLU));
+                        model
+                    };
+                    let mut session = FrankenTorchSession::new(mode);
+                    let model = make_model(&mut session);
+                    let parameters = model.parameters();
+                    let buffers = named_buffers(&model, "");
+                    for (&parameter, values) in parameters.iter().zip([
+                        vec![0.5, -0.75],
+                        vec![0.125, -0.25],
+                        vec![1.5, -0.5],
+                        vec![0.25, 0.75],
+                    ]) {
+                        session
+                            .tensor_update_param_values(parameter, values)
+                            .unwrap();
+                    }
+                    let shape = vec![2, 1, 2, 3];
+                    let values: Vec<_> = (0..12).map(|i| (i as f64 - 5.0) * 0.5).collect();
+                    let input = mixed_batchnorm_test_leaf(
+                        &mut session,
+                        values.clone(),
+                        shape.clone(),
+                        DType::F32,
+                        input_requires_grad,
+                    );
+                    // Training under no_grad still updates running moments, but
+                    // must neither detach the parameters nor record the output.
+                    let warmup = session
+                        .with_no_grad(|s| s.with_autocast(dtype, |s| model.forward(s, input)))
+                        .unwrap();
+                    assert!(!session.tensor_requires_grad(warmup).unwrap());
+                    assert_eq!(session.tensor_dtype(warmup).unwrap(), dtype);
+                    let saved_state = model.state_dict(&session).unwrap();
+                    assert_eq!(
+                        saved_state["1.num_batches_tracked"]
+                            .contiguous_values()
+                            .unwrap(),
+                        &[1.0]
+                    );
+                    let typed = saved_state
+                        .iter()
+                        .map(|(name, tensor)| {
+                            (
+                                name.clone(),
+                                ft_serialize::TypedStateEntry::Dense(tensor.clone()),
+                            )
+                        })
+                        .collect();
+                    let bytes = ft_serialize::encode_typed_state_dict_to_bytes(&typed).unwrap();
+                    let checkpoint = ft_serialize::load_state_dict_from_bytes(&bytes).unwrap();
+
+                    let mut resumed = FrankenTorchSession::new(mode);
+                    resumed.tensor_variable(vec![1.0], vec![1], false).unwrap();
+                    let restored = make_model(&mut resumed);
+                    let restored_parameters = restored.parameters();
+                    let restored_buffers = named_buffers(&restored, "");
+                    assert_ne!(parameters, restored_parameters);
+                    restored
+                        .load_state_dict(&mut resumed, &checkpoint, true)
+                        .unwrap();
+                    assert_batchnorm_test_state_equal(
+                        &restored.state_dict(&resumed).unwrap(),
+                        &saved_state,
+                    );
+                    let restored_input = mixed_batchnorm_test_leaf(
+                        &mut resumed,
+                        values.clone(),
+                        shape,
+                        DType::F32,
+                        input_requires_grad,
+                    );
+                    let output = session
+                        .with_autocast(dtype, |s| model.forward(s, input))
+                        .unwrap();
+                    let restored_output = resumed
+                        .with_autocast(dtype, |s| restored.forward(s, restored_input))
+                        .unwrap();
+                    assert_eq!(session.tensor_dtype(output).unwrap(), dtype);
+                    let actual = session.tensor_values_lossy_f64(output).unwrap();
+                    assert_eq!(
+                        actual,
+                        resumed.tensor_values_lossy_f64(restored_output).unwrap()
+                    );
+                    let output_shape = vec![2, 2, 2, 3];
+                    // The 1x1 convolution is evaluated independently, followed
+                    // by scalar population normalization and the ReLU adjoint.
+                    let mut convolution = vec![0.0; 24];
+                    for batch in 0..2 {
+                        for channel in 0..2 {
+                            for position in 0..6 {
+                                convolution[(batch * 2 + channel) * 6 + position] =
+                                    values[batch * 6 + position] * [0.5, -0.75][channel]
+                                        + [0.125, -0.25][channel];
+                            }
+                        }
+                    }
+                    let seed: Vec<_> = (0..24)
+                        .map(|i| ((i * 7 % 13) as f64 - 6.0) * 0.25)
+                        .collect();
+                    let forward_reference = mixed_batchnorm_reference(
+                        &convolution,
+                        &output_shape,
+                        &seed,
+                        &[1.5, -0.5],
+                        &[0.25, 0.75],
+                        0.1,
+                    );
+                    let rounded = DenseTensor::from_contiguous_values(
+                        forward_reference[0].clone(),
+                        output_shape.clone(),
+                        Device::Cpu,
+                    )
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap()
+                    .contiguous_values_as_f64()
+                    .unwrap();
+                    let expected_output: Vec<_> = rounded.iter().map(|v| v.max(0.0)).collect();
+                    assert_mixed_batchnorm_close(&actual, &expected_output, 1e-6);
+                    let normalized_seed: Vec<_> = seed
+                        .iter()
+                        .zip(&rounded)
+                        .map(|(&seed, &value)| if value > 0.0 { seed } else { 0.0 })
+                        .collect();
+                    let reference = mixed_batchnorm_reference(
+                        &convolution,
+                        &output_shape,
+                        &normalized_seed,
+                        &[1.5, -0.5],
+                        &[0.25, 0.75],
+                        0.1,
+                    );
+                    let mut expected_input = vec![0.0; 12];
+                    let mut expected_weight = vec![0.0; 2];
+                    let mut expected_bias = vec![0.0; 2];
+                    for batch in 0..2 {
+                        for channel in 0..2 {
+                            for position in 0..6 {
+                                let gradient = reference[1][(batch * 2 + channel) * 6 + position];
+                                expected_input[batch * 6 + position] +=
+                                    gradient * [0.5, -0.75][channel];
+                                expected_weight[channel] += gradient * values[batch * 6 + position];
+                                expected_bias[channel] += gradient;
+                            }
+                        }
+                    }
+                    let backward = |session: &mut FrankenTorchSession, output| {
+                        let output = session.tensor_to_dtype(output, DType::F32).unwrap();
+                        let upstream = mixed_batchnorm_test_leaf(
+                            session,
+                            seed.clone(),
+                            output_shape.clone(),
+                            DType::F32,
+                            false,
+                        );
+                        let weighted = session.tensor_mul(output, upstream).unwrap();
+                        let loss = session.tensor_sum(weighted).unwrap();
+                        session.tensor_backward(loss).unwrap()
+                    };
+                    let report = backward(&mut session, output);
+                    let restored_report = backward(&mut resumed, restored_output);
+                    if input_requires_grad {
+                        assert_mixed_batchnorm_close(
+                            report.gradient(input).unwrap(),
+                            &expected_input,
+                            2e-5,
+                        );
+                        assert_eq!(
+                            report.gradient(input),
+                            restored_report.gradient(restored_input)
+                        );
+                    } else {
+                        assert!(report.gradient(input).is_none());
+                        assert!(restored_report.gradient(restored_input).is_none());
+                    }
+                    for (index, expected) in [
+                        &expected_weight,
+                        &expected_bias,
+                        &reference[2],
+                        &reference[3],
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let parameter = parameters[index];
+                        let restored_parameter = restored_parameters[index];
+                        let gradient = report.gradient(parameter).unwrap();
+                        assert_mixed_batchnorm_close(gradient, expected, 3e-5);
+                        assert_eq!(Some(gradient), restored_report.gradient(restored_parameter));
+                        assert_eq!(session.tensor_dtype(parameter).unwrap(), DType::F32);
+                        assert!(session.tensor_is_leaf(parameter).unwrap());
+                        assert!(session.tensor_requires_grad(parameter).unwrap());
+                        let updated: Vec<_> = session
+                            .tensor_values_lossy_f64(parameter)
+                            .unwrap()
+                            .iter()
+                            .zip(gradient)
+                            .map(|(&value, &gradient)| value - 0.01 * gradient)
+                            .collect();
+                        session
+                            .tensor_update_param_values(parameter, updated.clone())
+                            .unwrap();
+                        resumed
+                            .tensor_update_param_values(restored_parameter, updated)
+                            .unwrap();
+                    }
+                    let state = model.state_dict(&session).unwrap();
+                    assert_batchnorm_test_state_equal(
+                        &restored.state_dict(&resumed).unwrap(),
+                        &state,
+                    );
+                    assert_eq!(
+                        state["1.num_batches_tracked"].contiguous_values().unwrap(),
+                        &[2.0]
+                    );
+                    assert_eq!(model.parameters(), parameters);
+                    assert_eq!(restored.parameters(), restored_parameters);
+                    assert_eq!(named_buffers(&model, ""), buffers);
+                    assert_eq!(named_buffers(&restored, ""), restored_buffers);
+                    model.eval();
+                    restored.eval();
+                    let evaluation = session
+                        .with_no_grad(|s| s.with_autocast(dtype, |s| model.forward(s, input)))
+                        .unwrap();
+                    let restored_evaluation = resumed
+                        .with_no_grad(|s| {
+                            s.with_autocast(dtype, |s| restored.forward(s, restored_input))
+                        })
+                        .unwrap();
+                    assert!(!session.tensor_requires_grad(evaluation).unwrap());
+                    assert_eq!(
+                        session.tensor_values_lossy_f64(evaluation).unwrap(),
+                        resumed
+                            .tensor_values_lossy_f64(restored_evaluation)
+                            .unwrap(),
+                    );
+                    assert_batchnorm_test_state_equal(&model.state_dict(&session).unwrap(), &state);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batchnorm_saved_original_operands_reject_mutation_before_backward() {
+        for dtype in [DType::F16, DType::BF16, DType::F32, DType::F64] {
+            for kind in 0..4 {
+                for training in [false, true] {
+                    for input_grad in [false, true] {
+                        for changed in 0..4 {
+                            if (training && changed >= 2) || (changed == 1 && !input_grad) {
+                                continue;
+                            }
+                            let parameter_dtype = if dtype == DType::F64 {
+                                DType::F64
+                            } else {
+                                DType::F32
+                            };
+                            let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+                            let model = typed_batchnorm_test_module(
+                                &mut session,
+                                kind,
+                                2,
+                                Some(0.25),
+                                parameter_dtype,
+                            )
+                            .unwrap();
+                            model.train(training);
+                            let shape = typed_batchnorm_test_shape(kind);
+                            let values = (0..shape.iter().product::<usize>())
+                                .map(|i| i as f64 * 0.5)
+                                .collect();
+                            let input = mixed_batchnorm_test_leaf(
+                                &mut session,
+                                values,
+                                shape,
+                                dtype,
+                                input_grad,
+                            );
+                            let output = model.forward(&mut session, input).unwrap();
+                            let output = session.tensor_to_dtype(output, parameter_dtype).unwrap();
+                            let loss = session.tensor_sum(output).unwrap();
+                            let parameters = model.parameters();
+                            let changed_node = match changed {
+                                0 => input,
+                                1 => parameters[0],
+                                _ => {
+                                    named_buffers(model.as_ref(), "")
+                                        .into_iter()
+                                        .find(|(name, _)| {
+                                            name == if changed == 2 {
+                                                "running_mean"
+                                            } else {
+                                                "running_var"
+                                            }
+                                        })
+                                        .unwrap()
+                                        .1
+                                }
+                            };
+                            let len = session.tensor_values_len(changed_node).unwrap();
+                            mixed_batchnorm_test_replace_values(
+                                &mut session,
+                                changed_node,
+                                vec![2.0; len],
+                            );
+                            let nodes = session.autograd_graph_node_count();
+                            for create_graph in [false, true] {
+                                let options =
+                                    ft_autograd::BackwardOptions::for_mode(ExecutionMode::Strict)
+                                        .with_create_graph(create_graph);
+                                let error = session
+                                    .tensor_backward_with_options(loss, options)
+                                    .unwrap_err();
+                                assert!(
+                                    matches!(
+                                        error,
+                                        AutogradError::BorrowedInputVersionMismatch { node, .. }
+                                            if node == changed_node
+                                    ),
+                                    "kind={kind} dtype={dtype:?} training={training} input_grad={input_grad} changed={changed} create_graph={create_graph}: {error:?}",
+                                );
+                                assert_eq!(session.autograd_graph_node_count(), nodes);
+                                for node in [input, parameters[0], parameters[1]] {
+                                    assert!(
+                                        session
+                                            .tensor_accumulated_gradient(node)
+                                            .unwrap()
+                                            .is_none()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batchnorm_bias_only_training_does_not_guard_unused_operands() {
+        for dtype in [DType::F16, DType::BF16] {
+            for kind in 0..4 {
+                for training in [false, true] {
+                    let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+                    let model =
+                        typed_batchnorm_test_module(&mut session, kind, 2, Some(0.25), DType::F32)
+                            .unwrap();
+                    let parameters = model.parameters();
+                    session.tensor_requires_grad_(parameters[0], false).unwrap();
+                    model.train(training);
+                    let shape = typed_batchnorm_test_shape(kind);
+                    let numel: usize = shape.iter().product();
+                    let input = mixed_batchnorm_test_leaf(
+                        &mut session,
+                        (0..numel).map(|i| i as f64 * 0.5).collect(),
+                        shape,
+                        dtype,
+                        false,
+                    );
+                    let output = model.forward(&mut session, input).unwrap();
+                    let output = session.tensor_to_dtype(output, DType::F32).unwrap();
+                    let loss = session.tensor_sum(output).unwrap();
+                    mixed_batchnorm_test_replace_values(&mut session, input, vec![3.0; numel]);
+                    session
+                        .tensor_update_param_values(parameters[0], vec![4.0, 5.0])
+                        .unwrap();
+                    for (name, node) in named_buffers(model.as_ref(), "") {
+                        if name != "num_batches_tracked" {
+                            session
+                                .tensor_update_param_values(node, vec![7.0, 8.0])
+                                .unwrap();
+                        }
+                    }
+                    let report = session.tensor_backward(loss).unwrap();
+                    assert_eq!(
+                        report.gradient(parameters[1]).unwrap(),
+                        &vec![(numel / 2) as f64; 2]
+                    );
+                    assert!(report.gradient(input).is_none());
+                    assert!(report.gradient(parameters[0]).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batchnorm_running_updates_allow_two_training_forwards_before_backward() {
+        for dtype in [DType::F16, DType::BF16, DType::F32, DType::F64] {
+            for kind in 0..4 {
+                let parameter_dtype = if dtype == DType::F64 {
+                    DType::F64
+                } else {
+                    DType::F32
+                };
+                let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+                let model =
+                    typed_batchnorm_test_module(&mut session, kind, 2, Some(0.25), parameter_dtype)
+                        .unwrap();
+                let shape = typed_batchnorm_test_shape(kind);
+                let numel: usize = shape.iter().product();
+                let seed: Vec<_> = (0..numel)
+                    .map(|i| (i * 7 % 11) as f64 * 0.25 - 1.0)
+                    .collect();
+                let mut roots = Vec::new();
+                let mut inputs = Vec::new();
+                let mut references = Vec::new();
+                for round in 0..2 {
+                    let values: Vec<_> = (0..numel)
+                        .map(|i| ((i * (round + 1) + round) % 13) as f64 * 0.25)
+                        .collect();
+                    references.push(mixed_batchnorm_reference(
+                        &values,
+                        &shape,
+                        &seed,
+                        &[1.0, 1.0],
+                        &[0.0, 0.0],
+                        0.1,
+                    ));
+                    let input =
+                        mixed_batchnorm_test_leaf(&mut session, values, shape.clone(), dtype, true);
+                    inputs.push(input);
+                    let output = model.forward(&mut session, input).unwrap();
+                    let output = session.tensor_to_dtype(output, parameter_dtype).unwrap();
+                    let upstream = mixed_batchnorm_test_leaf(
+                        &mut session,
+                        seed.clone(),
+                        shape.clone(),
+                        parameter_dtype,
+                        false,
+                    );
+                    let weighted = session.tensor_mul(output, upstream).unwrap();
+                    roots.push(session.tensor_sum(weighted).unwrap());
+                }
+                let state = module_state_dict(model.as_ref(), &session).unwrap();
+                assert_eq!(
+                    state["num_batches_tracked"].contiguous_values().unwrap(),
+                    &[2.0]
+                );
+                let parameters = model.parameters();
+                for round in 0..2 {
+                    let report = session.tensor_backward(roots[round]).unwrap();
+                    assert_mixed_batchnorm_close(
+                        report.gradient(inputs[round]).unwrap(),
+                        &references[round][1],
+                        2e-5,
+                    );
+                    assert_mixed_batchnorm_close(
+                        report.gradient(parameters[0]).unwrap(),
+                        &references[round][2],
+                        2e-5,
+                    );
+                    assert_mixed_batchnorm_close(
+                        report.gradient(parameters[1]).unwrap(),
+                        &references[round][3],
+                        2e-5,
+                    );
+                }
+                let expected: Vec<_> = references[0][2]
+                    .iter()
+                    .zip(&references[1][2])
+                    .map(|(&first, &second)| first + second)
+                    .collect();
+                assert_mixed_batchnorm_close(
+                    &session
+                        .tensor_accumulated_gradient(parameters[0])
+                        .unwrap()
+                        .unwrap(),
+                    &expected,
+                    3e-5,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn batchnorm_saved_input_guards_preserve_higher_order_training() {
+        let values = [0.25, -0.75, 1.5, 0.5, -0.5, 2.0];
+        let seed = [0.5, -0.25, 1.0, 2.0, -1.5, 0.75];
+        let direction = [1.0, -0.5, 0.75, -0.25, 0.5, -1.0];
+        let step = 1e-4;
+        let plus: Vec<_> = values
+            .iter()
+            .zip(direction)
+            .map(|(x, v)| x + step * v)
+            .collect();
+        let minus: Vec<_> = values
+            .iter()
+            .zip(direction)
+            .map(|(x, v)| x - step * v)
+            .collect();
+        let first_plus =
+            mixed_batchnorm_reference(&plus, &[3, 2], &seed, &[1.0, 1.0], &[0.0, 0.0], 0.1);
+        let first_minus =
+            mixed_batchnorm_reference(&minus, &[3, 2], &seed, &[1.0, 1.0], &[0.0, 0.0], 0.1);
+        let expected: Vec<_> = first_plus[1]
+            .iter()
+            .zip(&first_minus[1])
+            .map(|(plus, minus)| (plus - minus) / (2.0 * step))
+            .collect();
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F32, DType::F64] {
+                let mut session = FrankenTorchSession::new(mode);
+                let model =
+                    typed_batchnorm_test_module(&mut session, 0, 2, Some(0.25), dtype).unwrap();
+                let input = mixed_batchnorm_test_leaf(
+                    &mut session,
+                    values.to_vec(),
+                    vec![3, 2],
+                    dtype,
+                    true,
+                );
+                let output = model.forward(&mut session, input).unwrap();
+                let upstream = mixed_batchnorm_test_leaf(
+                    &mut session,
+                    seed.to_vec(),
+                    vec![3, 2],
+                    dtype,
+                    false,
+                );
+                let weighted = session.tensor_mul(output, upstream).unwrap();
+                let loss = session.tensor_sum(weighted).unwrap();
+                let first = session
+                    .tensor_autograd_grad_report(&[loss], &[input], None, true, true)
+                    .unwrap();
+                let gradient = first.gradient_node(input).unwrap();
+                let second = session
+                    .tensor_autograd_grad_report(
+                        &[gradient],
+                        &[input],
+                        Some(&[direction.to_vec()]),
+                        true,
+                        false,
+                    )
+                    .unwrap();
+                let tolerance = if dtype == DType::F32 { 2e-4 } else { 2e-6 };
+                assert_mixed_batchnorm_close(second.gradient(input).unwrap(), &expected, tolerance);
+            }
+        }
+    }
+
+    #[test]
+    fn batchnorm_empty_training_keeps_moments_and_cumulative_schedule() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F16, DType::BF16, DType::F32, DType::F64] {
+                for kind in 0..4 {
+                    for momentum in [Some(0.25), None] {
+                        for empty_spatial in [false, true] {
+                            if kind == 0 && empty_spatial {
+                                continue;
+                            }
+                            let parameter_dtype = if dtype == DType::F64 {
+                                DType::F64
+                            } else {
+                                DType::F32
+                            };
+                            let mut session = FrankenTorchSession::new(mode);
+                            let model = typed_batchnorm_test_module(
+                                &mut session,
+                                kind,
+                                2,
+                                momentum,
+                                parameter_dtype,
+                            )
+                            .unwrap();
+                            let shape = typed_batchnorm_test_shape(kind);
+                            let numel: usize = shape.iter().product();
+                            let values: Vec<_> = (1..=numel).map(|i| i as f64).collect();
+                            let first = mixed_batchnorm_test_leaf(
+                                &mut session,
+                                values.clone(),
+                                shape.clone(),
+                                dtype,
+                                false,
+                            );
+                            session.with_no_grad(|s| model.forward(s, first)).unwrap();
+                            let before = module_state_dict(model.as_ref(), &session).unwrap();
+                            let buffers = named_buffers(model.as_ref(), "");
+                            let versions: Vec<_> = buffers
+                                .iter()
+                                .map(|(_, node)| session.tensor_snapshot(*node).unwrap().version())
+                                .collect();
+                            let mut empty_shape = shape.clone();
+                            let empty_axis = if empty_spatial {
+                                empty_shape.len() - 1
+                            } else {
+                                0
+                            };
+                            empty_shape[empty_axis] = 0;
+                            let empty = mixed_batchnorm_test_leaf(
+                                &mut session,
+                                vec![],
+                                empty_shape.clone(),
+                                dtype,
+                                true,
+                            );
+                            let output = model.forward(&mut session, empty).unwrap();
+                            assert_eq!(session.tensor_shape(output).unwrap(), empty_shape);
+                            assert_eq!(session.tensor_dtype(output).unwrap(), dtype);
+                            assert!(session.tensor_values_lossy_f64(output).unwrap().is_empty());
+                            let after = module_state_dict(model.as_ref(), &session).unwrap();
+                            for name in ["running_mean", "running_var"] {
+                                assert_eq!(
+                                    model_state_storage_bits(&after[name]),
+                                    model_state_storage_bits(&before[name]),
+                                    "an empty batch must not poison running moments",
+                                );
+                            }
+                            assert_eq!(
+                                after["num_batches_tracked"].contiguous_values().unwrap(),
+                                &[2.0]
+                            );
+                            assert_eq!(named_buffers(model.as_ref(), ""), buffers);
+                            for ((name, node), version) in buffers.iter().zip(versions) {
+                                let expected = version + u64::from(name == "num_batches_tracked");
+                                assert_eq!(
+                                    session.tensor_snapshot(*node).unwrap().version(),
+                                    expected
+                                );
+                            }
+                            let output = session.tensor_to_dtype(output, parameter_dtype).unwrap();
+                            let loss = session.tensor_sum(output).unwrap();
+                            let report = session.tensor_backward(loss).unwrap();
+                            assert!(report.gradient(empty).unwrap().is_empty());
+                            for parameter in model.parameters() {
+                                assert_eq!(report.gradient(parameter).unwrap(), &[0.0, 0.0]);
+                            }
+
+                            let next_values: Vec<_> =
+                                values.iter().rev().map(|value| value + 2.0).collect();
+                            let next = mixed_batchnorm_test_leaf(
+                                &mut session,
+                                next_values.clone(),
+                                shape.clone(),
+                                dtype,
+                                false,
+                            );
+                            session.with_no_grad(|s| model.forward(s, next)).unwrap();
+                            let next_state = module_state_dict(model.as_ref(), &session).unwrap();
+                            assert_eq!(
+                                next_state["num_batches_tracked"]
+                                    .contiguous_values()
+                                    .unwrap(),
+                                &[3.0]
+                            );
+                            let reference = mixed_batchnorm_reference(
+                                &next_values,
+                                &shape,
+                                &vec![0.0; numel],
+                                &[1.0, 1.0],
+                                &[0.0, 0.0],
+                                0.1,
+                            );
+                            let factor = momentum.unwrap_or(1.0 / 3.0);
+                            let samples = (numel / 2) as f64;
+                            for (name, batch_stat) in [
+                                ("running_mean", reference[4].clone()),
+                                (
+                                    "running_var",
+                                    reference[5]
+                                        .iter()
+                                        .map(|v| v * samples / (samples - 1.0))
+                                        .collect(),
+                                ),
+                            ] {
+                                let expected: Vec<_> = after[name]
+                                    .contiguous_values_as_f64()
+                                    .unwrap()
+                                    .iter()
+                                    .zip(batch_stat)
+                                    .map(|(&previous, current)| {
+                                        (1.0 - factor) * previous + factor * current
+                                    })
+                                    .collect();
+                                assert_mixed_batchnorm_close(
+                                    &next_state[name].contiguous_values_as_f64().unwrap(),
+                                    &expected,
+                                    2e-6,
+                                );
+                            }
+
+                            // Empty evaluation must not consult poisoned running
+                            // moments: its input and affine gradients are zeros.
+                            let variance_buffer = buffers
+                                .iter()
+                                .find(|(name, _)| name == "running_var")
+                                .unwrap()
+                                .1;
+                            session
+                                .tensor_update_param_values(variance_buffer, vec![f64::NAN, -1.0])
+                                .unwrap();
+                            let eval_state = module_state_dict(model.as_ref(), &session).unwrap();
+                            model.eval();
+                            let evaluation = model.forward(&mut session, empty).unwrap();
+                            assert_eq!(session.tensor_dtype(evaluation).unwrap(), dtype);
+                            let evaluation = session
+                                .tensor_to_dtype(evaluation, parameter_dtype)
+                                .unwrap();
+                            let loss = session.tensor_sum(evaluation).unwrap();
+                            let report = session.tensor_backward(loss).unwrap();
+                            assert!(report.gradient(empty).unwrap().is_empty());
+                            for parameter in model.parameters() {
+                                assert_eq!(report.gradient(parameter).unwrap(), &[0.0, 0.0]);
+                            }
+                            assert_batchnorm_test_state_equal(
+                                &module_state_dict(model.as_ref(), &session).unwrap(),
+                                &eval_state,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batchnorm_rejects_single_sample_and_inexact_counter_before_mutation() {
+        for kind in 0..4 {
+            let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+            let model =
+                typed_batchnorm_test_module(&mut session, kind, 2, None, DType::F32).unwrap();
+            let mut singleton_shape = typed_batchnorm_test_shape(kind);
+            singleton_shape.fill(1);
+            singleton_shape[1] = 2;
+            let singleton = mixed_batchnorm_test_leaf(
+                &mut session,
+                vec![1.0, 2.0],
+                singleton_shape,
+                DType::F16,
+                true,
+            );
+            let nodes = session.autograd_graph_node_count();
+            let state = module_state_dict(model.as_ref(), &session).unwrap();
+            assert!(model.forward(&mut session, singleton).is_err());
+            assert_eq!(session.autograd_graph_node_count(), nodes);
+            assert_batchnorm_test_state_equal(
+                &module_state_dict(model.as_ref(), &session).unwrap(),
+                &state,
+            );
+            // Evaluation uses running statistics and permits a single sample.
+            model.eval();
+            let output = session
+                .with_no_grad(|s| model.forward(s, singleton))
+                .unwrap();
+            assert_eq!(session.tensor_dtype(output).unwrap(), DType::F16);
+            model.train(true);
+
+            let shape = typed_batchnorm_test_shape(kind);
+            let input = mixed_batchnorm_test_leaf(
+                &mut session,
+                vec![1.0; shape.iter().product()],
+                shape,
+                DType::BF16,
+                false,
+            );
+            let counter = named_buffers(model.as_ref(), "")
+                .into_iter()
+                .find(|(name, _)| name == "num_batches_tracked")
+                .unwrap()
+                .1;
+            session
+                .tensor_update_param_values(counter, vec![9_007_199_254_740_992.0])
+                .unwrap();
+            let nodes = session.autograd_graph_node_count();
+            let state = module_state_dict(model.as_ref(), &session).unwrap();
+            assert!(model.forward(&mut session, input).is_err());
+            assert_eq!(session.autograd_graph_node_count(), nodes);
+            assert_batchnorm_test_state_equal(
+                &module_state_dict(model.as_ref(), &session).unwrap(),
+                &state,
+            );
+        }
+    }
+
     #[test]
     fn batchnorm_typed_training_and_eval_match_pytorch_numerics() {
         // Independent CPU PyTorch 2.15 oracle, eps=0.1, momentum=0.25,
@@ -30668,7 +32215,13 @@ mod tests {
                     let model = session
                         .with_no_grad(|session| {
                             AdaptiveLogSoftmaxWithLoss::new_with_dtype(
-                                session, 4, 7, &[2, 4], 2.0, true, dtype,
+                                session,
+                                4,
+                                7,
+                                &[2, 4],
+                                2.0,
+                                true,
+                                dtype,
                             )
                         })
                         .unwrap();
@@ -30679,7 +32232,9 @@ mod tests {
                         let values = (0..session.tensor_numel(parameter).unwrap())
                             .map(|i| ((p * 13 + i * 5) % 23) as f64 / 16.0 - 0.5)
                             .collect();
-                        session.tensor_update_param_values(parameter, values).unwrap();
+                        session
+                            .tensor_update_param_values(parameter, values)
+                            .unwrap();
                     }
                     let base = packed_recurrent_test_leaf(
                         &mut session,
@@ -30819,10 +32374,16 @@ mod tests {
         for dtype in [DType::F64, DType::F32] {
             let mut original = FrankenTorchSession::new(ExecutionMode::Strict);
             let mut typed = original.clone();
-            let expected = AdaptiveLogSoftmaxWithLoss::new(&mut original, 4, 7, &[2, 4], 2.0, true)
-                .unwrap();
+            let expected =
+                AdaptiveLogSoftmaxWithLoss::new(&mut original, 4, 7, &[2, 4], 2.0, true).unwrap();
             let actual = AdaptiveLogSoftmaxWithLoss::new_with_dtype(
-                &mut typed, 4, 7, &[2, 4], 2.0, true, dtype,
+                &mut typed,
+                4,
+                7,
+                &[2, 4],
+                2.0,
+                true,
+                dtype,
             )
             .unwrap();
             for (expected, actual) in expected.parameters().into_iter().zip(actual.parameters()) {
@@ -30830,13 +32391,22 @@ mod tests {
                     .tensor_values(expected)
                     .unwrap()
                     .into_iter()
-                    .map(|value| if dtype == DType::F32 { value as f32 as f64 } else { value })
+                    .map(|value| {
+                        if dtype == DType::F32 {
+                            value as f32 as f64
+                        } else {
+                            value
+                        }
+                    })
                     .collect();
                 assert_eq!(typed.tensor_values_lossy_f64(actual).unwrap(), expected);
             }
             let a = original.rand(vec![8], false).unwrap();
             let b = typed.rand(vec![8], false).unwrap();
-            assert_eq!(original.tensor_values(a).unwrap(), typed.tensor_values(b).unwrap());
+            assert_eq!(
+                original.tensor_values(a).unwrap(),
+                typed.tensor_values(b).unwrap()
+            );
         }
 
         let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
@@ -30860,7 +32430,12 @@ mod tests {
         ] {
             assert!(
                 AdaptiveLogSoftmaxWithLoss::new(
-                    &mut session, features, classes, &cutoffs, divisor, true,
+                    &mut session,
+                    features,
+                    classes,
+                    &cutoffs,
+                    divisor,
+                    true,
                 )
                 .is_err()
             );
@@ -30868,14 +32443,23 @@ mod tests {
         }
         assert!(
             AdaptiveLogSoftmaxWithLoss::new_with_dtype(
-                &mut session, 4, 7, &[2, 4], 2.0, true, DType::F16,
+                &mut session,
+                4,
+                7,
+                &[2, 4],
+                2.0,
+                true,
+                DType::F16,
             )
             .is_err()
         );
         assert_eq!(session.autograd_graph_node_count(), nodes);
         let next = session.rand(vec![8], false).unwrap();
         let expected = untouched.rand(vec![8], false).unwrap();
-        assert_eq!(session.tensor_values(next).unwrap(), untouched.tensor_values(expected).unwrap());
+        assert_eq!(
+            session.tensor_values(next).unwrap(),
+            untouched.tensor_values(expected).unwrap()
+        );
     }
 
     #[test]
@@ -30883,18 +32467,47 @@ mod tests {
         for dtype in [DType::F32, DType::F64] {
             let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
             let mut model = AdaptiveLogSoftmaxWithLoss::new_with_dtype(
-                &mut session, 4, 7, &[2, 4], 2.0, true, dtype,
+                &mut session,
+                4,
+                7,
+                &[2, 4],
+                2.0,
+                true,
+                dtype,
             )
             .unwrap();
-            let input = packed_recurrent_test_leaf(&mut session, vec![0.25; 8], vec![2, 4], dtype, true);
-            let target = session.tensor_variable(vec![0.0, 1.0], vec![2], false).unwrap();
+            let input =
+                packed_recurrent_test_leaf(&mut session, vec![0.25; 8], vec![2, 4], dtype, true);
+            let target = session
+                .tensor_variable(vec![0.0, 1.0], vec![2], false)
+                .unwrap();
             let mut invalid_targets = Vec::new();
-            for bad in [-1.0, -0.25, 0.5, 7.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-                invalid_targets.push(session.tensor_variable(vec![0.0, bad], vec![2], false).unwrap());
+            for bad in [
+                -1.0,
+                -0.25,
+                0.5,
+                7.0,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ] {
+                invalid_targets.push(
+                    session
+                        .tensor_variable(vec![0.0, bad], vec![2], false)
+                        .unwrap(),
+                );
             }
-            invalid_targets.push(session.tensor_variable(vec![0.0; 2], vec![2, 1], false).unwrap());
+            invalid_targets.push(
+                session
+                    .tensor_variable(vec![0.0; 2], vec![2, 1], false)
+                    .unwrap(),
+            );
             invalid_targets.push(session.tensor_variable(vec![0.0], vec![], false).unwrap());
-            invalid_targets.push(session.tensor_variable_f32(vec![0.0; 2], vec![2], false).unwrap());
+            invalid_targets.push(
+                session
+                    .tensor_variable_f32(vec![0.0; 2], vec![2], false)
+                    .unwrap(),
+            );
             invalid_targets.push(session.tensor_variable_from_storage(
                 DenseTensor::from_contiguous_values(vec![0.0; 2], vec![2], Device::Metal).unwrap(),
                 false,
@@ -30905,15 +32518,22 @@ mod tests {
                 assert!(model.forward(&mut session, input, invalid).is_err());
                 assert_eq!(session.autograd_graph_node_count(), nodes);
             }
-            let opposite = if dtype == DType::F32 { DType::F64 } else { DType::F32 };
+            let opposite = if dtype == DType::F32 {
+                DType::F64
+            } else {
+                DType::F32
+            };
             let mut invalid_inputs = vec![
                 packed_recurrent_test_leaf(&mut session, vec![0.0; 8], vec![2, 4], opposite, true),
                 packed_recurrent_test_leaf(&mut session, vec![0.0; 10], vec![2, 5], dtype, true),
                 packed_recurrent_test_leaf(&mut session, vec![0.0; 8], vec![1, 2, 4], dtype, true),
                 TensorNodeId(usize::MAX),
             ];
-            let foreign = DenseTensor::from_contiguous_values(vec![0.0; 8], vec![2, 4], Device::Metal)
-                .unwrap().to_dtype(dtype).unwrap();
+            let foreign =
+                DenseTensor::from_contiguous_values(vec![0.0; 8], vec![2, 4], Device::Metal)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap();
             invalid_inputs.push(session.tensor_variable_from_storage(foreign, true));
             let nodes = session.autograd_graph_node_count();
             for invalid in invalid_inputs {
@@ -30925,9 +32545,8 @@ mod tests {
             // The batch selects only head classes, but an invalid unused tail
             // still fails before the head can execute.
             let original = model.tail[1].0.weight;
-            model.tail[1].0.weight = packed_recurrent_test_leaf(
-                &mut session, vec![0.0; 4], vec![1, 4], opposite, true,
-            );
+            model.tail[1].0.weight =
+                packed_recurrent_test_leaf(&mut session, vec![0.0; 4], vec![1, 4], opposite, true);
             let nodes = session.autograd_graph_node_count();
             assert!(model.forward(&mut session, input, target).is_err());
             assert!(model.log_prob(&mut session, input).is_err());
@@ -30942,21 +32561,61 @@ mod tests {
         for dtype in [DType::F64, DType::F32] {
             let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
             let model = AdaptiveLogSoftmaxWithLoss::new_with_dtype(
-                &mut session, 4, 7, &[2, 4], 2.0, true, dtype,
-            ).unwrap();
-            let input = packed_recurrent_test_leaf(&mut session, vec![0.25, -0.5, 0.75, 1.0], vec![4], dtype, true);
+                &mut session,
+                4,
+                7,
+                &[2, 4],
+                2.0,
+                true,
+                dtype,
+            )
+            .unwrap();
+            let input = packed_recurrent_test_leaf(
+                &mut session,
+                vec![0.25, -0.5, 0.75, 1.0],
+                vec![4],
+                dtype,
+                true,
+            );
             let target = session.tensor_variable(vec![6.0], vec![], false).unwrap();
             let (output, loss) = model.forward(&mut session, input, target).unwrap();
             assert_eq!(session.tensor_shape(output).unwrap(), Vec::<usize>::new());
             let mut data = vec![session.tensor_values_lossy_f64(input).unwrap()];
-            data.extend(model.parameters().iter().map(|&p| session.tensor_values_lossy_f64(p).unwrap()));
+            data.extend(
+                model
+                    .parameters()
+                    .iter()
+                    .map(|&p| session.tensor_values_lossy_f64(p).unwrap()),
+            );
             let expected = adaptive_softmax_scalar_log_probs(&data)[6];
-            assert_adaptive_softmax_close(&session.tensor_values_lossy_f64(output).unwrap(), &[expected], 2e-6);
-            assert_adaptive_softmax_close(&session.tensor_values_lossy_f64(loss).unwrap(), &[-expected], 2e-6);
+            assert_adaptive_softmax_close(
+                &session.tensor_values_lossy_f64(output).unwrap(),
+                &[expected],
+                2e-6,
+            );
+            assert_adaptive_softmax_close(
+                &session.tensor_values_lossy_f64(loss).unwrap(),
+                &[-expected],
+                2e-6,
+            );
             let report = session.tensor_backward(loss).unwrap();
-            assert!(session.tensor_gradient(&report, input).unwrap().iter().any(|&g| g != 0.0));
-            assert!(session.tensor_gradient(&report, model.tail[0].0.weight).is_none());
-            assert!(session.tensor_gradient(&report, model.tail[0].1.weight).is_none());
+            assert!(
+                session
+                    .tensor_gradient(&report, input)
+                    .unwrap()
+                    .iter()
+                    .any(|&g| g != 0.0)
+            );
+            assert!(
+                session
+                    .tensor_gradient(&report, model.tail[0].0.weight)
+                    .is_none()
+            );
+            assert!(
+                session
+                    .tensor_gradient(&report, model.tail[0].1.weight)
+                    .is_none()
+            );
 
             let empty = packed_recurrent_test_leaf(&mut session, vec![], vec![0, 4], dtype, true);
             let target = session.tensor_variable(vec![], vec![0], false).unwrap();
@@ -30969,22 +32628,37 @@ mod tests {
             let sum = session.tensor_sum(output).unwrap();
             let report = session.tensor_backward(sum).unwrap();
             assert_eq!(session.tensor_gradient(&report, empty).unwrap(), &[]);
-            assert!(session.tensor_gradient(&report, model.head.weight).unwrap().iter().all(|&g| g == 0.0));
+            assert!(
+                session
+                    .tensor_gradient(&report, model.head.weight)
+                    .unwrap()
+                    .iter()
+                    .all(|&g| g == 0.0)
+            );
 
             // Tails with no selected labels must not be executed or receive
             // gradients, even if their stored values are nonfinite.
             for (first, second) in model.tail() {
                 for parameter in [first.weight(), second.weight()] {
                     let count = session.tensor_numel(parameter).unwrap();
-                    session.tensor_update_param_values(parameter, vec![f64::NAN; count]).unwrap();
+                    session
+                        .tensor_update_param_values(parameter, vec![f64::NAN; count])
+                        .unwrap();
                 }
             }
-            let input = packed_recurrent_test_leaf(&mut session, vec![0.25; 8], vec![2, 4], dtype, false);
-            let target = session.tensor_variable(vec![0.0, 1.0], vec![2], false).unwrap();
+            let input =
+                packed_recurrent_test_leaf(&mut session, vec![0.25; 8], vec![2, 4], dtype, false);
+            let target = session
+                .tensor_variable(vec![0.0, 1.0], vec![2], false)
+                .unwrap();
             let (_, loss) = model.forward(&mut session, input, target).unwrap();
             assert!(session.tensor_values_lossy_f64(loss).unwrap()[0].is_finite());
             let report = session.tensor_backward(loss).unwrap();
-            assert!(session.tensor_gradient(&report, model.head.weight).is_some());
+            assert!(
+                session
+                    .tensor_gradient(&report, model.head.weight)
+                    .is_some()
+            );
             for (first, second) in model.tail() {
                 assert!(session.tensor_gradient(&report, first.weight()).is_none());
                 assert!(session.tensor_gradient(&report, second.weight()).is_none());
@@ -30997,21 +32671,43 @@ mod tests {
         for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
             for dtype in [DType::F32, DType::F64] {
                 let make = |session: &mut FrankenTorchSession| {
-                    AdaptiveLogSoftmaxWithLoss::new_with_dtype(session, 4, 7, &[2, 4], 2.0, true, dtype)
+                    AdaptiveLogSoftmaxWithLoss::new_with_dtype(
+                        session,
+                        4,
+                        7,
+                        &[2, 4],
+                        2.0,
+                        true,
+                        dtype,
+                    )
                 };
-                let step = |session: &mut FrankenTorchSession, model: &AdaptiveLogSoftmaxWithLoss| {
+                let step = |session: &mut FrankenTorchSession,
+                            model: &AdaptiveLogSoftmaxWithLoss| {
                     let input = packed_recurrent_test_leaf(
-                        session, (0..16).map(|i| i as f64 / 16.0 - 0.5).collect(), vec![4, 4], dtype, false,
+                        session,
+                        (0..16).map(|i| i as f64 / 16.0 - 0.5).collect(),
+                        vec![4, 4],
+                        dtype,
+                        false,
                     );
-                    let target = session.tensor_variable(vec![0.0, 3.0, 4.0, 6.0], vec![4], false).unwrap();
+                    let target = session
+                        .tensor_variable(vec![0.0, 3.0, 4.0, 6.0], vec![4], false)
+                        .unwrap();
                     let (output, loss) = model.forward(session, input, target).unwrap();
                     let values = session.tensor_values_lossy_f64(output).unwrap();
                     let report = session.tensor_backward(loss).unwrap();
                     for parameter in model.parameters() {
                         let gradient = session.tensor_gradient(&report, parameter).unwrap();
-                        let updated = session.tensor_values_lossy_f64(parameter).unwrap()
-                            .iter().zip(gradient).map(|(&value, &gradient)| value - 0.05 * gradient).collect();
-                        session.tensor_update_param_values(parameter, updated).unwrap();
+                        let updated = session
+                            .tensor_values_lossy_f64(parameter)
+                            .unwrap()
+                            .iter()
+                            .zip(gradient)
+                            .map(|(&value, &gradient)| value - 0.05 * gradient)
+                            .collect();
+                        session
+                            .tensor_update_param_values(parameter, updated)
+                            .unwrap();
                     }
                     values
                 };
@@ -31021,9 +32717,15 @@ mod tests {
                 let state = model.state_dict(&session).unwrap();
                 assert!(state.contains_key("head.weight"));
                 assert!(state.contains_key("tail.1.1.weight"));
-                let typed = state.iter().map(|(name, tensor)| {
-                    (name.clone(), ft_serialize::TypedStateEntry::Dense(tensor.clone()))
-                }).collect();
+                let typed = state
+                    .iter()
+                    .map(|(name, tensor)| {
+                        (
+                            name.clone(),
+                            ft_serialize::TypedStateEntry::Dense(tensor.clone()),
+                        )
+                    })
+                    .collect();
                 let bytes = ft_serialize::encode_typed_state_dict_to_bytes(&typed).unwrap();
                 let saved = ft_serialize::load_state_dict_from_bytes(&bytes).unwrap();
                 let mut resumed = FrankenTorchSession::new(mode);
@@ -31031,7 +32733,9 @@ mod tests {
                 let restored = resumed.with_no_grad(make).unwrap();
                 let parameters = restored.parameters();
                 assert_ne!(parameters, model.parameters());
-                restored.load_state_dict(&mut resumed, &saved, true).unwrap();
+                restored
+                    .load_state_dict(&mut resumed, &saved, true)
+                    .unwrap();
                 assert_eq!(parameters, restored.parameters());
                 for _ in 0..2 {
                     assert_eq!(step(&mut session, &model), step(&mut resumed, &restored));

@@ -9659,6 +9659,25 @@ impl TensorTape {
         Ok(out)
     }
 
+    /// Register original operands whose saved values a composed operation needs
+    /// during backward. Call immediately after recording the output. Validate
+    /// every input before extending any existing version guards.
+    pub fn save_tensor_input_versions(
+        &mut self,
+        output: TensorNodeId,
+        saved_inputs: &[TensorNodeId],
+    ) -> Result<(), AutogradError> {
+        let requires_grad = self.node(output)?.requires_grad;
+        let versions = self.borrowed_input_versions(saved_inputs)?;
+        if requires_grad && !versions.is_empty() {
+            self.native_input_versions
+                .entry(output.0)
+                .or_default()
+                .extend(versions);
+        }
+        Ok(())
+    }
+
     /// Register selected saved inputs immediately after recording a custom
     /// forward. Only operands whose values are needed by the derivative belong
     /// here; a linear transform need not save its input. Frozen operands may
@@ -30348,6 +30367,69 @@ mod tests {
                     ));
                     assert_eq!(tape.node_count(), count);
                     assert!(tape.tensor_accumulated_gradient(x).unwrap().is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn saved_tensor_input_versions_validate_atomically_and_extend_existing_guards() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for create_graph in [false, true] {
+                for mutation in 0..3 {
+                    let mut tape = TensorTape::new();
+                    let x = tape.leaf(vec![2.0, 3.0], vec![2], true).unwrap();
+                    let y = tape.leaf(vec![4.0, 5.0], vec![2], true).unwrap();
+                    let watched = tape.leaf(vec![7.0, 11.0], vec![2], false).unwrap();
+                    let rejected = tape.leaf(vec![13.0, 17.0], vec![2], false).unwrap();
+                    // Mul already saves x and y; the composed-operation guard
+                    // must add watched without discarding either native save.
+                    let output = tape.mul(x, y, mode).unwrap().0;
+                    tape.save_tensor_input_versions(output, &[watched]).unwrap();
+                    let count = tape.node_count();
+                    let invalid = TensorNodeId(count + 5);
+                    assert!(matches!(
+                        tape.save_tensor_input_versions(output, &[rejected, invalid]),
+                        Err(AutogradError::UnknownTensorNode(node)) if node == invalid
+                    ));
+                    assert!(matches!(
+                        tape.save_tensor_input_versions(invalid, &[watched]),
+                        Err(AutogradError::UnknownTensorNode(node)) if node == invalid
+                    ));
+                    assert_eq!(tape.node_count(), count);
+                    let changed = match mutation {
+                        0 => x,
+                        1 => watched,
+                        _ => rejected,
+                    };
+                    tape.update_tensor_values(changed, vec![19.0, 23.0])
+                        .unwrap();
+                    if mutation == 1 {
+                        // Re-registering must not refresh away the older save.
+                        tape.save_tensor_input_versions(output, &[watched]).unwrap();
+                    }
+                    let result = tape.backward_with_options(
+                        output,
+                        BackwardOptions::for_mode(mode).with_create_graph(create_graph),
+                    );
+                    if mutation == 2 {
+                        // The failed multi-input registration must not have
+                        // appended its valid first input before rejecting the second ID.
+                        let report = result.unwrap();
+                        assert_eq!(report.gradient(x).unwrap(), &[4.0, 5.0]);
+                        assert_eq!(report.gradient(y).unwrap(), &[2.0, 3.0]);
+                        assert!(report.gradient(watched).is_none());
+                        assert!(report.gradient(rejected).is_none());
+                    } else {
+                        assert!(matches!(
+                            result,
+                            Err(AutogradError::BorrowedInputVersionMismatch { node, .. })
+                                if node == changed
+                        ));
+                        assert_eq!(tape.node_count(), count);
+                        assert!(tape.tensor_accumulated_gradient(x).unwrap().is_none());
+                        assert!(tape.tensor_accumulated_gradient(y).unwrap().is_none());
+                    }
                 }
             }
         }
