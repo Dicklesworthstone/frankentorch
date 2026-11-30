@@ -5454,7 +5454,8 @@ impl Module for AvgPool1d {
 /// Multi-head attention module.
 ///
 /// Implements scaled dot-product attention with multiple heads.
-/// Input: `[N, S, E]` where E = embed_dim. Output: `[N, S, E]`.
+/// Accepts `[N, S, E]` batches and `[S, E]` single sequences, where E is
+/// the embedding size. The output has the same shape as the query.
 ///
 /// When used via the `Module` trait, performs self-attention (query = key = value = input).
 /// Use `forward_qkv` for cross-attention with separate query, key, value.
@@ -5468,6 +5469,20 @@ pub struct MultiheadAttention {
     scale: f64,
     dropout_p: f64,
     training: std::cell::Cell<bool>,
+}
+
+struct AttentionShape {
+    batch: usize,
+    queries: usize,
+    keys: usize,
+    embed: usize,
+    query_shape: Vec<usize>,
+}
+
+impl AttentionShape {
+    fn unbatched(&self) -> bool {
+        self.query_shape.len() == 2
+    }
 }
 
 impl MultiheadAttention {
@@ -5705,15 +5720,17 @@ impl MultiheadAttention {
             return Ok(None);
         }
 
-        let (input_values, input_meta) = session.tensor_values_meta(input)?;
-        if input_meta.dtype() != DType::F64 || input_meta.device() != Device::Cpu {
-            return Ok(None);
-        }
-        let [batch_size, seq_len, embed_dim] = input_meta.shape() else {
-            return Ok(None);
+        let input_shape = session.tensor_shape(input)?;
+        let (batch_size, seq_len, embed_dim) = match *input_shape.as_slice() {
+            [seq, embed] => (1, seq, embed),
+            [batch, seq, embed] => (batch, seq, embed),
+            _ => return Ok(None),
         };
-        let (batch_size, seq_len, embed_dim) = (*batch_size, *seq_len, *embed_dim);
-        if batch_size == 0 || seq_len == 0 || embed_dim == 0 {
+        if batch_size == 0
+            || seq_len == 0
+            || embed_dim == 0
+            || !session.tensor_is_contiguous(input)?
+        {
             return Ok(None);
         }
         let Some(expected_embed) = self.num_heads.checked_mul(self.head_dim) else {
@@ -5738,6 +5755,7 @@ impl MultiheadAttention {
             return Ok(None);
         }
 
+        let input_values = session.tensor_values(input)?;
         let Some(q_heads) = Self::no_grad_f64_projection_values(
             session,
             &self.q_proj,
@@ -5827,14 +5845,15 @@ impl MultiheadAttention {
 
         Ok(Some(session.tensor_variable(
             output_values,
-            vec![batch_size, seq_len, embed_dim],
+            input_shape,
             false,
         )?))
     }
 
     /// Forward with separate query, key, value tensors.
     ///
-    /// All inputs have shape `[N, S, E]` (or `[N, T, E]` for key/value).
+    /// Accepts batched `[N, S, E]` or unbatched `[S, E]` queries. Key and
+    /// value use the same layout and can have a different sequence length.
     pub fn forward_qkv(
         &self,
         session: &mut FrankenTorchSession,
@@ -5865,28 +5884,33 @@ impl MultiheadAttention {
         query: TensorNodeId,
         key: TensorNodeId,
         value: TensorNodeId,
-    ) -> Result<(usize, usize, usize, usize), AutogradError> {
+    ) -> Result<AttentionShape, AutogradError> {
         let q = session.tensor_shape(query)?;
         let k = session.tensor_shape(key)?;
         let v = session.tensor_shape(value)?;
-        if q.len() != 3 || k.len() != 3 || v.len() != 3 {
-            return Err(incompatible_error(
-                "MultiheadAttention expects 3D query, key, and value [N, S, E]",
-            ));
-        }
-        let embed_dim = self.num_heads * self.head_dim;
-        if q[0] != k[0]
-            || q[0] != v[0]
-            || k[1] != v[1]
-            || q[2] != embed_dim
-            || k[2] != embed_dim
-            || v[2] != embed_dim
-        {
+        let (batch, queries, keys, embed, key_embed) = match (q.as_slice(), k.as_slice()) {
+            ([queries, embed], [keys, key_embed]) => (1, *queries, *keys, *embed, *key_embed),
+            ([n, queries, embed], [m, keys, key_embed]) if n == m => {
+                (*n, *queries, *keys, *embed, *key_embed)
+            }
+            _ => {
+                return Err(incompatible_error(
+                    "MultiheadAttention expects matching [S, E] sequences or [N, S, E] batches",
+                ));
+            }
+        };
+        if k != v || embed != self.num_heads * self.head_dim || key_embed != embed {
             return Err(incompatible_error(
                 "MultiheadAttention requires matching batches, key/value lengths, and embedding dimensions",
             ));
         }
-        Ok((q[0], q[1], k[1], embed_dim))
+        Ok(AttentionShape {
+            batch,
+            queries,
+            keys,
+            embed,
+            query_shape: q,
+        })
     }
 
     fn combine_causal_mask(
@@ -5918,7 +5942,8 @@ impl MultiheadAttention {
     /// Self/cross attention with a per-batch key-padding mask, matching
     /// `torch.nn.MultiheadAttention(..., key_padding_mask=...)`.
     ///
-    /// `key_padding_mask` is an ADDITIVE float mask of shape `[N, S_k]` (0.0 to
+    /// `key_padding_mask` is an additive float mask of shape `[N, S_k]` for a
+    /// batch or `[S_k]` for a single sequence (0.0 to
     /// attend, `-inf` to ignore that key position) — the standard way to batch
     /// variable-length sequences. It is broadcast to every head and query
     /// position (`[N, S_k] -> [N*num_heads, S_q, S_k]`) and summed with the
@@ -5934,13 +5959,20 @@ impl MultiheadAttention {
         key_padding_mask: TensorNodeId,
         is_causal: bool,
     ) -> Result<TensorNodeId, AutogradError> {
-        let (n, seq_q, seq_k, _) = self.validate_qkv_shapes(session, query, key, value)?;
+        let shape = self.validate_qkv_shapes(session, query, key, value)?;
+        let (n, seq_q, seq_k) = (shape.batch, shape.queries, shape.keys);
 
         let kpm_shape = session.tensor_shape(key_padding_mask)?;
-        if kpm_shape != vec![n, seq_k] {
+        let batched_shape = [n, seq_k];
+        let expected = if shape.unbatched() {
+            &batched_shape[1..]
+        } else {
+            &batched_shape[..]
+        };
+        if kpm_shape != expected {
             return Err(AutogradError::Dispatch(DispatchError::Key(
                 DispatchKeyError::IncompatibleSet {
-                    reason: "MultiheadAttention key_padding_mask must have shape [N, S_k]",
+                    reason: "MultiheadAttention key_padding_mask must match the key batch and sequence dimensions",
                 },
             )));
         }
@@ -5979,8 +6011,9 @@ impl MultiheadAttention {
         attn_mask: Option<TensorNodeId>,
         is_causal: bool,
     ) -> Result<TensorNodeId, AutogradError> {
+        let shape = self.validate_qkv_shapes(session, query, key, value)?;
         let (batch_size, seq_len_q, seq_len_k, embed_dim) =
-            self.validate_qkv_shapes(session, query, key, value)?;
+            (shape.batch, shape.queries, shape.keys, shape.embed);
         let attn_mask = if attn_mask.is_some() && is_causal {
             Self::combine_causal_mask(session, query, attn_mask, seq_len_q, seq_len_k, true)?
         } else {
@@ -6076,7 +6109,7 @@ impl MultiheadAttention {
         let concat_flat =
             session.tensor_reshape(concat, vec![batch_size * seq_len_q, embed_dim])?;
         let out = self.out_proj.forward(session, concat_flat)?;
-        session.tensor_reshape(out, vec![batch_size, seq_len_q, embed_dim])
+        session.tensor_reshape(out, shape.query_shape)
     }
 
     /// Self/cross attention that ALSO returns the attention weights, matching
@@ -6089,7 +6122,8 @@ impl MultiheadAttention {
     /// `[N, num_heads, S_q, S_k]`. When `average_attn_weights` is true
     /// (torch's default) they are averaged over heads to `[N, S_q, S_k]`.
     /// `attn_mask` / `is_causal` are honored identically in both the output and
-    /// the returned weights.
+    /// the returned weights. Single-sequence weights omit the leading batch
+    /// axis and have shape `[heads, S_q, S_k]` or `[S_q, S_k]` when averaged.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_qkv_with_weights(
         &self,
@@ -6101,8 +6135,10 @@ impl MultiheadAttention {
         is_causal: bool,
         average_attn_weights: bool,
     ) -> Result<(TensorNodeId, TensorNodeId), AutogradError> {
+        let shape = self.validate_qkv_shapes(session, query, key, value)?;
         let (batch_size, seq_len_q, seq_len_k, embed_dim) =
-            self.validate_qkv_shapes(session, query, key, value)?;
+            (shape.batch, shape.queries, shape.keys, shape.embed);
+        let unbatched = shape.unbatched();
         let attn_mask =
             Self::combine_causal_mask(session, query, attn_mask, seq_len_q, seq_len_k, is_causal)?;
         let batch_heads = batch_size * self.num_heads;
@@ -6162,7 +6198,7 @@ impl MultiheadAttention {
         let concat_flat =
             session.tensor_reshape(concat, vec![batch_size * seq_len_q, embed_dim])?;
         let out_proj = self.out_proj.forward(session, concat_flat)?;
-        let output = session.tensor_reshape(out_proj, vec![batch_size, seq_len_q, embed_dim])?;
+        let output = session.tensor_reshape(out_proj, shape.query_shape)?;
 
         let weights = session.tensor_reshape(
             weights_bh,
@@ -6170,6 +6206,11 @@ impl MultiheadAttention {
         )?;
         let weights = if average_attn_weights {
             session.tensor_mean_dim(weights, 1)? // [N, S_q, S_k]
+        } else {
+            weights
+        };
+        let weights = if unbatched {
+            session.tensor_squeeze(weights, 0)?
         } else {
             weights
         };
@@ -17027,7 +17068,7 @@ pub enum TransformerActivation {
 /// x = x + dropout(ff(layernorm2(x)))
 /// ```
 ///
-/// Input shape: `[batch, seq_len, d_model]`.
+/// Input shape: `[batch, seq_len, d_model]` or `[seq_len, d_model]`.
 pub struct TransformerEncoderLayer {
     self_attn: MultiheadAttention,
     linear1: Linear,
@@ -17040,6 +17081,34 @@ pub struct TransformerEncoderLayer {
     activation: TransformerActivation,
     norm_first: bool,
     training: std::cell::Cell<bool>,
+}
+
+fn transformer_feedforward(
+    session: &mut FrankenTorchSession,
+    input: TensorNodeId,
+    linear1: &Linear,
+    linear2: &Linear,
+    activation: TransformerActivation,
+    dropout: &Dropout,
+) -> Result<TensorNodeId, AutogradError> {
+    let shape = session.tensor_shape(input)?;
+    let (tokens, features) = match shape.as_slice() {
+        [seq, features] => (*seq, *features),
+        [batch, seq, features] => (
+            checked_mul(*batch, *seq, "Transformer token count overflow")?,
+            *features,
+        ),
+        _ => return Err(incompatible_error("Transformer expects rank 2 or 3 input")),
+    };
+    let flat = session.tensor_reshape(input, vec![tokens, features])?;
+    let h = linear1.forward(session, flat)?;
+    let h = match activation {
+        TransformerActivation::Relu => session.tensor_relu(h)?,
+        TransformerActivation::Gelu => session.tensor_gelu(h)?,
+    };
+    let h = dropout.forward(session, h)?;
+    let output = linear2.forward(session, h)?;
+    session.tensor_reshape(output, shape)
 }
 
 impl TransformerEncoderLayer {
@@ -17126,24 +17195,14 @@ impl TransformerEncoderLayer {
         session: &mut FrankenTorchSession,
         x: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        let shape = session.tensor_shape(x)?;
-        // x is [batch, seq_len, d_model], Linear expects [batch, features]
-        // Reshape to [batch*seq_len, d_model]
-        let batch_seq = shape[0] * shape[1];
-        let d_model = shape[2];
-
-        let x_flat = session.tensor_reshape(x, vec![batch_seq, d_model])?;
-        let h = self.linear1.forward(session, x_flat)?;
-
-        let h = match self.activation {
-            TransformerActivation::Relu => session.tensor_relu(h)?,
-            TransformerActivation::Gelu => session.tensor_gelu(h)?,
-        };
-
-        let h = self.dropout.forward(session, h)?;
-        let h = self.linear2.forward(session, h)?;
-
-        session.tensor_reshape(h, shape)
+        transformer_feedforward(
+            session,
+            x,
+            &self.linear1,
+            &self.linear2,
+            self.activation,
+            &self.dropout,
+        )
     }
 
     /// Self-attention block honoring `src_mask` / `src_key_padding_mask` /
@@ -17562,22 +17621,14 @@ impl TransformerDecoderLayer {
         session: &mut FrankenTorchSession,
         x: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        let shape = session.tensor_shape(x)?;
-        let batch_seq = shape[0] * shape[1];
-        let d_model = shape[2];
-
-        let x_flat = session.tensor_reshape(x, vec![batch_seq, d_model])?;
-        let h = self.linear1.forward(session, x_flat)?;
-
-        let h = match self.activation {
-            TransformerActivation::Relu => session.tensor_relu(h)?,
-            TransformerActivation::Gelu => session.tensor_gelu(h)?,
-        };
-
-        let h = self.dropout.forward(session, h)?;
-        let h = self.linear2.forward(session, h)?;
-
-        session.tensor_reshape(h, shape)
+        transformer_feedforward(
+            session,
+            x,
+            &self.linear1,
+            &self.linear2,
+            self.activation,
+            &self.dropout,
+        )
     }
 
     /// Forward pass for the decoder layer.
@@ -18063,6 +18114,9 @@ impl Transformer {
     ///
     /// * `src` - source sequence `[batch, src_len, d_model]`
     /// * `tgt` - target sequence `[batch, tgt_len, d_model]`
+    ///
+    /// Single source and target sequences may both omit the batch axis. The
+    /// output then has shape `[tgt_len, d_model]`.
     pub fn forward_transformer(
         &self,
         session: &mut FrankenTorchSession,
@@ -18096,6 +18150,17 @@ impl Transformer {
         memory_key_padding_mask: Option<TensorNodeId>,
         tgt_is_causal: bool,
     ) -> Result<TensorNodeId, AutogradError> {
+        let src_shape = session.tensor_shape(src)?;
+        let tgt_shape = session.tensor_shape(tgt)?;
+        match (src_shape.as_slice(), tgt_shape.as_slice()) {
+            ([_, s], [_, t]) if *s == self.d_model && s == t => {}
+            ([n, _, s], [m, _, t]) if n == m && *s == self.d_model && s == t => {}
+            _ => {
+                return Err(incompatible_error(
+                    "Transformer source and target must match in batch layout and model dimension",
+                ));
+            }
+        }
         let memory =
             self.encoder
                 .forward_masked(session, src, src_mask, src_key_padding_mask, false)?;
@@ -30098,6 +30163,221 @@ mod tests {
                     )
                     .is_err()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn unbatched_attention_cross_masks_weights_and_value_gradients() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let mha = identity_mha_for_mask_tests(&mut session);
+        let query = session.zeros(vec![2, 4], true).unwrap();
+        let key = session.zeros(vec![3, 4], true).unwrap();
+        let value = session
+            .tensor_variable((1..=12).map(f64::from).collect(), vec![3, 4], true)
+            .unwrap();
+        let blocked = f64::NEG_INFINITY;
+        // Each head selects a different key for each query.
+        let mask = session
+            .tensor_variable(
+                vec![
+                    0., blocked, blocked, blocked, 0., blocked, blocked, blocked, 0., 0., blocked,
+                    blocked,
+                ],
+                vec![2, 2, 3],
+                false,
+            )
+            .unwrap();
+        for average in [true, false] {
+            let (out, weights) = mha
+                .forward_qkv_with_weights(
+                    &mut session,
+                    query,
+                    key,
+                    value,
+                    Some(mask),
+                    false,
+                    average,
+                )
+                .unwrap();
+            assert_eq!(session.tensor_shape(out).unwrap(), [2, 4]);
+            assert_eq!(
+                session.tensor_values(out).unwrap(),
+                [1., 2., 11., 12., 5., 6., 3., 4.]
+            );
+            let (shape, expected) = if average {
+                (vec![2, 3], vec![0.5, 0., 0.5, 0.5, 0.5, 0.])
+            } else {
+                (
+                    vec![2, 2, 3],
+                    vec![1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 0., 0.],
+                )
+            };
+            assert_eq!(session.tensor_shape(weights).unwrap(), shape);
+            assert_eq!(session.tensor_values(weights).unwrap(), expected);
+        }
+        let padding = session
+            .tensor_variable(vec![0., blocked, 0.], vec![3], false)
+            .unwrap();
+        let padded = mha
+            .forward_qkv_key_padding(&mut session, query, key, value, None, padding, true)
+            .unwrap();
+        // Both causal queries can attend only to key 0 once padding excludes key 1.
+        assert_eq!(
+            session.tensor_values(padded).unwrap(),
+            [1., 2., 3., 4., 1., 2., 3., 4.]
+        );
+        let loss = session.tensor_sum(padded).unwrap();
+        let grads = session.tensor_backward(loss).unwrap();
+        assert_eq!(
+            session.tensor_gradient(&grads, value).unwrap(),
+            &[2., 2., 2., 2., 0., 0., 0., 0., 0., 0., 0., 0.]
+        );
+
+        let batched_key = session.tensor_unsqueeze(key, 0).unwrap();
+        assert!(
+            mha.forward_qkv(&mut session, query, batched_key, value)
+                .is_err()
+        );
+        let batched_mask = session.tensor_unsqueeze(padding, 0).unwrap();
+        assert!(
+            mha.forward_qkv_key_padding(&mut session, query, key, value, None, batched_mask, false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn unbatched_attention_self_inference_preserves_rank_and_strided_values() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let mha = identity_mha_for_mask_tests(&mut session);
+        let base = session
+            .tensor_variable(vec![0., 1., 0., 0., 0., 1., 0., 0.], vec![4, 2], true)
+            .unwrap();
+        let view = session.tensor_transpose(base, 0, 1).unwrap();
+        let contiguous = session.tensor_contiguous(view).unwrap();
+        let p = 1. / (1. + (-1. / 2.0_f64.sqrt()).exp());
+        for input in [view, contiguous] {
+            let out = session.with_no_grad(|s| mha.forward(s, input)).unwrap();
+            assert_eq!(session.tensor_shape(out).unwrap(), [2, 4]);
+            assert!(!session.tensor_requires_grad(out).unwrap());
+            for (value, expected) in session
+                .tensor_values(out)
+                .unwrap()
+                .into_iter()
+                .zip([0.5, 0., 0.5, 0., p, 0., p, 0.])
+            {
+                assert!((value - expected).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn unbatched_attention_transformer_matches_singleton_batch_training() {
+        for (dtype, pre_norm) in [(DType::F32, true), (DType::F64, false)] {
+            let mut initial = FrankenTorchSession::new(ExecutionMode::Hardened);
+            initial.manual_seed(194);
+            let model = Transformer::new_with_dtype(
+                &mut initial,
+                4,
+                2,
+                1,
+                1,
+                6,
+                0.2,
+                TransformerActivation::Gelu,
+                pre_norm,
+                dtype,
+            )
+            .unwrap();
+            let run = |batched: bool| {
+                let mut session = initial.clone();
+                let shape = |dims: &[usize]| {
+                    let mut shape = Vec::new();
+                    if batched {
+                        shape.push(1);
+                    }
+                    shape.extend_from_slice(dims);
+                    shape
+                };
+                let src = packed_recurrent_test_leaf(
+                    &mut session,
+                    (0..12).map(|i| (f64::from(i) - 4.).sin()).collect(),
+                    shape(&[3, 4]),
+                    dtype,
+                    true,
+                );
+                let tgt = packed_recurrent_test_leaf(
+                    &mut session,
+                    (0..8).map(|i| (f64::from(i) + 1.).cos()).collect(),
+                    shape(&[2, 4]),
+                    dtype,
+                    true,
+                );
+                let pad = packed_recurrent_test_leaf(
+                    &mut session,
+                    vec![0., f64::NEG_INFINITY, 0.],
+                    shape(&[3]),
+                    dtype,
+                    false,
+                );
+                if !batched {
+                    let mut invalid = session.clone();
+                    let singleton = invalid.tensor_unsqueeze(tgt, 0).unwrap();
+                    assert!(
+                        model
+                            .forward_transformer(&mut invalid, src, singleton)
+                            .is_err()
+                    );
+                    let next = invalid.rand(vec![1], false).unwrap();
+                    let mut control = session.clone();
+                    let expected = control.rand(vec![1], false).unwrap();
+                    assert_eq!(
+                        invalid.tensor_values(next).unwrap(),
+                        control.tensor_values(expected).unwrap()
+                    );
+                }
+                let output = model
+                    .forward_transformer_masked(
+                        &mut session,
+                        src,
+                        tgt,
+                        None,
+                        None,
+                        None,
+                        Some(pad),
+                        None,
+                        Some(pad),
+                        true,
+                    )
+                    .unwrap();
+                assert_eq!(session.tensor_shape(output).unwrap(), shape(&[2, 4]));
+                let upstream = packed_recurrent_test_leaf(
+                    &mut session,
+                    (1..=8).map(|i| f64::from(i) / 8.).collect(),
+                    shape(&[2, 4]),
+                    dtype,
+                    false,
+                );
+                let weighted = session.tensor_mul(output, upstream).unwrap();
+                let loss = session.tensor_sum(weighted).unwrap();
+                let grads = session.tensor_backward(loss).unwrap();
+                let mut values = vec![session.tensor_values_lossy_f64(output).unwrap()];
+                for parameter in [src, tgt].into_iter().chain(model.parameters()) {
+                    values.push(session.tensor_gradient(&grads, parameter).unwrap().to_vec());
+                }
+                assert!(values[1].iter().any(|&v| v != 0.0));
+                assert!(values[2].iter().any(|&v| v != 0.0));
+                values
+            };
+            let single = run(false);
+            let batched = run(true);
+            let tolerance = if dtype == DType::F32 { 2e-5 } else { 1e-11 };
+            assert_eq!(single.len(), batched.len());
+            for (actual, expected) in single.iter().zip(batched) {
+                assert_eq!(actual.len(), expected.len());
+                for (actual, expected) in actual.iter().zip(expected) {
+                    assert!((actual - expected).abs() <= tolerance * (1.0 + expected.abs()));
+                }
             }
         }
     }
