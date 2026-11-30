@@ -165,6 +165,12 @@ jobs:
         with:
           shared-key: training-semantics
 
+      - name: Classification, single-sequence attention, and optimizer regressions
+        run: |
+          cargo test --locked -j 1 -p frankentorch-api --test classification_nd_training_parity
+          cargo test --locked -j 1 -p ft-nn --lib unbatched_attention_
+          cargo test --locked -j 1 -p ft-optim --lib adafactor_
+
       - name: Complex, contraction, and typed training regressions
         run: >-
           cargo test -j 1 -p frankentorch-api

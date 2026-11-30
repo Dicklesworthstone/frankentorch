@@ -17923,169 +17923,107 @@ impl FrankenTorchSession {
         grad
     }
 
+    // The fused first-order kernels avoid allocating per-class intermediates.
+    // Build this adjoint only when the caller asks to differentiate backward.
+    fn cross_entropy_create_graph(
+        tape: &mut TensorTape,
+        input: TensorNodeId,
+        upstream: TensorNodeId,
+        targets: &[usize],
+        classes: usize,
+        mode: ExecutionMode,
+    ) -> Result<Vec<Option<TensorNodeId>>, AutogradError> {
+        let batch = targets.len();
+        let shape = vec![batch, classes];
+        let logits = tape.to_f64(input)?;
+        let log_p = tape.log_softmax(logits, 1, mode)?.0;
+        let prob = tape.exp(log_p, mode)?.0;
+        // expm1(log_p) retains the small negative target gradient even when
+        // the target probability is so close to one that exp(log_p) rounds to one.
+        let on_target = tape.expm1(log_p, mode)?.0;
+        let mut selected = vec![0.0; batch * classes];
+        for (row, &target) in targets.iter().enumerate() {
+            selected[row * classes + target] = 1.0;
+        }
+        let device = tape.tensor_meta(input)?.device();
+        let selected = tape.leaf_tensor(
+            DenseTensor::from_contiguous_values(selected, shape.clone(), device)?,
+            false,
+        );
+        let unit_grad = tape.tensor_where(selected, on_target, prob)?;
+        let upstream = tape.to_f64(upstream)?;
+        let incoming = tape.reshape(upstream, vec![batch, 1])?;
+        let incoming = tape.expand(incoming, shape)?;
+        Ok(vec![Some(tape.mul(incoming, unit_grad, mode)?.0)])
+    }
+
+    /// Cross entropy for class indices or probability targets, with optional reduction.
     pub fn tensor_cross_entropy(
         &mut self,
         input: TensorNodeId,
         target: TensorNodeId,
         reduction: &str,
     ) -> Result<TensorNodeId, AutogradError> {
-        // Same-shaped probability targets are recognized for unbatched and
-        // spatial inputs too. All hard-target validation precedes AMP/views.
         if self.tensor_shape(input)? == self.tensor_shape(target)? {
             return self.tensor_cross_entropy_soft(input, target, reduction);
         }
         let (loss_shape, positions, classes) =
             self.classification_loss_layout(input, target, false, reduction)?;
-        let (_, keep) = self.classification_hard_targets(target, classes, Some(-100))?;
+        let (indices, keep) = self.classification_hard_targets(target, classes, Some(-100))?;
         if classes == 0 || keep.contains(&0.0) {
             return self.tensor_cross_entropy_full(input, target, None, Some(-100), reduction);
         }
         let input = self.maybe_autocast_fp32(input)?;
         let input = self.classification_flatten_classes(input, positions, classes)?;
-        let target = self.classification_flatten_targets(target, positions)?;
-        let in_shape = self.tensor_shape(input)?;
-        // Fused fast path: 2-D f64 logits with an in-range class-index target
-        // [batch]. Computes per-row loss (lse - logits[target]) directly, never
-        // materialising the [batch, classes] log-softmax tensor (nor its backward
-        // intermediates) — then the requested reduction. Falls through for other
-        // shapes / dtypes / out-of-range or non-integer targets (e.g. ignore_index).
-        if matches!(reduction, "none" | "mean" | "sum")
-            && in_shape.len() == 2
-            && self.tensor_dtype(input)? == DType::F64
-            && self.tensor_shape(target)? == vec![in_shape[0]]
-        {
-            let (batch, classes) = (in_shape[0], in_shape[1]);
-            let tvals = self.tensor_values_lossy_f64(target)?;
-            if classes > 0
-                && tvals
-                    .iter()
-                    .all(|&t| t >= 0.0 && t.fract() == 0.0 && (t as usize) < classes)
-            {
-                let target_idx: Vec<usize> = tvals.iter().map(|&t| t as usize).collect();
-                let per_row = if self.tensor_tape.tensor_requires_grad(input)? {
-                    let (b, c) = (batch, classes);
-                    let ti_fwd = target_idx.clone();
-                    let ti_bwd = target_idx;
-                    self.tensor_apply_function_f64_borrowed_inputs(
-                        &[input],
-                        move |_ctx, ins| {
-                            let (logits, _) = ins[0];
-                            let loss =
-                                ft_kernel_cpu::cross_entropy_forward_f64(logits, &ti_fwd, b, c);
-                            Ok((loss, vec![b]))
-                        },
-                        move |_ctx, grad_outputs, borrowed_inputs| {
-                            let dloss = grad_outputs[0];
-                            let logits = borrowed_inputs[0].0;
-                            let dlogits = ft_kernel_cpu::cross_entropy_backward_f64(
-                                logits, &ti_bwd, dloss, b, c,
-                            );
-                            Ok(vec![Some(dlogits)])
-                        },
-                    )?
-                } else {
-                    // Zero-copy borrow the contiguous logits (no tensor_values clone)
-                    // — the kernel only READS them; borrow ends before tensor_variable
-                    // below. frankentorch-3jmy3.
-                    // Zero-copy borrow the contiguous logits (no tensor_values clone)
-                    // — the kernel only READS them; borrow ends before tensor_variable
-                    // below. frankentorch-3jmy3.
-                    let loss = {
-                        let l_t = self.tensor_tape.tensor(input)?;
-                        let logits = l_t
-                            .contiguous_values()
-                            .map_err(AutogradError::DenseTensor)?;
-                        ft_kernel_cpu::cross_entropy_forward_f64(
-                            logits,
-                            &target_idx,
-                            batch,
-                            classes,
-                        )
-                    };
-                    self.tensor_variable(loss, vec![batch], false)?
-                };
-                let loss = match reduction {
-                    "none" => per_row,
-                    "mean" => self.tensor_mean(per_row)?,
-                    _ => self.tensor_sum(per_row)?,
-                };
-                return self.classification_restore_loss(loss, reduction, loss_shape);
-            }
-        }
-        // f32 fused fast path (dominant ML dtype): same streaming per-row
-        // lse−logit[target] forward + softmax−onehot backward, never materialising
-        // the [batch, classes] log-softmax (nor its grad tape). f32-output custom op
-        // (48w0b) keeps the loss F32. Falls through for soft labels / other shapes /
-        // out-of-range targets.
-        if matches!(reduction, "none" | "mean" | "sum")
-            && in_shape.len() == 2
-            && self.tensor_dtype(input)? == DType::F32
-            && self.tensor_shape(target)? == vec![in_shape[0]]
-        {
-            let (batch, classes) = (in_shape[0], in_shape[1]);
-            // Target holds class indices; it may be stored F32 (matching the logits)
-            // or F64. Read it by its actual dtype into f64 for the range/integer check.
-            let tvals: Vec<f64> = if self.tensor_dtype(target)? == DType::F32 {
-                self.tensor_values_f32(target)?
-                    .iter()
-                    .map(|&v| f64::from(v))
-                    .collect()
-            } else {
-                self.tensor_values_lossy_f64(target)?
-            };
-            if classes > 0
-                && tvals
-                    .iter()
-                    .all(|&t| t >= 0.0 && t.fract() == 0.0 && (t as usize) < classes)
-            {
-                let target_idx: Vec<usize> = tvals.iter().map(|&t| t as usize).collect();
-                let per_row = if self.tensor_tape.tensor_requires_grad(input)? {
-                    let (b, c) = (batch, classes);
-                    let ti_fwd = target_idx.clone();
-                    let ti_bwd = target_idx;
-                    self.tensor_apply_function_f32_output_borrowed_inputs(
-                        &[input],
-                        move |_ctx, ins| {
-                            let (logits, _) = ins[0];
-                            let loss =
-                                ft_kernel_cpu::cross_entropy_forward_f32(logits, &ti_fwd, b, c);
-                            Ok((loss, vec![b]))
-                        },
-                        move |_ctx, grad_outputs, borrowed_inputs| {
-                            let dloss: Vec<f32> = narrow_f64_to_f32(grad_outputs[0]);
-                            let logits = borrowed_inputs[0].0;
-                            let dlogits = ft_kernel_cpu::cross_entropy_backward_f32(
-                                logits, &ti_bwd, &dloss, b, c,
-                            );
-                            Ok(vec![Some(widen_f32_to_f64(&dlogits))])
-                        },
-                    )?
-                } else {
-                    let loss = {
-                        let l_t = self.tensor_tape.tensor(input)?;
-                        let logits = l_t
-                            .contiguous_values_f32()
-                            .map_err(AutogradError::DenseTensor)?;
-                        ft_kernel_cpu::cross_entropy_forward_f32(
-                            logits,
-                            &target_idx,
-                            batch,
-                            classes,
-                        )
-                    };
-                    self.tensor_variable_f32(loss, vec![batch], false)?
-                };
-                let loss = match reduction {
-                    "none" => per_row,
-                    "mean" => self.tensor_mean(per_row)?,
-                    _ => self.tensor_sum(per_row)?,
-                };
-                return self.classification_restore_loss(loss, reduction, loss_shape);
-            }
+        let dtype = self.tensor_dtype(input)?;
+        if !matches!(dtype, DType::F32 | DType::F64) {
+            let target = self.classification_flatten_targets(target, positions)?;
+            let log_probs = self.tensor_log_softmax(input, 1)?;
+            let loss = self.tensor_nll_loss(log_probs, target, reduction)?;
+            return self.classification_restore_loss(loss, reduction, loss_shape);
         }
 
-        let log_probs = self.tensor_log_softmax(input, 1)?;
-        let loss = self.tensor_nll_loss(log_probs, target, reduction)?;
+        // The validated labels are shared by the native and differentiable backwards.
+        let targets: Arc<[usize]> = indices.into_iter().map(|index| index as usize).collect();
+        let native_targets = Arc::clone(&targets);
+        let graph_targets = Arc::clone(&targets);
+        let mode = self.mode();
+        let create_graph = move |_ctx: &FunctionCtx, grads: &[TensorNodeId], inputs: &[TensorNodeId], tape: &mut TensorTape| {
+            Self::cross_entropy_create_graph(tape, inputs[0], grads[0], &graph_targets, classes, mode)
+        };
+        let per_row = if dtype == DType::F32 {
+            self.tensor_tape.apply_function_f32_output_with_create_graph_borrowed_inputs(
+                &[input],
+                |_ctx, inputs| {
+                    let loss = ft_kernel_cpu::cross_entropy_forward_f32(inputs[0].0, &targets, positions, classes);
+                    Ok((loss, vec![positions]))
+                },
+                move |_ctx, grads, inputs| {
+                    let incoming = narrow_f64_to_f32(grads[0]);
+                    let grad = ft_kernel_cpu::cross_entropy_backward_f32(inputs[0].0, &native_targets, &incoming, positions, classes);
+                    Ok(vec![Some(widen_f32_to_f64(&grad))])
+                },
+                create_graph,
+            )?
+        } else {
+            self.tensor_tape.apply_function_with_create_graph_borrowed_inputs(
+                &[input],
+                |_ctx, inputs| {
+                    let loss = ft_kernel_cpu::cross_entropy_forward_f64(inputs[0].0, &targets, positions, classes);
+                    Ok((loss, vec![positions]))
+                },
+                move |_ctx, grads, inputs| {
+                    let grad = ft_kernel_cpu::cross_entropy_backward_f64(inputs[0].0, &native_targets, grads[0], positions, classes);
+                    Ok(vec![Some(grad)])
+                },
+                create_graph,
+            )?
+        };
+        let loss = match reduction {
+            "none" => per_row,
+            "mean" => self.tensor_mean(per_row)?,
+            _ => self.tensor_sum(per_row)?,
+        };
         self.classification_restore_loss(loss, reduction, loss_shape)
     }
 

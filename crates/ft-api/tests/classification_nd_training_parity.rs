@@ -884,3 +884,58 @@ fn zero_class_losses_preserve_torch_nan_values_and_empty_gradient_edges() {
         }
     }
 }
+#[test]
+fn default_fused_cross_entropy_backpropagates_through_logits_and_row_weights() {
+    // p=[1/2, 1/2] and [1/4, 3/4]. Each binary Hessian has diagonal
+    // w*p0*p1 and off-diagonal -w*p0*p1.
+    for mode in MODES {
+        for dtype in DTYPES {
+            let mut s = FrankenTorchSession::new(mode);
+            let logits = tensor(&mut s, &[0., 0., 0., 3f64.ln()], &[2, 2], dtype, true);
+            let labels = tensor(&mut s, &[1., 0.], &[2], dtype, false);
+            let weights = tensor(&mut s, &[2., -4.], &[2], dtype, true);
+            let rows = s.tensor_cross_entropy(logits, labels, "none").unwrap();
+            let weighted = s.tensor_mul(rows, weights).unwrap();
+            let loss = s.tensor_sum(weighted).unwrap();
+            let first = s
+                .tensor_backward_with_options(
+                    loss,
+                    BackwardOptions::for_mode(mode).with_create_graph(true),
+                )
+                .unwrap();
+            close(first.gradient(logits).unwrap(), &[1., -1., 3., -3.], dtype);
+            let grad = first.gradient_node(logits).unwrap();
+            let direction = tensor(&mut s, &[2., -1., 1., 3.], &[2, 2], DType::F64, false);
+            let dot = s.tensor_mul(grad, direction).unwrap();
+            let dot = s.tensor_sum(dot).unwrap();
+            let second = s.tensor_backward(dot).unwrap();
+            close(
+                second.gradient(logits).unwrap(),
+                &[1.5, -1.5, 1.5, -1.5],
+                dtype,
+            );
+            close(second.gradient(weights).unwrap(), &[1.5, 1.5], dtype);
+        }
+    }
+}
+
+#[test]
+fn fused_cross_entropy_graph_preserves_high_confidence_target_gradient() {
+    for dtype in DTYPES {
+        let mut s = FrankenTorchSession::new(ExecutionMode::Strict);
+        let logits = tensor(&mut s, &[20., -20., -20.], &[3], dtype, true);
+        let label = tensor(&mut s, &[0.], &[], dtype, false);
+        let loss = s.tensor_cross_entropy(logits, label, "mean").unwrap();
+        let report = s
+            .tensor_backward_with_options(
+                loss,
+                BackwardOptions::strict_default().with_create_graph(true),
+            )
+            .unwrap();
+        let g = report.gradient(logits).unwrap();
+        let tail = (-40.0_f64).exp();
+        for (&actual, expected) in g.iter().zip([-2. * tail, tail, tail]) {
+            assert!((actual - expected).abs() < expected.abs() * 1e-6);
+        }
+    }
+}
