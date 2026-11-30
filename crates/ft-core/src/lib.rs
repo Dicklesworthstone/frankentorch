@@ -1251,14 +1251,11 @@ fn contiguous_required_len(meta: &TensorMeta) -> Result<usize, DenseTensorError>
 }
 
 fn checked_shape_numel(shape: &[usize]) -> Result<usize, DenseTensorError> {
-    if shape.is_empty() {
-        return Ok(1);
+    if shape.contains(&0) {
+        return Ok(0);
     }
     let mut product = 1usize;
     for &dim in shape {
-        if dim == 0 {
-            return Ok(0);
-        }
         product = product
             .checked_mul(dim)
             .ok_or_else(|| DenseTensorError::ShapeOverflow {
@@ -1327,6 +1324,56 @@ fn gather_logical_storage<T: Copy>(
         }
     }
     Ok(values)
+}
+
+/// Infer strides for a metadata-only reshape. Walking from the innermost
+/// dimension out, each run with a constant linear step can be split or merged
+/// freely. A target dimension may never straddle a boundary between runs.
+fn view_strides(meta: &TensorMeta, shape: &[usize]) -> Option<Vec<usize>> {
+    let source = meta.shape();
+    let strides = meta.strides();
+    if meta.numel() == 0 {
+        if source == shape {
+            return Some(strides.to_vec());
+        }
+        let mut result = vec![1; shape.len()];
+        let mut stride = 1usize;
+        for dim in (0..shape.len()).rev() {
+            result[dim] = stride;
+            stride = stride.saturating_mul(shape[dim].max(1));
+        }
+        return Some(result);
+    }
+    if source.is_empty() {
+        return Some(vec![1; shape.len()]);
+    }
+
+    let mut result = vec![0; shape.len()];
+    let mut target_end = shape.len();
+    let mut step = strides[source.len() - 1];
+    let mut run_size = 1usize;
+    for dim in (0..source.len()).rev() {
+        run_size = run_size.checked_mul(source[dim])?;
+        if dim > 0 && (source[dim - 1] == 1 || step.checked_mul(run_size) == Some(strides[dim - 1]))
+        {
+            continue;
+        }
+
+        let mut covered = 1usize;
+        while target_end > 0 && (covered < run_size || shape[target_end - 1] == 1) {
+            target_end -= 1;
+            result[target_end] = step.checked_mul(covered)?;
+            covered = covered.checked_mul(shape[target_end])?;
+        }
+        if covered != run_size {
+            return None;
+        }
+        if dim > 0 {
+            step = strides[dim - 1];
+            run_size = 1;
+        }
+    }
+    (target_end == 0).then_some(result)
 }
 
 enum TensorCopyPlan {
@@ -2281,11 +2328,8 @@ impl DenseTensor {
 
     /// Create a view of this tensor with a new shape.
     /// The view shares the same underlying storage (zero-copy).
-    /// Only works for contiguous tensors where the new shape has the same numel.
+    /// Each target dimension must fit within a run of compatible source strides.
     pub fn view(&self, new_shape: Vec<usize>) -> Result<Self, DenseTensorError> {
-        if !self.meta.is_contiguous() {
-            return Err(DenseTensorError::UnsupportedLayout);
-        }
         let new_numel = checked_shape_numel(&new_shape)?;
         if new_numel != self.meta.numel() {
             return Err(DenseTensorError::InsufficientStorage {
@@ -2294,7 +2338,8 @@ impl DenseTensor {
             });
         }
         let new_meta = TensorMeta {
-            strides: contiguous_strides(&new_shape),
+            strides: view_strides(&self.meta, &new_shape)
+                .ok_or(DenseTensorError::UnsupportedLayout)?,
             shape: new_shape,
             numel: new_numel,
             storage_offset: self.meta.storage_offset(),
@@ -4020,6 +4065,58 @@ mod tests {
         assert_eq!(view.meta().storage_offset(), 2);
         assert_eq!(view.meta().shape(), &[4, 1]);
         assert_eq!(view.contiguous_values().unwrap(), &[1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn dense_view_repartitions_strided_runs_without_copying() {
+        let storage: Vec<f64> = (0..32).map(f64::from).collect();
+        for (shape, strides, target, expected_strides) in [
+            (vec![2, 3], vec![6, 2], vec![6], vec![2]),
+            (vec![2, 3, 4], vec![1, 8, 2], vec![2, 12], vec![1, 2]),
+            (vec![2, 3], vec![0, 0], vec![3, 2], vec![0, 0]),
+            (vec![2, 1, 3], vec![9, 99, 2], vec![2, 3, 1], vec![9, 2, 2]),
+            (vec![2, 3], vec![1, 2], vec![1, 2, 3, 1], vec![2, 1, 2, 2]),
+        ] {
+            let meta =
+                TensorMeta::from_shape_and_strides(shape, strides, 1, DType::F64, Device::Cpu)
+                    .unwrap();
+            let input = DenseTensor::from_storage(meta, storage.clone()).unwrap();
+            let output = input.view(target).unwrap();
+            assert!(input.shares_storage_with(&output));
+            assert_eq!(output.meta().storage_offset(), 1);
+            assert_eq!(output.meta().strides(), expected_strides);
+            assert_eq!(
+                output.to_contiguous().unwrap().contiguous_values().unwrap(),
+                input.to_contiguous().unwrap().contiguous_values().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn dense_view_rejects_merging_across_stride_breaks() {
+        for strides in [vec![1, 2], vec![5, 1], vec![0, 1]] {
+            let meta =
+                TensorMeta::from_shape_and_strides(vec![2, 3], strides, 0, DType::F64, Device::Cpu)
+                    .unwrap();
+            let tensor = DenseTensor::from_storage(meta, vec![0.0; 8]).unwrap();
+            assert!(matches!(
+                tensor.view(vec![6]),
+                Err(DenseTensorError::UnsupportedLayout)
+            ));
+        }
+    }
+
+    #[test]
+    fn dense_view_empty_layout_preserves_or_recomputes_strides() {
+        let meta =
+            TensorMeta::from_shape_and_strides(vec![0, 2], vec![11, 3], 0, DType::F64, Device::Cpu)
+                .unwrap();
+        let tensor = DenseTensor::from_storage(meta, vec![]).unwrap();
+        assert_eq!(tensor.view(vec![0, 2]).unwrap().meta().strides(), &[11, 3]);
+        assert_eq!(
+            tensor.view(vec![2, 0, 3]).unwrap().meta().strides(),
+            &[3, 3, 1]
+        );
     }
 
     #[test]
