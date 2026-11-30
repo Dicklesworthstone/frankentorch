@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod adafactor;
+pub use adafactor::{Adafactor, AdafactorParameterState, AdafactorState, AdafactorVariance};
+
 use ft_api::FrankenTorchSession;
 use ft_autograd::{AutogradError, TensorBackwardReport, TensorNodeId};
 use ft_dispatch::{DispatchError, DispatchKeyError};
@@ -75,6 +78,7 @@ pub enum OptimizerState {
     Rprop(RpropState),
     Muon(MuonState),
     Lbfgs(LbfgsState),
+    Adafactor(AdafactorState),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -858,6 +862,7 @@ fn build_optimizer_state_dict(
     };
     let sizes = validate_optimizer_state_targets(session, params, &result)?;
     match &result.state {
+        OptimizerState::Adafactor(state) => state.validate(&result.parameters, &sizes)?,
         OptimizerState::Sgd(state) => validate_sgd_state_buffers(state, &sizes)?,
         OptimizerState::Adam(state) | OptimizerState::AdamW(state) => {
             validate_adam_state_buffers(state, &sizes)?;
@@ -9402,6 +9407,7 @@ mod tests {
             }
             let saved = optimizer.state_dict(&uninterrupted).unwrap();
             match &saved.state {
+                OptimizerState::Adafactor(state) => assert!(state.parameters[1].is_none()),
                 OptimizerState::Sgd(state) => assert!(state.momentum_buffers[1].is_none()),
                 OptimizerState::Adam(state) | OptimizerState::AdamW(state) => {
                     assert!(state.parameters[1].is_none());
@@ -22308,6 +22314,185 @@ mod tests {
         session
             .tensor_backward(loss)
             .expect("backward should succeed")
+    }
+
+    #[test]
+    fn adafactor_batched_matrices_use_independent_factors_and_joint_clipping() {
+        for dtype in [ft_core::DType::F32, ft_core::DType::F64] {
+            let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+            let shape = vec![2, 2, 2];
+            let param = if dtype == ft_core::DType::F32 {
+                session
+                    .tensor_variable_f32(vec![2.0; 8], shape, true)
+                    .unwrap()
+            } else {
+                session.tensor_variable(vec![2.0; 8], shape, true).unwrap()
+            };
+            let report = backward_sum_sq(&mut session, param);
+            session
+                .tensor_set_accumulated_gradient(
+                    param,
+                    vec![3.0, 0.0, 0.0, 1.0, 0.0, -2.0, 0.0, 0.0],
+                )
+                .unwrap();
+            let mut optimizer = Adafactor::new(vec![param], 0.4)
+                .beta2_decay(-1.0)
+                .weight_decay(0.25)
+                .maximize(true);
+            optimizer.step(&mut session, &report).unwrap();
+            let saved = optimizer.state_dict(&session).unwrap();
+            let OptimizerState::Adafactor(state) = saved.state else {
+                unreachable!()
+            };
+            let parameter = state.parameters[0].as_ref().unwrap();
+            assert_eq!(parameter.step, 1);
+            assert_eq!(
+                parameter.variance,
+                AdafactorVariance::Factored {
+                    row: vec![4.5, 0.5, 2.0, 0.0],
+                    col: vec![4.5, 0.5, 0.0, 2.0],
+                }
+            );
+            // Active entries receive variance estimates 8.1, 0.1 and 4.
+            // Both matrices share one RMS clipping divisor.
+            let expected_dir = [
+                10.0_f64.sqrt() / 3.0,
+                0.0,
+                0.0,
+                10.0_f64.sqrt(),
+                0.0,
+                -1.0,
+                0.0,
+                0.0,
+            ];
+            let divisor = ((10.0_f64 / 9.0 + 10.0 + 1.0) / 8.0).sqrt();
+            for (actual, dir) in session
+                .tensor_values_lossy_f64(param)
+                .unwrap()
+                .iter()
+                .zip(expected_dir)
+            {
+                let expected = 1.8 + 0.8 * dir / divisor;
+                assert!(
+                    (actual - expected).abs()
+                        < if dtype == ft_core::DType::F32 {
+                            3e-7
+                        } else {
+                            2e-14
+                        }
+                );
+            }
+            session
+                .tensor_set_accumulated_gradient(param, vec![1.0; 8])
+                .unwrap();
+            optimizer.step(&mut session, &report).unwrap();
+            let OptimizerState::Adafactor(state) = optimizer.state_dict(&session).unwrap().state
+            else {
+                unreachable!()
+            };
+            assert_eq!(
+                state.parameters[0].as_ref().unwrap().variance,
+                AdafactorVariance::Factored {
+                    row: vec![2.75, 0.75, 1.5, 0.5],
+                    col: vec![2.75, 0.75, 0.5, 1.5],
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn adafactor_scalar_uses_relative_clock_and_dtype_epsilon() {
+        for (f32_storage, eps1) in [(true, f64::from(f32::EPSILON)), (false, f64::EPSILON)] {
+            let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+            let p = if f32_storage {
+                session
+                    .tensor_variable_f32(vec![0.0], vec![], true)
+                    .unwrap()
+            } else {
+                session.tensor_variable(vec![0.0], vec![], true).unwrap()
+            };
+            let report = backward_sum_sq(&mut session, p);
+            let mut optimizer = Adafactor::new(vec![p], 2.0)
+                .beta2_decay(-1.0)
+                .eps(None, 1.0);
+            // The large lr activates the relative-step cap; both gradients
+            // stay below the variance floor. Starting at zero exercises eps2.
+            for (g, expected) in [
+                (eps1 / 2.0, -0.5),
+                (-eps1 / 4.0, -0.5 + 0.25 / 2.0_f64.sqrt()),
+            ] {
+                session.tensor_set_accumulated_gradient(p, vec![g]).unwrap();
+                optimizer.step(&mut session, &report).unwrap();
+                assert!((session.tensor_values_lossy_f64(p).unwrap()[0] - expected).abs() < 3e-8);
+            }
+            let OptimizerState::Adafactor(state) = optimizer.state_dict(&session).unwrap().state
+            else {
+                unreachable!()
+            };
+            assert_eq!(
+                state.parameters[0],
+                Some(AdafactorParameterState {
+                    step: 2,
+                    variance: AdafactorVariance::Full(vec![5.0 * eps1 * eps1 / 32.0]),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn adafactor_checkpoint_resumes_typed_factored_and_unfactored_training() {
+        assert_optimizer_checkpoint_resume_with_shapes(
+            |params, original| {
+                if original {
+                    Box::new(
+                        Adafactor::new(params, 0.11)
+                            .eps(Some(1e-5), 0.004)
+                            .beta2_decay(-0.65)
+                            .clipping_threshold(1.5)
+                            .weight_decay(0.125)
+                            .maximize(true),
+                    )
+                } else {
+                    Box::new(Adafactor::new(params, 0.7))
+                }
+            },
+            [vec![2, 1], vec![2]],
+        );
+    }
+
+    #[test]
+    fn adafactor_rejects_corrupt_factors_and_exhausted_late_clocks_atomically() {
+        let (mut session, p) = muon_matrix_session();
+        let q = session.tensor_variable(vec![2.0], vec![1], true).unwrap();
+        let report = backward_sum_sq(&mut session, p);
+        session
+            .tensor_set_accumulated_gradient(q, vec![1.0])
+            .unwrap();
+        let mut opt = Adafactor::new(vec![p, q], 0.1);
+        opt.step(&mut session, &report).unwrap();
+        let saved = opt.state_dict(&session).unwrap();
+        let mut invalid = saved.clone();
+        let OptimizerState::Adafactor(state) = &mut invalid.state else {
+            unreachable!()
+        };
+        let AdafactorVariance::Factored { col, .. } =
+            &mut state.parameters[0].as_mut().unwrap().variance
+        else {
+            unreachable!()
+        };
+        col.pop();
+        assert!(opt.load_state_dict(&session, &invalid).is_err());
+        assert_eq!(opt.state_dict(&session).unwrap(), saved);
+        let mut exhausted = saved;
+        let OptimizerState::Adafactor(state) = &mut exhausted.state else {
+            unreachable!()
+        };
+        state.parameters[1].as_mut().unwrap().step = u64::MAX;
+        opt.load_state_dict(&session, &exhausted).unwrap();
+        let before = session.tensor_values(p).unwrap();
+        assert!(opt.step(&mut session, &report).is_err());
+        assert_eq!(session.tensor_values(p).unwrap(), before);
+        assert_eq!(opt.state_dict(&session).unwrap(), exhausted);
     }
 
     #[test]
