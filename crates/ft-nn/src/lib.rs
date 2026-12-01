@@ -18864,18 +18864,47 @@ impl MarginRankingLoss {
 /// Used for metric learning, face recognition, contrastive learning.
 pub struct TripletMarginLoss {
     margin: f64,
-    p: f64, // norm degree (default 2.0)
+    p: f64,
+    eps: f64,
+    swap: bool,
+    reduction: Reduction,
 }
 
 impl TripletMarginLoss {
     #[must_use]
     pub fn new(margin: f64, p: f64) -> Self {
-        Self { margin, p }
+        Self {
+            margin,
+            p,
+            eps: 1e-6,
+            swap: false,
+            reduction: Reduction::Mean,
+        }
     }
 
-    /// Compute the loss.
+    /// Add epsilon to each coordinate difference before taking the norm.
+    #[must_use]
+    pub fn with_eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    #[must_use]
+    pub fn with_swap(mut self, swap: bool) -> Self {
+        self.swap = swap;
+        self
+    }
+
+    #[must_use]
+    pub fn with_reduction(mut self, reduction: Reduction) -> Self {
+        self.reduction = reduction;
+        self
+    }
+
+    /// Compute distances along the final embedding axis, then reduce the
+    /// per-example hinge losses. The default reduction is the mean.
     ///
-    /// * `anchor`, `positive`, `negative` - embeddings (same shape)
+    /// Inputs must have equal rank; their pairwise shapes may broadcast.
     pub fn forward_triplet(
         &self,
         session: &mut FrankenTorchSession,
@@ -18895,32 +18924,21 @@ impl TripletMarginLoss {
             ));
         }
 
-        let diff_pos = session.tensor_sub(anchor, positive)?;
-        let diff_neg = session.tensor_sub(anchor, negative)?;
-        let (dist_pos, dist_neg) = if (self.p - 2.0).abs() < f64::EPSILON {
-            // Preserve the existing L2 composition exactly.
-            let sq_pos = session.tensor_mul(diff_pos, diff_pos)?;
-            let sq_neg = session.tensor_mul(diff_neg, diff_neg)?;
-            let sum_pos = session.tensor_sum(sq_pos)?;
-            let sum_neg = session.tensor_sum(sq_neg)?;
-            (session.tensor_sqrt(sum_pos)?, session.tensor_sqrt(sum_neg)?)
-        } else {
-            let abs_pos = session.tensor_abs(diff_pos)?;
-            let abs_neg = session.tensor_abs(diff_neg)?;
-            let pow_pos = session.tensor_pow(abs_pos, self.p)?;
-            let pow_neg = session.tensor_pow(abs_neg, self.p)?;
-            let sum_pos = session.tensor_sum(pow_pos)?;
-            let sum_neg = session.tensor_sum(pow_neg)?;
-            (
-                session.tensor_pow(sum_pos, 1.0 / self.p)?,
-                session.tensor_pow(sum_neg, 1.0 / self.p)?,
-            )
+        let reduction = match self.reduction {
+            Reduction::None => "none",
+            Reduction::Mean => "mean",
+            Reduction::Sum => "sum",
         };
-        let diff = session.tensor_sub(dist_pos, dist_neg)?;
-        let shape = session.tensor_shape(diff)?;
-        let margin_t = session.full(shape, self.margin, false)?;
-        let raw = session.tensor_add(diff, margin_t)?;
-        session.tensor_relu(raw)
+        session.tensor_triplet_margin_loss_with_eps(
+            anchor,
+            positive,
+            negative,
+            self.margin,
+            self.p,
+            self.eps,
+            self.swap,
+            reduction,
+        )
     }
 }
 
@@ -18932,16 +18950,18 @@ impl TripletMarginLoss {
 pub struct TripletMarginWithDistanceLoss {
     margin: f64,
     distance_fn: DistanceKind,
+    swap: bool,
+    reduction: Reduction,
 }
 
 /// Distance function kind for TripletMarginWithDistanceLoss.
 #[derive(Clone, Copy, Debug)]
 pub enum DistanceKind {
-    /// L2 (Euclidean) distance: sqrt(sum((a - b)^2))
+    /// Exact L2 distance along the final axis, without a coordinate epsilon.
     L2,
-    /// L1 (Manhattan) distance: sum(|a - b|)
+    /// Exact L1 distance along the final axis, without a coordinate epsilon.
     L1,
-    /// Cosine distance: 1 - cos_sim(a, b)
+    /// Cosine distance along the final axis, with each norm clamped to 1e-8.
     Cosine,
 }
 
@@ -18951,12 +18971,26 @@ impl TripletMarginWithDistanceLoss {
         Self {
             margin,
             distance_fn,
+            swap: false,
+            reduction: Reduction::Mean,
         }
     }
 
-    /// Compute the loss.
+    #[must_use]
+    pub fn with_swap(mut self, swap: bool) -> Self {
+        self.swap = swap;
+        self
+    }
+
+    #[must_use]
+    pub fn with_reduction(mut self, reduction: Reduction) -> Self {
+        self.reduction = reduction;
+        self
+    }
+
+    /// Compute per-example distance losses and apply the configured reduction.
     ///
-    /// * `anchor`, `positive`, `negative` - embeddings (same shape)
+    /// Inputs must have equal rank; their pairwise shapes may broadcast.
     pub fn forward_triplet(
         &self,
         session: &mut FrankenTorchSession,
@@ -18970,49 +19004,153 @@ impl TripletMarginWithDistanceLoss {
             ));
         }
 
-        let dist_pos = self.compute_distance(session, anchor, positive)?;
-        let dist_neg = self.compute_distance(session, anchor, negative)?;
-        let diff = session.tensor_sub(dist_pos, dist_neg)?;
-        let shape = session.tensor_shape(diff)?;
-        let margin_t = session.full(shape, self.margin, false)?;
-        let raw = session.tensor_add(diff, margin_t)?;
-        session.tensor_relu(raw)
+        let reduction = match self.reduction {
+            Reduction::None => "none",
+            Reduction::Mean => "mean",
+            Reduction::Sum => "sum",
+        };
+        match self.distance_fn {
+            DistanceKind::L1 | DistanceKind::L2 => {
+                let p = if matches!(self.distance_fn, DistanceKind::L1) {
+                    1.0
+                } else {
+                    2.0
+                };
+                return session.tensor_triplet_margin_loss_with_eps(
+                    anchor,
+                    positive,
+                    negative,
+                    self.margin,
+                    p,
+                    0.0,
+                    self.swap,
+                    reduction,
+                );
+            }
+            DistanceKind::Cosine => {}
+        }
+
+        // Validate every input and resulting distance shape before recording
+        // any nodes, including the optional positive-negative distance.
+        let rank = session.tensor_shape(anchor)?.len();
+        let device = session.tensor_device(anchor)?;
+        for input in [anchor, positive, negative] {
+            if session.tensor_shape(input)?.len() != rank {
+                return Err(incompatible_error(
+                    "TripletMarginWithDistanceLoss: inputs must have equal rank",
+                ));
+            }
+            if !session.tensor_dtype(input)?.is_floating_point() {
+                return Err(incompatible_error(
+                    "TripletMarginWithDistanceLoss: inputs must be real floating-point tensors",
+                ));
+            }
+            if session.tensor_device(input)? != device {
+                return Err(incompatible_error(
+                    "TripletMarginWithDistanceLoss: inputs must share a device",
+                ));
+            }
+        }
+        let mut output_shape = vec![1; rank.saturating_sub(1)];
+        let mut pairs = vec![(anchor, positive), (anchor, negative)];
+        if self.swap {
+            pairs.push((positive, negative));
+        }
+        for (left, right) in pairs {
+            let mut shape = session.tensor_broadcast_shapes(&[left, right])?;
+            shape.iter().try_fold(1usize, |count, &size| {
+                count.checked_mul(size).ok_or_else(|| {
+                    incompatible_error("TripletMarginWithDistanceLoss: shape size overflow")
+                })
+            })?;
+            shape.pop();
+            for (output, size) in output_shape.iter_mut().zip(shape) {
+                if *output == 1 {
+                    *output = size;
+                } else if size != 1 && *output != size {
+                    return Err(incompatible_error(
+                        "TripletMarginWithDistanceLoss: distance shapes cannot broadcast",
+                    ));
+                }
+            }
+        }
+        output_shape.iter().try_fold(1usize, |count, &size| {
+            count.checked_mul(size).ok_or_else(|| {
+                incompatible_error("TripletMarginWithDistanceLoss: output size overflow")
+            })
+        })?;
+
+        let dist_pos = self.cosine_distance(session, anchor, positive)?;
+        let mut dist_neg = self.cosine_distance(session, anchor, negative)?;
+        if self.swap {
+            let dist_swap = self.cosine_distance(session, positive, negative)?;
+            dist_neg = session.tensor_minimum(dist_neg, dist_swap)?;
+        }
+        let margin = session.full_like(dist_pos, self.margin, false)?;
+        let positive_margin = session.tensor_add(margin, dist_pos)?;
+        let raw = session.tensor_sub(positive_margin, dist_neg)?;
+        let loss = session.tensor_clamp_min(raw, 0.0)?;
+        let reduced = match self.reduction {
+            Reduction::None => return Ok(loss),
+            Reduction::Mean => session.tensor_mean(loss)?,
+            Reduction::Sum => session.tensor_sum(loss)?,
+        };
+        session.tensor_reshape(reduced, vec![])
     }
 
-    fn compute_distance(
+    fn cosine_distance(
         &self,
         session: &mut FrankenTorchSession,
         a: TensorNodeId,
         b: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        match self.distance_fn {
-            DistanceKind::L2 => {
-                let diff = session.tensor_sub(a, b)?;
-                let sq = session.tensor_mul(diff, diff)?;
-                let sum = session.tensor_sum(sq)?;
-                session.tensor_sqrt(sum)
-            }
-            DistanceKind::L1 => {
-                let diff = session.tensor_sub(a, b)?;
-                let abs_diff = session.tensor_abs(diff)?;
-                session.tensor_sum(abs_diff)
-            }
-            DistanceKind::Cosine => {
-                // 1 - cos_sim(a, b) where cos_sim = dot(a,b) / (||a|| * ||b||)
-                let dot_ab = session.tensor_vdot(a, b)?;
-                let sq_a = session.tensor_mul(a, a)?;
-                let sq_b = session.tensor_mul(b, b)?;
-                let norm_sq_a = session.tensor_sum(sq_a)?;
-                let norm_sq_b = session.tensor_sum(sq_b)?;
-                let norm_a = session.tensor_sqrt(norm_sq_a)?;
-                let norm_b = session.tensor_sqrt(norm_sq_b)?;
-                let norm_prod = session.tensor_mul(norm_a, norm_b)?;
-                let cos_sim = session.tensor_div(dot_ab, norm_prod)?;
-                let shape = session.tensor_shape(cos_sim)?;
-                let one = session.full(shape, 1.0, false)?;
-                session.tensor_sub(one, cos_sim)
-            }
+        let mut dtype = session
+            .tensor_dtype(a)?
+            .promote_types(session.tensor_dtype(b)?);
+        if session.is_autocast_enabled() && matches!(dtype, DType::F16 | DType::BF16) {
+            dtype = DType::F32;
         }
+        let a = session.tensor_to_dtype(a, dtype)?;
+        let b = session.tensor_to_dtype(b, dtype)?;
+        let mut inputs = session.tensor_broadcast_tensors(&[a, b])?;
+        let shape = session.tensor_shape(inputs[0])?;
+        let last_dim = shape.len().saturating_sub(1);
+        for input in &mut inputs {
+            if shape.is_empty() {
+                *input = session.tensor_reshape(*input, vec![1])?;
+            }
+            let norm = session.tensor_norm_dim(*input, 2.0, last_dim)?;
+            // PyTorch normalizes each vector before the dot product. Its norm
+            // clamp is performed under no-grad on a clone: the norm derivative
+            // remains connected even below epsilon, without mutating a value
+            // saved by norm's backward operator.
+            let one = session.full_like(norm, 1.0, false)?;
+            let norm_copy = session.tensor_mul(norm, one)?;
+            let norm_dtype = session.tensor_dtype(norm_copy)?;
+            let clamp_copy = if matches!(norm_dtype, DType::F16 | DType::BF16) {
+                session.tensor_to_dtype(norm_copy, DType::F32)?
+            } else {
+                norm_copy
+            };
+            session.with_no_grad(|session| session.tensor_clamp_min_(clamp_copy, 1e-8))?;
+            let norm_copy = session.tensor_to_dtype(clamp_copy, norm_dtype)?;
+            let norm_copy = if shape.len() <= 1 {
+                session.tensor_reshape(norm_copy, vec![])?
+            } else {
+                norm_copy
+            };
+            let denom = session.tensor_unsqueeze(norm_copy, last_dim)?;
+            *input = session.tensor_div(*input, denom)?;
+        }
+        let product = session.tensor_mul(inputs[0], inputs[1])?;
+        let similarity = session.tensor_sum_dim(product, last_dim)?;
+        let similarity = if shape.len() <= 1 {
+            session.tensor_reshape(similarity, vec![])?
+        } else {
+            similarity
+        };
+        let one = session.full_like(similarity, 1.0, false)?;
+        session.tensor_sub(one, similarity)
     }
 }
 
@@ -21626,30 +21764,37 @@ impl PairwiseDistance {
         diff: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
         let shape = session.tensor_shape(diff)?;
-        let last_dim = shape.len().saturating_sub(1);
-        let shifted = if self.eps == 0.0 {
-            diff
-        } else {
-            let eps = session.full(shape, self.eps, false)?;
-            session.tensor_add(diff, eps)?
-        };
-        let distance = session.tensor_norm_dim(shifted, self.p, last_dim)?;
-        if self.keepdim {
-            session.tensor_unsqueeze(distance, last_dim)
-        } else {
-            Ok(distance)
+        if !session.tensor_dtype(diff)?.is_floating_point() {
+            return Err(incompatible_error(
+                "PairwiseDistance: input must be a real floating-point tensor",
+            ));
         }
+        if shape.last() == Some(&0) && (self.p < 0.0 || self.p == f64::INFINITY) {
+            return Err(incompatible_error(
+                "PairwiseDistance: this order has no identity for an empty reduction",
+            ));
+        }
+        let zero = session.full_like(diff, 0.0, false)?;
+        self.forward_pair(session, diff, zero)
     }
 
-    /// Compute pairwise distance between two tensors.
+    /// Compute the final-axis distance between broadcastable tensors.
     pub fn forward_pair(
         &self,
         session: &mut FrankenTorchSession,
         x1: TensorNodeId,
         x2: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        let diff = session.tensor_sub(x1, x2)?;
-        self.distance_from_diff(session, diff)
+        let rank = session
+            .tensor_shape(x1)?
+            .len()
+            .max(session.tensor_shape(x2)?.len());
+        let distance = session.tensor_pairwise_distance(x1, x2, self.p, self.eps)?;
+        if self.keepdim && rank > 0 {
+            session.tensor_unsqueeze(distance, rank - 1)
+        } else {
+            Ok(distance)
+        }
     }
 }
 
@@ -25100,7 +25245,7 @@ mod tests {
         let a = s.tensor_variable(vec![0.0, 0.0], vec![2], true).unwrap();
         let p = s.tensor_variable(vec![1.0, 2.0], vec![2], false).unwrap();
         let n = s.tensor_variable(vec![3.0, -1.0], vec![2], false).unwrap();
-        let loss = TripletMarginLoss::new(5.0, 1.0);
+        let loss = TripletMarginLoss::new(5.0, 1.0).with_eps(0.0);
         let l = loss.forward_triplet(&mut s, a, p, n).unwrap();
         let vals = s.tensor_values(l).unwrap();
         assert!(
@@ -25121,7 +25266,7 @@ mod tests {
         let a = s.tensor_variable(vec![0.0, 0.0], vec![2], true).unwrap();
         let p = s.tensor_variable(vec![1.0, 2.0], vec![2], false).unwrap();
         let n = s.tensor_variable(vec![4.0, 0.0], vec![2], false).unwrap();
-        let loss = TripletMarginLoss::new(3.0, 3.0);
+        let loss = TripletMarginLoss::new(3.0, 3.0).with_eps(0.0);
         let l = loss.forward_triplet(&mut s, a, p, n).unwrap();
         let vals = s.tensor_values(l).unwrap();
         let dist_pos = 9.0f64.powf(1.0 / 3.0);

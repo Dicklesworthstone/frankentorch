@@ -12,13 +12,21 @@ fn scalar_extraction_reads_real_float_dtypes_and_offset_views_without_graph_chan
         for dtype in [DType::F64, DType::F32, DType::F16, DType::BF16] {
             let mut s = FrankenTorchSession::new(mode);
             for shape in [vec![], vec![1], vec![1, 1]] {
-                let storage = DenseTensor::from_contiguous_values(
-                    vec![99., -2.5, 88.], vec![3], Device::Cpu,
-                ).unwrap().to_dtype(dtype).unwrap();
+                let storage =
+                    DenseTensor::from_contiguous_values(vec![99., -2.5, 88.], vec![3], Device::Cpu)
+                        .unwrap()
+                        .to_dtype(dtype)
+                        .unwrap();
                 let meta = TensorMeta::from_shape_and_strides(
-                    shape.clone(), vec![7; shape.len()], 1, dtype, Device::Cpu,
-                ).unwrap();
-                let tensor = DenseTensor::from_typed_storage(meta, storage.typed_storage().clone()).unwrap();
+                    shape.clone(),
+                    vec![7; shape.len()],
+                    1,
+                    dtype,
+                    Device::Cpu,
+                )
+                .unwrap();
+                let tensor =
+                    DenseTensor::from_typed_storage(meta, storage.typed_storage().clone()).unwrap();
                 let node = s.tensor_variable_from_storage(tensor, true);
                 let before = s.autograd_graph_node_count();
                 let version = s.tensor_snapshot(node).unwrap().version();
@@ -31,10 +39,16 @@ fn scalar_extraction_reads_real_float_dtypes_and_offset_views_without_graph_chan
             }
             for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
                 let tensor = DenseTensor::from_contiguous_values(vec![value], vec![], Device::Cpu)
-                    .unwrap().to_dtype(dtype).unwrap();
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap();
                 let node = s.tensor_variable_from_storage(tensor, false);
                 let actual = s.tensor_item(node).unwrap();
-                if value.is_nan() { assert!(actual.is_nan()); } else { assert_eq!(actual, value); }
+                if value.is_nan() {
+                    assert!(actual.is_nan());
+                } else {
+                    assert_eq!(actual, value);
+                }
             }
         }
     }
@@ -47,11 +61,16 @@ fn scalar_extraction_rejects_missing_non_scalar_complex_and_quantized_values() {
     let multiple = s.tensor_variable(vec![1., 2.], vec![2], false).unwrap();
     let complex = s.tensor_variable_from_storage(
         DenseTensor::from_contiguous_values_complex128(
-            vec![ft_core::Complex128::new(2., 3.)], vec![], Device::Cpu,
-        ).unwrap(), false,
+            vec![ft_core::Complex128::new(2., 3.)],
+            vec![],
+            Device::Cpu,
+        )
+        .unwrap(),
+        false,
     );
     let quantized = s.tensor_variable_from_storage(
-        DenseTensor::from_contiguous_values_qint8(vec![3], vec![], Device::Cpu, 0.5, 1).unwrap(), false,
+        DenseTensor::from_contiguous_values_qint8(vec![3], vec![], Device::Cpu, 0.5, 1).unwrap(),
+        false,
     );
     let missing = TensorNodeId(s.autograd_graph_node_count());
     let before = s.autograd_graph_node_count();

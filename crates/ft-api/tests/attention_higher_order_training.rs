@@ -78,20 +78,36 @@ fn expanded_mask(kind: Mask, batch: usize) -> Vec<f64> {
         let rows: [f64; 6] = match kind {
             Mask::None => [0.0; 6],
             Mask::Causal => [
-                0.0, f64::NEG_INFINITY, f64::NEG_INFINITY,
-                0.0, 0.0, f64::NEG_INFINITY,
+                0.0,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+                0.0,
+                0.0,
+                f64::NEG_INFINITY,
             ],
             Mask::Shared => [
-                f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY,
-                0.0, -0.35, f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+                0.0,
+                -0.35,
+                f64::NEG_INFINITY,
             ],
             Mask::Batched if b % 2 == 0 => [
-                0.0, f64::NEG_INFINITY, 0.2,
-                f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY,
+                0.0,
+                f64::NEG_INFINITY,
+                0.2,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
             ],
             Mask::Batched => [
-                f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY,
-                -0.4, 0.1, 0.0,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+                -0.4,
+                0.1,
+                0.0,
             ],
         };
         mask[b * 6..(b + 1) * 6].copy_from_slice(&rows);
@@ -111,16 +127,30 @@ fn attention(
     let mask = match kind {
         Mask::Shared => Some(tensor(s, expanded_mask(kind, 1), &[2, 3], dtype, false)),
         Mask::Batched => Some(tensor(
-            s, expanded_mask(kind, batch), &[batch, 2, 3], dtype, false,
+            s,
+            expanded_mask(kind, batch),
+            &[batch, 2, 3],
+            dtype,
+            false,
         )),
         _ => None,
     };
     match entry {
         Entry::Functional => s.scaled_dot_product_attention(
-            inputs[0], inputs[1], inputs[2], mask, 0.0, matches!(kind, Mask::Causal),
+            inputs[0],
+            inputs[1],
+            inputs[2],
+            mask,
+            0.0,
+            matches!(kind, Mask::Causal),
         ),
         Entry::Tensor => s.tensor_scaled_dot_product_attention(
-            inputs[0], inputs[1], inputs[2], mask, matches!(kind, Mask::Causal), Some(scale(entry)),
+            inputs[0],
+            inputs[1],
+            inputs[2],
+            mask,
+            matches!(kind, Mask::Causal),
+            Some(scale(entry)),
         ),
     }
 }
@@ -158,7 +188,9 @@ fn math_attention(
 }
 
 fn weights(len: usize) -> Vec<f64> {
-    (0..len).map(|i| ((i * 3) % 11) as f64 / 7.0 - 0.7).collect()
+    (0..len)
+        .map(|i| ((i * 3) % 11) as f64 / 7.0 - 0.7)
+        .collect()
 }
 
 fn tangents(data: &[Vec<f64>; 3]) -> [Vec<f64>; 3] {
@@ -178,25 +210,37 @@ fn derivatives(
     tolerance: f64,
 ) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
     let seeds = [weights.to_vec()];
-    let ordinary = s.tensor_autograd_grad(
-        &[output], inputs, Some(&seeds), true, false,
-    ).unwrap();
-    let graph = s.tensor_autograd_grad_report(
-        &[output], inputs, Some(&seeds), true, true,
-    ).unwrap();
-    let gradient_nodes: Vec<_> = inputs.iter().map(|&input| {
-        let node = graph.gradient_node(input).expect("differentiable attention gradient");
-        assert_eq!(s.tensor_dtype(node).unwrap(), DType::F64);
-        node
-    }).collect();
-    let first: Vec<_> = inputs.iter().enumerate().map(|(index, &input)| {
-        let gradient = graph.gradient(input).unwrap().to_vec();
-        close(&gradient, ordinary[index].as_ref().unwrap(), tolerance);
-        gradient
-    }).collect();
-    let second = s.tensor_autograd_grad(
-        &gradient_nodes, inputs, Some(directions), true, false,
-    ).unwrap().into_iter().map(|gradient| gradient.unwrap()).collect();
+    let ordinary = s
+        .tensor_autograd_grad(&[output], inputs, Some(&seeds), true, false)
+        .unwrap();
+    let graph = s
+        .tensor_autograd_grad_report(&[output], inputs, Some(&seeds), true, true)
+        .unwrap();
+    let gradient_nodes: Vec<_> = inputs
+        .iter()
+        .map(|&input| {
+            let node = graph
+                .gradient_node(input)
+                .expect("differentiable attention gradient");
+            assert_eq!(s.tensor_dtype(node).unwrap(), DType::F64);
+            node
+        })
+        .collect();
+    let first: Vec<_> = inputs
+        .iter()
+        .enumerate()
+        .map(|(index, &input)| {
+            let gradient = graph.gradient(input).unwrap().to_vec();
+            close(&gradient, ordinary[index].as_ref().unwrap(), tolerance);
+            gradient
+        })
+        .collect();
+    let second = s
+        .tensor_autograd_grad(&gradient_nodes, inputs, Some(directions), true, false)
+        .unwrap()
+        .into_iter()
+        .map(|gradient| gradient.unwrap())
+        .collect();
     (first, second)
 }
 
@@ -209,9 +253,11 @@ fn oracle(data: &[Vec<f64>; 3], kind: Mask, scale: f64) -> Vec<f64> {
         for q in 0..2 {
             let mut scores = [0.0; 3];
             for k in 0..3 {
-                scores[k] = (0..2).map(|d| {
-                    data[0][b * 4 + q * 2 + d] * data[1][b * 6 + k * 2 + d]
-                }).sum::<f64>() * scale + mask[b * 6 + q * 3 + k];
+                scores[k] = (0..2)
+                    .map(|d| data[0][b * 4 + q * 2 + d] * data[1][b * 6 + k * 2 + d])
+                    .sum::<f64>()
+                    * scale
+                    + mask[b * 6 + q * 3 + k];
             }
             let maximum = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             if maximum == f64::NEG_INFINITY {
@@ -220,22 +266,23 @@ fn oracle(data: &[Vec<f64>; 3], kind: Mask, scale: f64) -> Vec<f64> {
             let probabilities = scores.map(|score| (score - maximum).exp());
             let denominator: f64 = probabilities.iter().sum();
             for d in 0..3 {
-                output[b * 6 + q * 3 + d] = (0..3).map(|k| {
-                    probabilities[k] / denominator * data[2][b * 9 + k * 3 + d]
-                }).sum();
+                output[b * 6 + q * 3 + d] = (0..3)
+                    .map(|k| probabilities[k] / denominator * data[2][b * 9 + k * 3 + d])
+                    .sum();
             }
         }
     }
     output
 }
 
-fn shifted(
-    data: &[Vec<f64>; 3],
-    directions: &[Vec<f64>; 3],
-    step: f64,
-) -> [Vec<f64>; 3] {
-    std::array::from_fn(|operand| data[operand].iter().zip(&directions[operand])
-        .map(|(&value, &direction)| value + step * direction).collect())
+fn shifted(data: &[Vec<f64>; 3], directions: &[Vec<f64>; 3], step: f64) -> [Vec<f64>; 3] {
+    std::array::from_fn(|operand| {
+        data[operand]
+            .iter()
+            .zip(&directions[operand])
+            .map(|(&value, &direction)| value + step * direction)
+            .collect()
+    })
 }
 
 #[test]
@@ -257,12 +304,10 @@ fn weighted_attention_hessians_match_unfused_math_for_all_native_paths() {
                     close(&values(&s, native), &values(&s, math), tolerance);
                     let seeds = weights(12);
                     let directions = tangents(&data);
-                    let (native_first, native_second) = derivatives(
-                        &mut s, native, &inputs, &seeds, &directions, tolerance,
-                    );
-                    let (math_first, math_second) = derivatives(
-                        &mut s, math, &inputs, &seeds, &directions, tolerance,
-                    );
+                    let (native_first, native_second) =
+                        derivatives(&mut s, native, &inputs, &seeds, &directions, tolerance);
+                    let (math_first, math_second) =
+                        derivatives(&mut s, math, &inputs, &seeds, &directions, tolerance);
                     for i in 0..3 {
                         close(&native_first[i], &math_first[i], tolerance);
                         close(&native_second[i], &math_second[i], tolerance);
@@ -286,12 +331,13 @@ fn weighted_attention_hessian_matches_scalar_finite_differences() {
                 tensor(&mut s, data[i].clone(), SHAPES[i], DType::F64, true)
             });
             let output = attention(&mut s, &inputs, entry, kind).unwrap();
-            let (_, hessian) = derivatives(
-                &mut s, output, &inputs, &seeds, &directions, 2e-10,
-            );
+            let (_, hessian) = derivatives(&mut s, output, &inputs, &seeds, &directions, 2e-10);
             let loss = |point: &[Vec<f64>; 3]| -> f64 {
-                oracle(point, kind, scale(entry)).iter().zip(&seeds)
-                    .map(|(value, weight)| value * weight).sum()
+                oracle(point, kind, scale(entry))
+                    .iter()
+                    .zip(&seeds)
+                    .map(|(value, weight)| value * weight)
+                    .sum()
             };
             for operand in 0..3 {
                 let mut expected = vec![0.0; data[operand].len()];
@@ -304,8 +350,8 @@ fn weighted_attention_hessian_matches_scalar_finite_differences() {
                     pm[operand][coordinate] -= step;
                     mp[operand][coordinate] += step;
                     mm[operand][coordinate] -= step;
-                    *derivative = (loss(&pp) - loss(&pm) - loss(&mp) + loss(&mm))
-                        / (4.0 * step * step);
+                    *derivative =
+                        (loss(&pp) - loss(&pm) - loss(&mp) + loss(&mm)) / (4.0 * step * step);
                 }
                 close(&hessian[operand], &expected, 3e-6);
             }
@@ -327,12 +373,20 @@ fn exact_attention_jvp_matches_math_and_scalar_directional_derivatives() {
                 });
                 let data = inputs.map(|input| values(&s, input));
                 let directions = tangents(&data);
-                let (native, jvp) = s.tensor_functional_jvp(
-                    |s, inputs| attention(s, inputs, entry, kind), &inputs, &directions,
-                ).unwrap();
-                let (math, math_jvp) = s.tensor_functional_jvp(
-                    |s, inputs| math_attention(s, inputs, entry, kind), &inputs, &directions,
-                ).unwrap();
+                let (native, jvp) = s
+                    .tensor_functional_jvp(
+                        |s, inputs| attention(s, inputs, entry, kind),
+                        &inputs,
+                        &directions,
+                    )
+                    .unwrap();
+                let (math, math_jvp) = s
+                    .tensor_functional_jvp(
+                        |s, inputs| math_attention(s, inputs, entry, kind),
+                        &inputs,
+                        &directions,
+                    )
+                    .unwrap();
                 assert_eq!(s.tensor_dtype(native).unwrap(), dtype);
                 assert!(!s.tensor_requires_grad(native).unwrap());
                 close(&values(&s, native), &values(&s, math), tolerance);
@@ -340,8 +394,11 @@ fn exact_attention_jvp_matches_math_and_scalar_directional_derivatives() {
                 let step = 1e-5;
                 let plus = oracle(&shifted(&data, &directions, step), kind, scale(entry));
                 let minus = oracle(&shifted(&data, &directions, -step), kind, scale(entry));
-                let numerical: Vec<_> = plus.iter().zip(minus)
-                    .map(|(plus, minus)| (plus - minus) / (2.0 * step)).collect();
+                let numerical: Vec<_> = plus
+                    .iter()
+                    .zip(minus)
+                    .map(|(plus, minus)| (plus - minus) / (2.0 * step))
+                    .collect();
                 close(&jvp, &numerical, tolerance);
             }
         }
@@ -357,8 +414,11 @@ fn strided_tensor(
 ) -> TensorNodeId {
     let strides = vec![shape[1] * (shape[2] * 2 + 1) + 3, shape[2] * 2 + 1, 2];
     let offset = 1;
-    let len = offset + (shape[0] - 1) * strides[0]
-        + (shape[1] - 1) * strides[1] + (shape[2] - 1) * strides[2] + 1;
+    let len = offset
+        + (shape[0] - 1) * strides[0]
+        + (shape[1] - 1) * strides[1]
+        + (shape[2] - 1) * strides[2]
+        + 1;
     let mut backing = vec![123.0; len];
     for b in 0..shape[0] {
         for row in 0..shape[1] {
@@ -369,10 +429,12 @@ fn strided_tensor(
         }
     }
     let storage = DenseTensor::from_contiguous_values(backing, vec![len], Device::Cpu)
-        .unwrap().to_dtype(dtype).unwrap();
-    let meta = TensorMeta::from_shape_and_strides(
-        shape.to_vec(), strides, offset, dtype, Device::Cpu,
-    ).unwrap();
+        .unwrap()
+        .to_dtype(dtype)
+        .unwrap();
+    let meta =
+        TensorMeta::from_shape_and_strides(shape.to_vec(), strides, offset, dtype, Device::Cpu)
+            .unwrap();
     let tensor = DenseTensor::from_typed_storage(meta, storage.typed_storage().clone()).unwrap();
     s.tensor_variable_from_storage(tensor, grad)
 }
@@ -384,30 +446,25 @@ fn strided_attention_preserves_logical_values_and_higher_derivatives() {
         for entry in [Entry::Functional, Entry::Tensor] {
             let mut s = FrankenTorchSession::new(ExecutionMode::Strict);
             let data = fixture();
-            let inputs: [TensorNodeId; 3] = std::array::from_fn(|i| {
-                strided_tensor(&mut s, &data[i], SHAPES[i], dtype, true)
-            });
-            let dense: [TensorNodeId; 3] = std::array::from_fn(|i| {
-                tensor(&mut s, data[i].clone(), SHAPES[i], dtype, true)
-            });
+            let inputs: [TensorNodeId; 3] =
+                std::array::from_fn(|i| strided_tensor(&mut s, &data[i], SHAPES[i], dtype, true));
+            let dense: [TensorNodeId; 3] =
+                std::array::from_fn(|i| tensor(&mut s, data[i].clone(), SHAPES[i], dtype, true));
             let output = attention(&mut s, &inputs, entry, Mask::Causal).unwrap();
             let math = math_attention(&mut s, &dense, entry, Mask::Causal).unwrap();
             close(&values(&s, output), &values(&s, math), tolerance);
             let seeds = weights(12);
             let directions = tangents(&data);
-            let (first, second) = derivatives(
-                &mut s, output, &inputs, &seeds, &directions, tolerance,
-            );
-            let (expected_first, expected_second) = derivatives(
-                &mut s, math, &dense, &seeds, &directions, tolerance,
-            );
+            let (first, second) =
+                derivatives(&mut s, output, &inputs, &seeds, &directions, tolerance);
+            let (expected_first, expected_second) =
+                derivatives(&mut s, math, &dense, &seeds, &directions, tolerance);
             for i in 0..3 {
                 close(&first[i], &expected_first[i], tolerance);
                 close(&second[i], &expected_second[i], tolerance);
             }
-            let frozen: [TensorNodeId; 3] = std::array::from_fn(|i| {
-                strided_tensor(&mut s, &data[i], SHAPES[i], dtype, false)
-            });
+            let frozen: [TensorNodeId; 3] =
+                std::array::from_fn(|i| strided_tensor(&mut s, &data[i], SHAPES[i], dtype, false));
             let inference = attention(&mut s, &frozen, entry, Mask::Causal).unwrap();
             assert!(!s.tensor_requires_grad(inference).unwrap());
             close(&values(&s, inference), &values(&s, math), tolerance);
@@ -422,31 +479,29 @@ fn broadcast_attention_higher_derivatives_accumulate_into_original_batches() {
         let mut s = FrankenTorchSession::new(ExecutionMode::Strict);
         let shapes = [vec![2, 1, 2, 2], vec![1, 3, 3, 2], vec![2, 3, 3, 3]];
         let data: [Vec<f64>; 3] = std::array::from_fn(|operand| {
-            (0..shapes[operand].iter().product()).map(|i| {
-                ((i * 7 + operand * 3) % 17) as f64 / 8.0 - 1.0
-            }).collect()
+            (0..shapes[operand].iter().product())
+                .map(|i| ((i * 7 + operand * 3) % 17) as f64 / 8.0 - 1.0)
+                .collect()
         });
-        let inputs: [TensorNodeId; 3] = std::array::from_fn(|i| {
-            tensor(&mut s, data[i].clone(), &shapes[i], dtype, true)
-        });
+        let inputs: [TensorNodeId; 3] =
+            std::array::from_fn(|i| tensor(&mut s, data[i].clone(), &shapes[i], dtype, true));
         let output = attention(&mut s, &inputs, Entry::Tensor, Mask::Causal).unwrap();
         assert_eq!(s.tensor_shape(output).unwrap(), [2, 3, 2, 3]);
         let expanded_shapes = [vec![2, 3, 2, 2], vec![2, 3, 3, 2], vec![2, 3, 3, 3]];
         let flat_shapes = [vec![6, 2, 2], vec![6, 3, 2], vec![6, 3, 3]];
         let expanded: [TensorNodeId; 3] = std::array::from_fn(|i| {
-            let expanded = s.tensor_broadcast_to(inputs[i], expanded_shapes[i].clone()).unwrap();
+            let expanded = s
+                .tensor_broadcast_to(inputs[i], expanded_shapes[i].clone())
+                .unwrap();
             s.tensor_reshape(expanded, flat_shapes[i].clone()).unwrap()
         });
         let math = math_attention(&mut s, &expanded, Entry::Tensor, Mask::Causal).unwrap();
         close(&values(&s, output), &values(&s, math), tolerance);
         let seeds = weights(36);
         let directions = tangents(&data);
-        let (first, second) = derivatives(
-            &mut s, output, &inputs, &seeds, &directions, tolerance,
-        );
-        let (expected_first, expected_second) = derivatives(
-            &mut s, math, &inputs, &seeds, &directions, tolerance,
-        );
+        let (first, second) = derivatives(&mut s, output, &inputs, &seeds, &directions, tolerance);
+        let (expected_first, expected_second) =
+            derivatives(&mut s, math, &inputs, &seeds, &directions, tolerance);
         for i in 0..3 {
             close(&first[i], &expected_first[i], tolerance);
             close(&second[i], &expected_second[i], tolerance);
@@ -460,14 +515,22 @@ fn native_attention_preserves_saved_operand_version_checks_in_both_backwards() {
         for create_graph in [false, true] {
             let mut s = FrankenTorchSession::new(ExecutionMode::Strict);
             let data = fixture();
-            let inputs: [TensorNodeId; 3] = std::array::from_fn(|i| {
-                tensor(&mut s, data[i].clone(), SHAPES[i], dtype, i != 1)
-            });
+            let inputs: [TensorNodeId; 3] =
+                std::array::from_fn(|i| tensor(&mut s, data[i].clone(), SHAPES[i], dtype, i != 1));
             let output = attention(&mut s, &inputs, Entry::Tensor, Mask::None).unwrap();
-            s.tensor_update_param_values(inputs[1], vec![0.5; data[1].len()]).unwrap();
-            assert!(s.tensor_autograd_grad(
-                &[output], &[inputs[0]], Some(&[weights(12)]), true, create_graph,
-            ).is_err(), "mutated frozen keys must be detected with create_graph={create_graph}");
+            s.tensor_update_param_values(inputs[1], vec![0.5; data[1].len()])
+                .unwrap();
+            assert!(
+                s.tensor_autograd_grad(
+                    &[output],
+                    &[inputs[0]],
+                    Some(&[weights(12)]),
+                    true,
+                    create_graph,
+                )
+                .is_err(),
+                "mutated frozen keys must be detected with create_graph={create_graph}"
+            );
         }
     }
 }

@@ -45,7 +45,11 @@ fn lazy(dimensions: usize, outputs: usize) -> Box<dyn Module> {
         1 => Box::new(LazyConv1d::new(outputs, 1, 1, 0, true)),
         2 => Box::new(LazyConv2d::new(outputs, (1, 1), (1, 1), (0, 0), true)),
         3 => Box::new(LazyConv3d::new(
-            outputs, (1, 1, 1), (1, 1, 1), (0, 0, 0), true,
+            outputs,
+            (1, 1, 1),
+            (1, 1, 1),
+            (0, 0, 0),
+            true,
         )),
         _ => unreachable!(),
     }
@@ -60,18 +64,31 @@ fn eager(
     match dimensions {
         0 => Box::new(Linear::new_with_dtype(session, inputs, outputs, true, DType::F32).unwrap()),
         1 => Box::new(
-            Conv1d::new_with_dtype(session, inputs, outputs, 1, 1, 0, true, DType::F32)
-                .unwrap(),
+            Conv1d::new_with_dtype(session, inputs, outputs, 1, 1, 0, true, DType::F32).unwrap(),
         ),
         2 => Box::new(
             Conv2d::new_with_dtype(
-                session, inputs, outputs, (1, 1), (1, 1), (0, 0), true, DType::F32,
+                session,
+                inputs,
+                outputs,
+                (1, 1),
+                (1, 1),
+                (0, 0),
+                true,
+                DType::F32,
             )
             .unwrap(),
         ),
         3 => Box::new(
             Conv3d::new_with_dtype(
-                session, inputs, outputs, (1, 1, 1), (1, 1, 1), (0, 0, 0), true, DType::F32,
+                session,
+                inputs,
+                outputs,
+                (1, 1, 1),
+                (1, 1, 1),
+                (0, 0, 0),
+                true,
+                DType::F32,
             )
             .unwrap(),
         ),
@@ -164,7 +181,11 @@ fn two_lazy_layers_keep_f32_parameters_and_match_weighted_scalar_gradients_under
                         }
                     }
                     let meta = TensorMeta::from_shape_and_strides(
-                        shape.clone(), vec![7, 2], 1, DType::F32, Device::Cpu,
+                        shape.clone(),
+                        vec![7, 2],
+                        1,
+                        DType::F32,
+                        Device::Cpu,
                     )
                     .unwrap();
                     let storage = DenseTensor::from_storage_f32(meta, physical).unwrap();
@@ -210,7 +231,10 @@ fn two_lazy_layers_keep_f32_parameters_and_match_weighted_scalar_gradients_under
                 }
                 let next = session.rand(vec![8], false).unwrap();
                 let reference_next = reference_session.rand(vec![8], false).unwrap();
-                assert_eq!(values(&session, next), values(&reference_session, reference_next));
+                assert_eq!(
+                    values(&session, next),
+                    values(&reference_session, reference_next)
+                );
 
                 for (&parameter, data) in parameters.iter().zip([
                     FIRST_WEIGHT.to_vec(),
@@ -235,7 +259,10 @@ fn two_lazy_layers_keep_f32_parameters_and_match_weighted_scalar_gradients_under
                 assert_close(&values(&session, output), &expected[0]);
                 let loss = weighted_loss(&mut session, output, &seed);
                 let report = session.tensor_backward(loss).unwrap();
-                assert_close(session.tensor_gradient(&report, input).unwrap(), &expected[1]);
+                assert_close(
+                    session.tensor_gradient(&report, input).unwrap(),
+                    &expected[1],
+                );
                 for (index, &parameter) in parameters.iter().enumerate() {
                     assert_close(
                         session.tensor_gradient(&report, parameter).unwrap(),
@@ -246,7 +273,11 @@ fn two_lazy_layers_keep_f32_parameters_and_match_weighted_scalar_gradients_under
                 assert_eq!(model.parameters(), parameters);
                 let state = model.state_dict(&session).unwrap();
                 assert_eq!(state.len(), 4);
-                assert!(state.values().all(|parameter| parameter.meta().dtype() == DType::F32));
+                assert!(
+                    state
+                        .values()
+                        .all(|parameter| parameter.meta().dtype() == DType::F32)
+                );
             }
         }
     }
@@ -264,10 +295,16 @@ fn lazy_amp_preflight_preserves_state_rng_and_explicit_f64_boundaries() {
                     shape.extend(std::iter::repeat_n(2, dimensions));
                     let count = shape.iter().product::<usize>();
                     let input = tensor(
-                        &mut session, vec![0.25; count], shape.clone(), input_dtype, true,
+                        &mut session,
+                        vec![0.25; count],
+                        shape.clone(),
+                        input_dtype,
+                        true,
                     );
                     let foreign = DenseTensor::from_contiguous_values(
-                        vec![0.25; count], shape.clone(), Device::Metal,
+                        vec![0.25; count],
+                        shape.clone(),
+                        Device::Metal,
                     )
                     .unwrap()
                     .to_dtype(input_dtype)
@@ -294,10 +331,12 @@ fn lazy_amp_preflight_preserves_state_rng_and_explicit_f64_boundaries() {
                     assert_eq!(session.tensor_dtype(output).unwrap(), amp_dtype);
                     assert_eq!(session.tensor_dtype(input).unwrap(), input_dtype);
                     let parameters = model.parameters();
-                    assert!(parameters.iter().all(|&p| session.tensor_dtype(p).unwrap() == DType::F32));
-                    let double = tensor(
-                        &mut session, vec![0.25; count], shape, DType::F64, true,
+                    assert!(
+                        parameters
+                            .iter()
+                            .all(|&p| session.tensor_dtype(p).unwrap() == DType::F32)
                     );
+                    let double = tensor(&mut session, vec![0.25; count], shape, DType::F64, true);
                     let nodes = session.autograd_graph_node_count();
                     assert!(
                         session
@@ -323,7 +362,11 @@ fn lazy_amp_preflight_preserves_state_rng_and_explicit_f64_boundaries() {
                     );
                     assert_eq!(session.autograd_graph_node_count(), nodes);
                     assert_eq!(double_model.parameters(), parameters);
-                    assert!(parameters.iter().all(|&p| session.tensor_dtype(p).unwrap() == DType::F64));
+                    assert!(
+                        parameters
+                            .iter()
+                            .all(|&p| session.tensor_dtype(p).unwrap() == DType::F64)
+                    );
                     let next = session.rand(vec![4], false).unwrap();
                     let expected_next = untouched.rand(vec![4], false).unwrap();
                     assert_eq!(values(&session, next), values(&untouched, expected_next));
@@ -336,10 +379,7 @@ fn lazy_amp_preflight_preserves_state_rng_and_explicit_f64_boundaries() {
 fn adaptive_parameters() -> [Vec<f64>; 6] {
     [
         vec![
-            0.5, -0.5, 0.0, 0.0,
-            0.0, 0.5, -0.5, 0.0,
-            0.0, 0.0, 0.5, -0.5,
-            -0.5, 0.0, 0.0, 0.5,
+            0.5, -0.5, 0.0, 0.0, 0.0, 0.5, -0.5, 0.0, 0.0, 0.0, 0.5, -0.5, -0.5, 0.0, 0.0, 0.5,
         ],
         vec![0.0; 4],
         vec![0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0],
@@ -357,7 +397,13 @@ fn adaptive_reference_gradients(seed: &[f64; 4]) -> Vec<Vec<f64>> {
     for (row, (&label, &weight)) in labels.iter().zip(seed).enumerate() {
         // Objective is weighted selected log-probability + one quarter loss.
         let coefficient = weight - 0.25 / 4.0;
-        let route = if label < 2 { label } else if label < 4 { 2 } else { 3 };
+        let route = if label < 2 {
+            label
+        } else if label < 4 {
+            2
+        } else {
+            3
+        };
         for head_class in 0..4 {
             let selected = if head_class == route { 1.0 } else { 0.0 };
             let gradient = coefficient * (selected - 0.25);
@@ -389,8 +435,7 @@ fn adaptive_reference_gradients(seed: &[f64; 4]) -> Vec<Vec<f64>> {
         for (unit, &gradient) in hidden_gradient.iter().enumerate() {
             for feature in 0..4 {
                 gradients[first + 1][unit * 4 + feature] += gradient;
-                gradients[0][row * 4 + feature] +=
-                    gradient * parameters[first][unit * 4 + feature];
+                gradients[0][row * 4 + feature] += gradient * parameters[first][unit * 4 + feature];
             }
         }
     }
@@ -405,7 +450,13 @@ fn adaptive_softmax_consumes_amp_activations_with_f32_probabilities_and_master_g
             let model = session
                 .with_no_grad(|s| {
                     AdaptiveLogSoftmaxWithLoss::new_with_dtype(
-                        s, 4, 7, &[2, 4], 2.0, true, DType::F32,
+                        s,
+                        4,
+                        7,
+                        &[2, 4],
+                        2.0,
+                        true,
+                        DType::F32,
                     )
                 })
                 .unwrap();
@@ -416,21 +467,21 @@ fn adaptive_softmax_consumes_amp_activations_with_f32_probabilities_and_master_g
                 assert!(session.tensor_requires_grad(parameter).unwrap());
                 session.tensor_update_param_values(parameter, data).unwrap();
             }
-            let original = tensor(
-                &mut session, vec![1.0; 16], vec![4, 4], DType::F32, true,
-            );
+            let original = tensor(&mut session, vec![1.0; 16], vec![4, 4], DType::F32, true);
             let input = session.tensor_to_dtype(original, amp_dtype).unwrap();
             let targets = tensor(
-                &mut session, vec![0.0, 3.0, 4.0, 6.0], vec![4], DType::F64, false,
+                &mut session,
+                vec![0.0, 3.0, 4.0, 6.0],
+                vec![4],
+                DType::F64,
+                false,
             );
             let expected_output = [-4.0_f64.ln(), -8.0_f64.ln(), -12.0_f64.ln(), -12.0_f64.ln()];
             let expected_loss = -expected_output.iter().sum::<f64>() / 4.0;
             // Every head/tail logit is zero. Shortlist classes have probability
             // 1/4, the first tail's classes 1/8, and the second tail's 1/12.
             let (inference, inference_loss) = session
-                .with_no_grad(|s| {
-                    s.with_autocast(amp_dtype, |s| model.forward(s, input, targets))
-                })
+                .with_no_grad(|s| s.with_autocast(amp_dtype, |s| model.forward(s, input, targets)))
                 .unwrap();
             for node in [inference, inference_loss] {
                 assert_eq!(session.tensor_dtype(node).unwrap(), DType::F32);
@@ -451,8 +502,13 @@ fn adaptive_softmax_consumes_amp_activations_with_f32_probabilities_and_master_g
                 .unwrap();
             assert_eq!(session.tensor_dtype(log_prob).unwrap(), DType::F32);
             let expected_row = [
-                -4.0_f64.ln(), -4.0_f64.ln(), -8.0_f64.ln(), -8.0_f64.ln(),
-                -12.0_f64.ln(), -12.0_f64.ln(), -12.0_f64.ln(),
+                -4.0_f64.ln(),
+                -4.0_f64.ln(),
+                -8.0_f64.ln(),
+                -8.0_f64.ln(),
+                -12.0_f64.ln(),
+                -12.0_f64.ln(),
+                -12.0_f64.ln(),
             ];
             for row in values(&session, log_prob).chunks_exact(7) {
                 assert_close(row, &expected_row);
@@ -469,8 +525,14 @@ fn adaptive_softmax_consumes_amp_activations_with_f32_probabilities_and_master_g
             let objective = session.tensor_add(selected, loss_term).unwrap();
             let report = session.tensor_backward(objective).unwrap();
             let expected = adaptive_reference_gradients(&seed);
-            assert_close(session.tensor_gradient(&report, input).unwrap(), &expected[0]);
-            assert_close(session.tensor_gradient(&report, original).unwrap(), &expected[0]);
+            assert_close(
+                session.tensor_gradient(&report, input).unwrap(),
+                &expected[0],
+            );
+            assert_close(
+                session.tensor_gradient(&report, original).unwrap(),
+                &expected[0],
+            );
             for (index, &parameter) in parameters.iter().enumerate() {
                 assert_eq!(session.tensor_dtype(parameter).unwrap(), DType::F32);
                 assert_close(
@@ -482,11 +544,13 @@ fn adaptive_softmax_consumes_amp_activations_with_f32_probabilities_and_master_g
             assert_eq!(session.tensor_dtype(input).unwrap(), amp_dtype);
             assert_eq!(session.tensor_dtype(original).unwrap(), DType::F32);
 
-            let double = tensor(
-                &mut session, vec![1.0; 16], vec![4, 4], DType::F64, true,
-            );
+            let double = tensor(&mut session, vec![1.0; 16], vec![4, 4], DType::F64, true);
             let invalid_targets = tensor(
-                &mut session, vec![0.0, 3.0, 4.0, 7.0], vec![4], DType::F64, false,
+                &mut session,
+                vec![0.0, 3.0, 4.0, 7.0],
+                vec![4],
+                DType::F64,
+                false,
             );
             let nodes = session.autograd_graph_node_count();
             assert!(model.forward(&mut session, input, targets).is_err());

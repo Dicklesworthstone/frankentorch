@@ -88,15 +88,25 @@ fn assert_permutation(
     indices: &[usize],
 ) {
     assert_eq!(session.tensor_shape(output).unwrap(), shape);
-    assert_eq!(session.tensor_dtype(output).unwrap(), session.tensor_dtype(input).unwrap());
-    assert_eq!(session.tensor_device(output).unwrap(), session.tensor_device(input).unwrap());
+    assert_eq!(
+        session.tensor_dtype(output).unwrap(),
+        session.tensor_dtype(input).unwrap()
+    );
+    assert_eq!(
+        session.tensor_device(output).unwrap(),
+        session.tensor_device(input).unwrap()
+    );
     let requires_grad = session.tensor_requires_grad(input).unwrap();
     assert_eq!(session.tensor_requires_grad(output).unwrap(), requires_grad);
     let source = values(session, input);
     let actual = values(session, output);
     assert_eq!(actual.len(), indices.len());
     for (i, &source_index) in indices.iter().enumerate() {
-        assert_eq!(actual[i].to_bits(), source[source_index].to_bits(), "output {i}");
+        assert_eq!(
+            actual[i].to_bits(),
+            source[source_index].to_bits(),
+            "output {i}"
+        );
     }
     if requires_grad {
         let weights: Vec<f64> = (0..indices.len()).map(|i| (i % 11) as f64 - 4.0).collect();
@@ -126,7 +136,10 @@ fn patches_preserve_coordinate_order_and_weighted_image_gradients() {
                 );
                 let output = session.patch_embed(input, 2).unwrap();
                 assert_permutation(
-                    &mut session, input, output, &[2, 6, 12],
+                    &mut session,
+                    input,
+                    output,
+                    &[2, 6, 12],
                     &patch_indices(2, 3, 4, 6, 2),
                 );
             }
@@ -150,9 +163,17 @@ fn windows_and_reverse_each_preserve_order_and_weighted_gradients() {
                     true,
                 );
                 let (output, expected_shape, indices) = if reverse {
-                    (session.window_reverse(input, 2, 4, 6).unwrap(), [2, 4, 6, 3], inverse(&indices))
+                    (
+                        session.window_reverse(input, 2, 4, 6).unwrap(),
+                        [2, 4, 6, 3],
+                        inverse(&indices),
+                    )
                 } else {
-                    (session.window_partition(input, 2).unwrap(), [12, 2, 2, 3], indices)
+                    (
+                        session.window_partition(input, 2).unwrap(),
+                        [12, 2, 2, 3],
+                        indices,
+                    )
                 };
                 assert_permutation(&mut session, input, output, &expected_shape, &indices);
             }
@@ -174,27 +195,58 @@ fn rearrangements_preserve_cubic_second_and_third_derivatives() {
                 };
                 let input = tensor(&mut session, source.clone(), &shape, dtype, true);
                 let (output, indices) = match operation {
-                    0 => (session.patch_embed(input, 2).unwrap(), patch_indices(1, 1, 4, 4, 2)),
-                    1 => (session.window_partition(input, 2).unwrap(), window_indices(1, 4, 4, 1, 2)),
-                    _ => (session.window_reverse(input, 2, 4, 4).unwrap(), inverse(&window_indices(1, 4, 4, 1, 2))),
+                    0 => (
+                        session.patch_embed(input, 2).unwrap(),
+                        patch_indices(1, 1, 4, 4, 2),
+                    ),
+                    1 => (
+                        session.window_partition(input, 2).unwrap(),
+                        window_indices(1, 4, 4, 1, 2),
+                    ),
+                    _ => (
+                        session.window_reverse(input, 2, 4, 4).unwrap(),
+                        inverse(&window_indices(1, 4, 4, 1, 2)),
+                    ),
                 };
                 let output = session.tensor_to_dtype(output, DType::F64).unwrap();
                 let output_shape = session.tensor_shape(output).unwrap().to_vec();
                 let weights: Vec<f64> = (0..16).map(|i| (i % 5) as f64 - 2.0).collect();
-                let weight_node = tensor(&mut session, weights.clone(), &output_shape, DType::F64, false);
+                let weight_node = tensor(
+                    &mut session,
+                    weights.clone(),
+                    &output_shape,
+                    DType::F64,
+                    false,
+                );
                 let cube = session.tensor_pow(output, 3.0).unwrap();
                 let weighted = session.tensor_mul(cube, weight_node).unwrap();
                 let loss = session.tensor_sum(weighted).unwrap();
                 let first = session
                     .tensor_autograd_grad_report(&[loss], &[input], None, true, true)
                     .unwrap();
-                let first_node = first.gradient_node(input).expect("differentiable first derivative");
+                let first_node = first
+                    .gradient_node(input)
+                    .expect("differentiable first derivative");
                 let second = session
-                    .tensor_autograd_grad_report(&[first_node], &[input], Some(&[vec![1.0; 16]]), true, true)
+                    .tensor_autograd_grad_report(
+                        &[first_node],
+                        &[input],
+                        Some(&[vec![1.0; 16]]),
+                        true,
+                        true,
+                    )
                     .unwrap();
-                let second_node = second.gradient_node(input).expect("differentiable second derivative");
+                let second_node = second
+                    .gradient_node(input)
+                    .expect("differentiable second derivative");
                 let third = session
-                    .tensor_autograd_grad_report(&[second_node], &[input], Some(&[vec![1.0; 16]]), false, false)
+                    .tensor_autograd_grad_report(
+                        &[second_node],
+                        &[input],
+                        Some(&[vec![1.0; 16]]),
+                        false,
+                        false,
+                    )
                     .unwrap();
                 let mut expected_first = vec![0.0; 16];
                 let mut expected_second = vec![0.0; 16];
@@ -228,15 +280,33 @@ fn rearrangements_read_strided_offset_storage_and_keep_its_gradient() {
                 let backing = DenseTensor::from_storage(
                     TensorMeta::from_shape(vec![100], DType::F64, Device::Cpu),
                     (0..100).map(|i| i as f64 - 20.0).collect(),
-                ).unwrap().to_dtype(dtype).unwrap();
-                let meta = TensorMeta::from_shape_and_strides(shape, strides, 3, dtype, Device::Cpu).unwrap();
+                )
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+                let meta =
+                    TensorMeta::from_shape_and_strides(shape, strides, 3, dtype, Device::Cpu)
+                        .unwrap();
                 assert!(!meta.is_contiguous());
-                let storage = DenseTensor::from_typed_storage(meta, backing.typed_storage().clone()).unwrap();
+                let storage =
+                    DenseTensor::from_typed_storage(meta, backing.typed_storage().clone()).unwrap();
                 let input = session.tensor_variable_from_storage(storage, true);
                 let (output, shape, indices) = match operation {
-                    0 => (session.patch_embed(input, 2).unwrap(), vec![1, 4, 8], patch_indices(1, 2, 4, 4, 2)),
-                    1 => (session.window_partition(input, 2).unwrap(), vec![4, 2, 2, 2], window_indices(1, 4, 4, 2, 2)),
-                    _ => (session.window_reverse(input, 2, 4, 4).unwrap(), vec![1, 4, 4, 2], inverse(&window_indices(1, 4, 4, 2, 2))),
+                    0 => (
+                        session.patch_embed(input, 2).unwrap(),
+                        vec![1, 4, 8],
+                        patch_indices(1, 2, 4, 4, 2),
+                    ),
+                    1 => (
+                        session.window_partition(input, 2).unwrap(),
+                        vec![4, 2, 2, 2],
+                        window_indices(1, 4, 4, 2, 2),
+                    ),
+                    _ => (
+                        session.window_reverse(input, 2, 4, 4).unwrap(),
+                        vec![1, 4, 4, 2],
+                        inverse(&window_indices(1, 4, 4, 2, 2)),
+                    ),
                 };
                 assert_permutation(&mut session, input, output, &shape, &indices);
             }
@@ -249,17 +319,41 @@ fn rearrangements_preserve_nonfinite_bits_and_device_metadata() {
     for dtype in DTYPES {
         for operation in 0..3 {
             let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
-            let source = vec![f64::NAN, -0.0, f64::INFINITY, f64::NEG_INFINITY, 1.0, -1.0, 0.0, 2.0];
+            let source = vec![
+                f64::NAN,
+                -0.0,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                1.0,
+                -1.0,
+                0.0,
+                2.0,
+            ];
             let shape = vec![1, 2, 2, 2];
             let storage = DenseTensor::from_storage(
                 TensorMeta::from_shape(shape, DType::F64, Device::Metal),
                 source,
-            ).unwrap().to_dtype(dtype).unwrap();
+            )
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap();
             let input = session.tensor_variable_from_storage(storage, false);
             let (output, shape, indices) = match operation {
-                0 => (session.patch_embed(input, 2).unwrap(), vec![1, 1, 8], patch_indices(1, 2, 2, 2, 2)),
-                1 => (session.window_partition(input, 2).unwrap(), vec![1, 2, 2, 2], window_indices(1, 2, 2, 2, 2)),
-                _ => (session.window_reverse(input, 2, 2, 2).unwrap(), vec![1, 2, 2, 2], inverse(&window_indices(1, 2, 2, 2, 2))),
+                0 => (
+                    session.patch_embed(input, 2).unwrap(),
+                    vec![1, 1, 8],
+                    patch_indices(1, 2, 2, 2, 2),
+                ),
+                1 => (
+                    session.window_partition(input, 2).unwrap(),
+                    vec![1, 2, 2, 2],
+                    window_indices(1, 2, 2, 2, 2),
+                ),
+                _ => (
+                    session.window_reverse(input, 2, 2, 2).unwrap(),
+                    vec![1, 2, 2, 2],
+                    inverse(&window_indices(1, 2, 2, 2, 2)),
+                ),
             };
             assert_permutation(&mut session, input, output, &shape, &indices);
         }
@@ -356,7 +450,9 @@ fn invalid_rearrangements_fail_before_graph_mutation() {
     fails_without_nodes(&mut session, |s| s.window_reverse(incomplete, 2, 4, 4));
     fails_without_nodes(&mut session, |s| s.patch_embed(empty, usize::MAX));
     fails_without_nodes(&mut session, |s| s.window_partition(empty, usize::MAX));
-    fails_without_nodes(&mut session, |s| s.window_reverse(empty_windows, 1, usize::MAX, usize::MAX));
+    fails_without_nodes(&mut session, |s| {
+        s.window_reverse(empty_windows, 1, usize::MAX, usize::MAX)
+    });
     let missing = TensorNodeId(usize::MAX);
     fails_without_nodes(&mut session, |s| s.patch_embed(missing, 2));
     fails_without_nodes(&mut session, |s| s.window_partition(missing, 2));

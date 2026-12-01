@@ -4418,8 +4418,8 @@ mod tests {
                     assert_eq!(
                         ops,
                         [
-                            "Div", "Erf", "Add", "Mul", "Mul", "MatMul", "Div", "Erf", "Add", "Mul",
-                            "Mul"
+                            "Div", "Erf", "Add", "Mul", "Mul", "MatMul", "Div", "Erf", "Add",
+                            "Mul", "Mul"
                         ]
                     );
                     let sqrt_two = if is_f32 {
@@ -6765,8 +6765,8 @@ mod tests {
             ],
         )
         .unwrap();
-        let empty = DenseTensor::from_contiguous_values_complex64(vec![], vec![2, 0], Device::Cpu)
-            .unwrap();
+        let empty =
+            DenseTensor::from_contiguous_values_complex64(vec![], vec![2, 0], Device::Cpu).unwrap();
         let state = BTreeMap::from([("phase".to_string(), view), ("empty".to_string(), empty)]);
         let path = test_temp_path("ft_complex64.safetensors");
         super::save_safetensors(&state, &path, None).unwrap();

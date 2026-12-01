@@ -16431,7 +16431,9 @@ impl FrankenTorchSession {
     /// Pairwise distance between two tensors.
     ///
     /// Equivalent to `torch.nn.functional.pairwise_distance(x1, x2, p, eps)`.
-    /// Computes ||x1 - x2||_p along the last dimension.
+    /// Computes `norm(x1 - x2 + eps, p)` along the last broadcast dimension.
+    /// A pair of vectors (or scalars) produces a scalar; leading dimensions
+    /// remain independent batch dimensions.
     pub fn tensor_pairwise_distance(
         &mut self,
         x1: TensorNodeId,
@@ -16439,18 +16441,13 @@ impl FrankenTorchSession {
         p: f64,
         eps: f64,
     ) -> Result<TensorNodeId, AutogradError> {
+        let broadcast_shape = self.validate_pairwise_distance_inputs(x1, x2, p)?;
+        let x1 = self.maybe_autocast_fp32(x1)?;
+        let x2 = self.maybe_autocast_fp32(x2)?;
         let shape1 = self.tensor_shape(x1)?;
         let shape2 = self.tensor_shape(x2)?;
-        if shape1 != shape2 {
-            return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Kernel(
-                ft_kernel_cpu::KernelError::ShapeMismatch {
-                    lhs: shape1,
-                    rhs: shape2,
-                },
-            )));
-        }
         let ndim = shape1.len();
-        let last_dim = if ndim > 0 { ndim - 1 } else { 0 };
+        let last_dim = ndim.saturating_sub(1);
 
         // torch.nn.functional.pairwise_distance computes norm(x1 - x2 + eps, p, dim=-1):
         // the eps is added INSIDE the difference, BEFORE the p-norm (matching the ft-nn
@@ -16460,19 +16457,20 @@ impl FrankenTorchSession {
         // returned F64 — wrong dtype, torch->f32). No-grad fused fast path: one parallel
         // pass per reduced row computing (sum |x1-x2+eps|^p)^(1/p) directly in the input
         // dtype. Grad / non-contiguous / mixed-dtype fall through. frankentorch-pwdist-fused.
-        if ndim > 0
+        if shape1 == shape2
+            && ndim > 0
             && shape1[last_dim] > 0
-            && !self.tensor_requires_grad(x1)?
-            && !self.tensor_requires_grad(x2)?
+            && p.is_finite()
+            && p > 0.0
+            && self.tensor_device(x1)? == Device::Cpu
+            && (!self.is_grad_enabled()
+                || (!self.tensor_requires_grad(x1)? && !self.tensor_requires_grad(x2)?))
         {
             let dim_size = shape1[last_dim];
             let outer: usize = shape1[..last_dim].iter().product();
             let p2 = p == 2.0;
             let dt = self.tensor_dtype(x1)?;
-            let mut out_shape: Vec<usize> = shape1[..last_dim].to_vec();
-            if out_shape.is_empty() {
-                out_shape.push(1);
-            }
+            let out_shape = shape1[..last_dim].to_vec();
             if dt == DType::F32 && self.tensor_dtype(x2)? == DType::F32 {
                 #[allow(clippy::cast_possible_truncation)]
                 let epsf = eps as f32;
@@ -16545,7 +16543,48 @@ impl FrankenTorchSession {
             let eps_t = self.full_like(diff, eps, false)?;
             self.tensor_add(diff, eps_t)?
         };
-        self.tensor_norm_dim(shifted, p, last_dim)
+        let shifted = if broadcast_shape.is_empty() {
+            self.tensor_reshape(shifted, vec![1])?
+        } else {
+            shifted
+        };
+        let result = self.tensor_norm_dim(shifted, p, broadcast_shape.len().saturating_sub(1))?;
+        if broadcast_shape.len() <= 1 {
+            self.tensor_reshape(result, vec![])
+        } else {
+            Ok(result)
+        }
+    }
+
+    /// Check all metadata before any casts, broadcasts, or arithmetic append
+    /// nodes. Shared with triplet loss so a bad negative cannot leave behind
+    /// the graph for an otherwise valid positive distance.
+    fn validate_pairwise_distance_inputs(
+        &self,
+        x1: TensorNodeId,
+        x2: TensorNodeId,
+        p: f64,
+    ) -> Result<Vec<usize>, AutogradError> {
+        let x1 = self.tensor_tape.tensor_meta(x1)?;
+        let x2 = self.tensor_tape.tensor_meta(x2)?;
+        if !x1.dtype().is_floating_point() || !x2.dtype().is_floating_point() {
+            return Err(Self::incompatible_tensor_args(
+                "pairwise_distance: inputs must have real floating-point dtypes",
+            ));
+        }
+        if x1.device() != x2.device() {
+            return Err(Self::incompatible_tensor_args(
+                "pairwise_distance: inputs must be on the same device",
+            ));
+        }
+        let shape = Self::broadcast_shape(x1.shape(), x2.shape())?;
+        Self::checked_shape_numel(&shape, "pairwise_distance: broadcast size overflow")?;
+        if shape.last() == Some(&0) && (p < 0.0 || p == f64::INFINITY) {
+            return Err(Self::incompatible_tensor_args(
+                "pairwise_distance: this order has no identity for an empty reduction",
+            ));
+        }
+        Ok(shape)
     }
 
     /// Normalize a tensor along a dimension using Lp norm.
@@ -19365,11 +19404,9 @@ impl FrankenTorchSession {
     }
 
     /// `torch.nn.functional.triplet_margin_loss` with the distance-`swap` option.
-    /// loss = relu(d(a,p) − d_neg + margin), where the p-norm distances are taken
-    /// along the last dim. When `swap` is true the negative distance uses the
-    /// closer of anchor-negative and positive-negative,
-    /// `d_neg = min(d(a, n), d(p, n))` (the "anchor swap" of Wang et al. 2014),
-    /// which `tensor_triplet_margin_loss` leaves false.
+    /// Computes clamp_min(margin + d(a, p) - d_neg, 0) for each embedding.
+    /// With swap, d_neg = min(d(a, n), d(p, n)). Coordinate differences
+    /// include PyTorch's default epsilon of 1e-6 before taking the norm.
     pub fn tensor_triplet_margin_loss_swap(
         &mut self,
         anchor: TensorNodeId,
@@ -19380,39 +19417,88 @@ impl FrankenTorchSession {
         swap: bool,
         reduction: &str,
     ) -> Result<TensorNodeId, AutogradError> {
-        // No-grad fused fast path (f32 + f64). The composed path below routes each
-        // distance through tensor_norm_dim (libm `powf` even for p=2) plus 2x
-        // `self.full(...)` (always F64 -> f32 input returned F64, a dtype bug;
-        // torch->f32) plus several full-size allocs. For a contiguous same-shape triplet
-        // reducing over the LAST dim with grad off, compute relu(d_pos - d_neg + margin)
-        // per row in one parallel pass (eps=0, matching the existing norm + the
-        // eps-tolerant ft-nn golden). Grad / non-contiguous / mixed-dtype / other
-        // reductions fall through. frankentorch-triplet-fused.
+        self.tensor_triplet_margin_loss_with_eps(
+            anchor, positive, negative, margin, p, 1e-6, swap, reduction,
+        )
+    }
+
+    /// Triplet loss with explicit coordinate epsilon, distance swap and reduction.
+    ///
+    /// Matches PyTorch's aten/src/ATen/native/Loss.cpp: independent pairwise
+    /// distances, optional minimum, then an inclusive lower clamp. Equal-rank
+    /// inputs may broadcast. The clamp's derivative is one at exactly zero.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tensor_triplet_margin_loss_with_eps(
+        &mut self,
+        anchor: TensorNodeId,
+        positive: TensorNodeId,
+        negative: TensorNodeId,
+        margin: f64,
+        p: f64,
+        eps: f64,
+        swap: bool,
+        reduction: &str,
+    ) -> Result<TensorNodeId, AutogradError> {
+        if !matches!(reduction, "none" | "mean" | "sum") {
+            return Err(Self::incompatible_tensor_args(
+                "triplet_margin_loss: reduction must be 'none', 'mean', or 'sum'",
+            ));
+        }
+        if margin <= 0.0 {
+            return Err(Self::incompatible_tensor_args(
+                "triplet_margin_loss: margin must be greater than zero",
+            ));
+        }
+        let a_shape = self.tensor_shape(anchor)?;
+        let p_shape = self.tensor_shape(positive)?;
+        let n_shape = self.tensor_shape(negative)?;
+        if a_shape.len() != p_shape.len() || a_shape.len() != n_shape.len() {
+            return Err(Self::incompatible_tensor_args(
+                "triplet_margin_loss: all inputs must have the same number of dimensions",
+            ));
+        }
+        let mut pos_shape = self.validate_pairwise_distance_inputs(anchor, positive, p)?;
+        let mut neg_shape = self.validate_pairwise_distance_inputs(anchor, negative, p)?;
+        pos_shape.pop();
+        neg_shape.pop();
+        if swap {
+            let mut swap_shape = self.validate_pairwise_distance_inputs(positive, negative, p)?;
+            swap_shape.pop();
+            neg_shape = Self::broadcast_shape(&neg_shape, &swap_shape)?;
+        }
+        let loss_shape = Self::broadcast_shape(&pos_shape, &neg_shape)?;
+        Self::checked_shape_numel(&loss_shape, "triplet_margin_loss: output size overflow")?;
+        let anchor = self.maybe_autocast_fp32(anchor)?;
+        let positive = self.maybe_autocast_fp32(positive)?;
+        let negative = self.maybe_autocast_fp32(negative)?;
+
+        // Preserve fused inference for ordinary positive finite norms. Other
+        // orders use the native norm operator's identity and subgradient rules.
         let a_shape = self.tensor_shape(anchor)?;
         if !a_shape.is_empty()
             && *a_shape.last().unwrap() > 0
-            && matches!(reduction, "none" | "sum" | "mean")
+            && p.is_finite()
+            && p > 0.0
+            && self.tensor_device(anchor)? == Device::Cpu
             && a_shape == self.tensor_shape(positive)?
             && a_shape == self.tensor_shape(negative)?
-            && !self.tensor_requires_grad(anchor)?
-            && !self.tensor_requires_grad(positive)?
-            && !self.tensor_requires_grad(negative)?
+            && (!self.is_grad_enabled()
+                || (!self.tensor_requires_grad(anchor)?
+                    && !self.tensor_requires_grad(positive)?
+                    && !self.tensor_requires_grad(negative)?))
         {
             let dim_size = *a_shape.last().unwrap();
             let outer: usize = a_shape[..a_shape.len() - 1].iter().product();
             let p2 = p == 2.0;
             let dt = self.tensor_dtype(anchor)?;
             let same = dt == self.tensor_dtype(positive)? && dt == self.tensor_dtype(negative)?;
-            let mut none_shape: Vec<usize> = a_shape[..a_shape.len() - 1].to_vec();
-            if none_shape.is_empty() {
-                none_shape.push(1);
-            }
+            let none_shape = a_shape[..a_shape.len() - 1].to_vec();
             let contiguous = self.tensor_tape.tensor(anchor)?.meta().is_contiguous()
                 && self.tensor_tape.tensor(positive)?.meta().is_contiguous()
                 && self.tensor_tape.tensor(negative)?.meta().is_contiguous();
             if same && contiguous && dt == DType::F32 {
                 #[allow(clippy::cast_possible_truncation)]
-                let (mf, pf) = (margin as f32, p as f32);
+                let (mf, pf, epsf) = (margin as f32, p as f32, eps as f32);
                 let rows: Vec<f32> = {
                     let av = self.tensor_tape.tensor(anchor)?.contiguous_values_f32()?;
                     let pv = self.tensor_tape.tensor(positive)?.contiguous_values_f32()?;
@@ -19424,8 +19510,8 @@ impl FrankenTorchSession {
                             let b = r * dim_size;
                             let (mut sp, mut sn, mut spn) = (0.0f32, 0.0f32, 0.0f32);
                             for k in 0..dim_size {
-                                let dp = av[b + k] - pv[b + k];
-                                let dn = av[b + k] - nv[b + k];
+                                let dp = av[b + k] - pv[b + k] + epsf;
+                                let dn = av[b + k] - nv[b + k] + epsf;
                                 if p2 {
                                     sp += dp * dp;
                                     sn += dn * dn;
@@ -19434,7 +19520,7 @@ impl FrankenTorchSession {
                                     sn += dn.abs().powf(pf);
                                 }
                                 if swap {
-                                    let dpn = pv[b + k] - nv[b + k];
+                                    let dpn = pv[b + k] - nv[b + k] + epsf;
                                     if p2 {
                                         spn += dpn * dpn;
                                     } else {
@@ -19446,9 +19532,14 @@ impl FrankenTorchSession {
                             let mut dneg = if p2 { sn.sqrt() } else { sn.powf(1.0 / pf) };
                             if swap {
                                 let dpn = if p2 { spn.sqrt() } else { spn.powf(1.0 / pf) };
-                                dneg = dneg.min(dpn);
+                                dneg = if dneg.is_nan() || dpn.is_nan() {
+                                    f32::NAN
+                                } else {
+                                    dneg.min(dpn)
+                                };
                             }
-                            (dpos - dneg + mf).max(0.0)
+                            let raw = (mf + dpos) - dneg;
+                            if raw.is_nan() { raw } else { raw.max(0.0) }
                         })
                         .collect()
                 };
@@ -19456,13 +19547,13 @@ impl FrankenTorchSession {
                     "none" => self.tensor_variable_f32(rows, none_shape, false),
                     "sum" => {
                         let s: f32 = rows.iter().sum();
-                        self.tensor_variable_f32(vec![s], vec![1], false)
+                        self.tensor_variable_f32(vec![s], vec![], false)
                     }
                     _ => {
                         let s: f32 = rows.iter().sum();
                         #[allow(clippy::cast_precision_loss)]
                         let m = s / outer as f32;
-                        self.tensor_variable_f32(vec![m], vec![1], false)
+                        self.tensor_variable_f32(vec![m], vec![], false)
                     }
                 };
             } else if same && contiguous && dt == DType::F64 {
@@ -19477,8 +19568,8 @@ impl FrankenTorchSession {
                             let b = r * dim_size;
                             let (mut sp, mut sn, mut spn) = (0.0f64, 0.0f64, 0.0f64);
                             for k in 0..dim_size {
-                                let dp = av[b + k] - pv[b + k];
-                                let dn = av[b + k] - nv[b + k];
+                                let dp = av[b + k] - pv[b + k] + eps;
+                                let dn = av[b + k] - nv[b + k] + eps;
                                 if p2 {
                                     sp += dp * dp;
                                     sn += dn * dn;
@@ -19487,7 +19578,7 @@ impl FrankenTorchSession {
                                     sn += dn.abs().powf(p);
                                 }
                                 if swap {
-                                    let dpn = pv[b + k] - nv[b + k];
+                                    let dpn = pv[b + k] - nv[b + k] + eps;
                                     if p2 {
                                         spn += dpn * dpn;
                                     } else {
@@ -19499,9 +19590,14 @@ impl FrankenTorchSession {
                             let mut dneg = if p2 { sn.sqrt() } else { sn.powf(1.0 / p) };
                             if swap {
                                 let dpn = if p2 { spn.sqrt() } else { spn.powf(1.0 / p) };
-                                dneg = dneg.min(dpn);
+                                dneg = if dneg.is_nan() || dpn.is_nan() {
+                                    f64::NAN
+                                } else {
+                                    dneg.min(dpn)
+                                };
                             }
-                            (dpos - dneg + margin).max(0.0)
+                            let raw = (margin + dpos) - dneg;
+                            if raw.is_nan() { raw } else { raw.max(0.0) }
                         })
                         .collect()
                 };
@@ -19509,48 +19605,36 @@ impl FrankenTorchSession {
                     "none" => self.tensor_variable(rows, none_shape, false),
                     "sum" => {
                         let s: f64 = rows.iter().sum();
-                        self.tensor_variable(vec![s], vec![1], false)
+                        self.tensor_variable(vec![s], vec![], false)
                     }
                     _ => {
                         let s: f64 = rows.iter().sum();
                         #[allow(clippy::cast_precision_loss)]
                         let m = s / outer as f64;
-                        self.tensor_variable(vec![m], vec![1], false)
+                        self.tensor_variable(vec![m], vec![], false)
                     }
                 };
             }
         }
 
-        let diff_pos = self.tensor_sub(anchor, positive)?;
-        let diff_neg = self.tensor_sub(anchor, negative)?;
-        let shape = self.tensor_shape(diff_pos)?;
-        let dim = shape.len() - 1;
-        let d_pos = self.tensor_norm_dim(diff_pos, p, dim)?;
-        let d_neg = self.tensor_norm_dim(diff_neg, p, dim)?;
+        let d_pos = self.tensor_pairwise_distance(anchor, positive, p, eps)?;
+        let d_neg = self.tensor_pairwise_distance(anchor, negative, p, eps)?;
         let d_neg = if swap {
-            // d_neg = min(d(anchor, negative), d(positive, negative))
-            let diff_pn = self.tensor_sub(positive, negative)?;
-            let d_pn = self.tensor_norm_dim(diff_pn, p, dim)?;
+            let d_pn = self.tensor_pairwise_distance(positive, negative, p, eps)?;
             self.tensor_minimum(d_neg, d_pn)?
         } else {
             d_neg
         };
-        let diff = self.tensor_sub(d_pos, d_neg)?;
-        let margin_shape = self.tensor_shape(diff)?;
-        let margin_t = self.full(margin_shape.clone(), margin, false)?;
-        let with_margin = self.tensor_add(diff, margin_t)?;
-        let zeros = self.full(margin_shape, 0.0, false)?;
-        let loss = self.tensor_maximum(zeros, with_margin)?;
-        match reduction {
-            "none" => Ok(loss),
-            "mean" => self.tensor_mean(loss),
-            "sum" => self.tensor_sum(loss),
-            _ => Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                ft_dispatch::DispatchKeyError::IncompatibleSet {
-                    reason: "triplet_margin_loss: reduction must be 'none', 'mean', or 'sum'",
-                },
-            ))),
-        }
+        let margin_t = self.full_like(d_pos, margin, false)?;
+        let positive_margin = self.tensor_add(margin_t, d_pos)?;
+        let raw = self.tensor_sub(positive_margin, d_neg)?;
+        let loss = self.tensor_clamp_min(raw, 0.0)?;
+        let reduced = match reduction {
+            "none" => return Ok(loss),
+            "mean" => self.tensor_mean(loss)?,
+            _ => self.tensor_sum(loss)?,
+        };
+        self.tensor_reshape(reduced, vec![])
     }
 
     /// Connectionist Temporal Classification loss.

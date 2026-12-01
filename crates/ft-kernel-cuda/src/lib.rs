@@ -75,7 +75,9 @@ impl Driver {
         // SAFETY: Every symbol has the signature defined in the CUDA Driver
         // API. We copy function pointers and retain the library handle.
         unsafe {
-            let init = *library.get::<Init>(b"cuInit\0").map_err(|_| Error::Unavailable)?;
+            let init = *library
+                .get::<Init>(b"cuInit\0")
+                .map_err(|_| Error::Unavailable)?;
             let device_get_count = *library
                 .get::<DeviceGetCount>(b"cuDeviceGetCount\0")
                 .map_err(|_| Error::Unavailable)?;
@@ -137,7 +139,9 @@ fn check_driver(code: c_int, operation: &str) -> Result<(), Error> {
     if code == 0 {
         Ok(())
     } else {
-        Err(Error::Driver(format!("{operation} failed with CUDA error {code}")))
+        Err(Error::Driver(format!(
+            "{operation} failed with CUDA error {code}"
+        )))
     }
 }
 
@@ -235,7 +239,6 @@ impl Gateway {
     pub fn shared_memory_per_block(&self) -> usize {
         self.shared_memory
     }
-
 }
 
 #[cfg(test)]
@@ -257,7 +260,10 @@ mod tests {
 
     #[test]
     fn out_of_range_device_is_unavailable() {
-        assert!(matches!(Gateway::open_device(usize::MAX), Err(Error::Unavailable)));
+        assert!(matches!(
+            Gateway::open_device(usize::MAX),
+            Err(Error::Unavailable)
+        ));
     }
 
     #[test]
