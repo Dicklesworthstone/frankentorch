@@ -9,9 +9,11 @@ ft-core = { workspace = true }
 ft-api = { workspace = true }
 ft-autograd = { workspace = true }
 ft-dispatch = { workspace = true }
+serde = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+serde_json = { workspace = true }
 
 [[bench]]
 name = "dataloader_bench"

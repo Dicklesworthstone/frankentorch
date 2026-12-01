@@ -2,6 +2,7 @@
 
 use ft_api::FrankenTorchSession;
 use ft_autograd::{AutogradError, TensorNodeId};
+use serde::{Deserialize, Serialize};
 
 fn checked_shape_numel(shape: &[usize], reason: &'static str) -> Result<usize, AutogradError> {
     if shape.is_empty() {
@@ -827,6 +828,8 @@ impl BatchSampler {
 // ── DataLoader ───────────────────────────────────────────────────────────
 
 /// Configuration for a `DataLoader`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DataLoaderConfig {
     /// Number of samples per batch.
     pub batch_size: usize,
@@ -856,6 +859,34 @@ impl DataLoaderConfig {
     }
 }
 
+/// Version of the portable data-loader checkpoint format.
+pub const DATA_LOADER_STATE_VERSION: u32 = 1;
+
+/// Sampling state at a batch boundary, including the next epoch's RNG state.
+///
+/// Save this alongside model, optimizer and model RNG checkpoints. Dataset
+/// contents and state held by custom datasets or transforms are not included.
+/// Reconstruct the same dataset and loader configuration before calling
+/// [`DataLoader::load_state_dict`]. Dataset length is checked on restore; the
+/// caller must preserve the sample contents and their indexing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataLoaderState {
+    pub version: u32,
+    pub dataset_len: usize,
+    pub config: DataLoaderConfig,
+    /// Current epoch's full sample order, including already consumed samples.
+    pub indices: Vec<usize>,
+    /// Offset of the next batch in `indices`, or its length after exhaustion.
+    pub position: usize,
+    /// Whether the loader was constructed with [`DataLoader::with_indices`].
+    pub custom_indices: bool,
+    /// A shuffle is deferred until the next `next_batch` call.
+    pub pending_shuffle: bool,
+    /// Exact integer LCG state; restoring only the seed cannot resume training.
+    pub rng_state: u64,
+}
+
 /// Iterates over a dataset in batches, optionally shuffling.
 ///
 /// Each call to `next_batch()` returns a `Batch` of collated tensors
@@ -865,6 +896,7 @@ pub struct DataLoader<'a, D: Dataset> {
     config: DataLoaderConfig,
     indices: Vec<usize>,
     position: usize,
+    custom_indices: bool,
     auto_shuffle: bool,
     pending_shuffle: bool,
     /// Simple LCG state for shuffling (deterministic, no external deps).
@@ -882,6 +914,7 @@ impl<'a, D: Dataset> DataLoader<'a, D> {
             config,
             indices,
             position: 0,
+            custom_indices: false,
             auto_shuffle,
             pending_shuffle: auto_shuffle,
             rng_state: 0xDEAD_BEEF_CAFE_1234,
@@ -895,6 +928,7 @@ impl<'a, D: Dataset> DataLoader<'a, D> {
             config,
             indices,
             position: 0,
+            custom_indices: true,
             auto_shuffle: false,
             pending_shuffle: false,
             rng_state: 0xDEAD_BEEF_CAFE_1234,
@@ -917,6 +951,118 @@ impl<'a, D: Dataset> DataLoader<'a, D> {
         if self.auto_shuffle {
             self.pending_shuffle = true;
         }
+    }
+
+    /// Save progress without consuming a batch or triggering a pending shuffle.
+    ///
+    /// This is valid before the first batch, between batches, after exhaustion,
+    /// and immediately after `reset()`. The full permutation and RNG state are
+    /// needed to preserve both the remaining epoch and subsequent epochs.
+    #[must_use]
+    pub fn state_dict(&self) -> DataLoaderState {
+        DataLoaderState {
+            version: DATA_LOADER_STATE_VERSION,
+            dataset_len: self.dataset.len(),
+            config: self.config.clone(),
+            indices: self.indices.clone(),
+            position: self.position,
+            custom_indices: self.custom_indices,
+            pending_shuffle: self.pending_shuffle,
+            rng_state: self.rng_state,
+        }
+    }
+
+    /// Restore progress into a loader for the same dataset and configuration.
+    ///
+    /// Automatic loaders require a complete permutation of the dataset, or its
+    /// natural order when shuffling is disabled. Custom loaders must have the
+    /// same explicit index sequence, including any repeated samples. Invalid
+    /// checkpoints leave the loader unchanged and never access dataset samples.
+    /// Dataset contents and transform state must be restored separately.
+    pub fn load_state_dict(&mut self, state: &DataLoaderState) -> Result<(), AutogradError> {
+        if state.version != DATA_LOADER_STATE_VERSION {
+            return Err(dataloader_error(
+                "DataLoader: unsupported checkpoint version",
+            ));
+        }
+        if state.dataset_len != self.dataset.len() {
+            return Err(dataloader_error(
+                "DataLoader: checkpoint dataset length mismatch",
+            ));
+        }
+        if state.config != self.config || state.custom_indices != self.custom_indices {
+            return Err(dataloader_error(
+                "DataLoader: checkpoint configuration mismatch",
+            ));
+        }
+
+        let n = state.indices.len();
+        if state.position > n
+            || (self.config.batch_size == 0 && state.position != 0)
+            || (self.config.batch_size != 0
+                && state.position < n
+                && !state.position.is_multiple_of(self.config.batch_size))
+            || (state.pending_shuffle && (!self.auto_shuffle || state.position != 0))
+        {
+            return Err(dataloader_error(
+                "DataLoader: invalid checkpoint batch position",
+            ));
+        }
+        if state
+            .indices
+            .iter()
+            .any(|&index| index >= state.dataset_len)
+        {
+            return Err(dataloader_error(
+                "DataLoader: checkpoint sample index out of range",
+            ));
+        }
+        if self.custom_indices {
+            if state.indices != self.indices {
+                return Err(dataloader_error(
+                    "DataLoader: checkpoint custom sampler mismatch",
+                ));
+            }
+        } else {
+            if n != state.dataset_len {
+                return Err(dataloader_error(
+                    "DataLoader: incomplete checkpoint sample order",
+                ));
+            }
+            if self.auto_shuffle {
+                let mut seen = Vec::new();
+                seen.try_reserve_exact(n).map_err(|_| {
+                    dataloader_error("DataLoader: checkpoint sample order exceeds capacity")
+                })?;
+                seen.resize(n, false);
+                for &index in &state.indices {
+                    if seen[index] {
+                        return Err(dataloader_error(
+                            "DataLoader: duplicate checkpoint sample index",
+                        ));
+                    }
+                    seen[index] = true;
+                }
+            } else if state
+                .indices
+                .iter()
+                .enumerate()
+                .any(|(i, &index)| i != index)
+            {
+                return Err(dataloader_error(
+                    "DataLoader: checkpoint natural sample order mismatch",
+                ));
+            }
+        }
+
+        // All validation precedes the first state change. No extra shuffle is
+        // performed here: pending shuffles belong to the next batch request.
+        let indices = state.indices.clone();
+        self.indices = indices;
+        self.position = state.position;
+        self.pending_shuffle = state.pending_shuffle;
+        self.rng_state = state.rng_state;
+        Ok(())
     }
 
     /// Number of batches in one epoch.
@@ -1822,6 +1968,304 @@ mod tests {
             })
             .collect();
         TensorDataset::new(items)
+    }
+
+    fn remaining_loader_targets<D: Dataset>(
+        loader: &mut DataLoader<'_, D>,
+        session: &mut FrankenTorchSession,
+    ) -> Vec<f64> {
+        let mut targets = Vec::new();
+        while let Some(batch) = loader.next_batch(session).unwrap() {
+            targets.extend(session.tensor_values(batch.target().unwrap()).unwrap());
+        }
+        targets
+    }
+
+    #[test]
+    fn dataloader_checkpoint_resumes_shuffled_epochs_at_every_boundary() {
+        // Independent LCG/Fisher-Yates reference for seven samples, seed 17.
+        // Each later epoch shuffles the previous permutation, not 0..7 again.
+        let epochs = [
+            vec![4.0, 6.0, 0.0, 1.0, 5.0, 3.0, 2.0],
+            vec![5.0, 0.0, 6.0, 4.0, 3.0, 1.0, 2.0],
+            vec![2.0, 4.0, 3.0, 5.0, 0.0, 6.0, 1.0],
+        ];
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for boundary in 0..4 {
+                let dataset = make_dataset(7, 2);
+                let config = DataLoaderConfig::new(3).with_shuffle(true);
+                let mut source = DataLoader::new(&dataset, config.clone()).seed(17);
+                let mut original_session = FrankenTorchSession::new(mode);
+                if boundary == 1 {
+                    let batch = source.next_batch(&mut original_session).unwrap().unwrap();
+                    assert_eq!(
+                        original_session
+                            .tensor_values(batch.target().unwrap())
+                            .unwrap(),
+                        epochs[0][..3]
+                    );
+                } else if boundary >= 2 {
+                    assert_eq!(
+                        remaining_loader_targets(&mut source, &mut original_session),
+                        epochs[0]
+                    );
+                    if boundary == 3 {
+                        source.reset();
+                    }
+                }
+                let saved = source.state_dict();
+                let encoded = serde_json::to_vec(&saved).unwrap();
+                let decoded: DataLoaderState = serde_json::from_slice(&encoded).unwrap();
+                assert_eq!(decoded, saved);
+                assert_eq!(source.state_dict(), saved, "saving must not shuffle");
+
+                let restored_dataset = make_dataset(7, 2);
+                let mut restored = DataLoader::new(&restored_dataset, config).seed(999);
+                restored.load_state_dict(&decoded).unwrap();
+                assert_eq!(restored.state_dict(), saved);
+                let mut restored_session = FrankenTorchSession::new(mode);
+                let expected_remaining = match boundary {
+                    0 => epochs[0].clone(),
+                    1 => epochs[0][3..].to_vec(),
+                    2 => Vec::new(),
+                    _ => epochs[1].clone(),
+                };
+                assert_eq!(
+                    remaining_loader_targets(&mut restored, &mut restored_session),
+                    expected_remaining
+                );
+                assert_eq!(
+                    remaining_loader_targets(&mut source, &mut original_session),
+                    expected_remaining
+                );
+                assert_eq!(restored.state_dict(), source.state_dict());
+
+                restored.reset();
+                source.reset();
+                let next_epoch = if boundary == 3 { 2 } else { 1 };
+                assert_eq!(
+                    remaining_loader_targets(&mut restored, &mut restored_session),
+                    epochs[next_epoch]
+                );
+                assert_eq!(
+                    remaining_loader_targets(&mut source, &mut original_session),
+                    epochs[next_epoch]
+                );
+                assert_eq!(restored.state_dict(), source.state_dict());
+            }
+        }
+    }
+
+    #[test]
+    fn dataloader_checkpoint_preserves_custom_repeated_samples_and_drop_last() {
+        let dataset = make_dataset(7, 1);
+        let indices = vec![6, 1, 6, 0, 5];
+        for drop_last in [false, true] {
+            // Custom indices continue to take precedence over shuffle=true.
+            let config = DataLoaderConfig::new(2)
+                .with_shuffle(true)
+                .with_drop_last(drop_last);
+            let mut source =
+                DataLoader::with_indices(&dataset, indices.clone(), config.clone()).seed(u64::MAX);
+            let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+            let first = source.next_batch(&mut session).unwrap().unwrap();
+            assert_eq!(
+                session.tensor_values(first.target().unwrap()).unwrap(),
+                vec![6.0, 1.0]
+            );
+            let saved = source.state_dict();
+            assert_eq!(saved.rng_state, u64::MAX);
+            let decoded = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+            let mut restored = DataLoader::with_indices(&dataset, indices.clone(), config);
+            restored.load_state_dict(&decoded).unwrap();
+            assert_eq!(restored.state_dict(), saved);
+            let expected = if drop_last {
+                vec![6.0, 0.0]
+            } else {
+                vec![6.0, 0.0, 5.0]
+            };
+            assert_eq!(
+                remaining_loader_targets(&mut restored, &mut session),
+                expected
+            );
+            let exhausted = restored.state_dict();
+            restored.reset();
+            restored.load_state_dict(&exhausted).unwrap();
+            assert!(restored.next_batch(&mut session).unwrap().is_none());
+            restored.reset();
+            let expected = if drop_last {
+                vec![6.0, 1.0, 6.0, 0.0]
+            } else {
+                vec![6.0, 1.0, 6.0, 0.0, 5.0]
+            };
+            assert_eq!(
+                remaining_loader_targets(&mut restored, &mut session),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn dataloader_checkpoint_rejects_malformed_state_atomically() {
+        let dataset = make_dataset(7, 1);
+        let config = DataLoaderConfig::new(3).with_shuffle(true);
+        let mut loader = DataLoader::new(&dataset, config).seed(17);
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        loader.next_batch(&mut session).unwrap().unwrap();
+        let saved = loader.state_dict();
+        for mutation in 0..13 {
+            let mut invalid = saved.clone();
+            match mutation {
+                0 => invalid.version += 1,
+                1 => invalid.dataset_len += 1,
+                2 => invalid.config.batch_size += 1,
+                3 => invalid.config.shuffle = false,
+                4 => invalid.config.drop_last = true,
+                5 => invalid.custom_indices = true,
+                6 => invalid.position = invalid.indices.len() + 1,
+                7 => invalid.position = 1,
+                8 => invalid.pending_shuffle = true,
+                9 => {
+                    invalid.indices.pop();
+                }
+                10 => invalid.indices[0] = invalid.dataset_len,
+                11 => invalid.indices[1] = invalid.indices[0],
+                _ => invalid.indices.clear(),
+            }
+            assert!(
+                loader.load_state_dict(&invalid).is_err(),
+                "mutation {mutation}"
+            );
+            assert_eq!(
+                loader.state_dict(),
+                saved,
+                "mutation {mutation} changed state"
+            );
+        }
+        assert_eq!(
+            remaining_loader_targets(&mut loader, &mut session),
+            vec![1.0, 5.0, 3.0, 2.0]
+        );
+
+        let other_dataset = make_dataset(8, 1);
+        let mut other = DataLoader::new(&other_dataset, saved.config.clone());
+        let before = other.state_dict();
+        assert!(other.load_state_dict(&saved).is_err());
+        assert_eq!(other.state_dict(), before);
+    }
+
+    #[test]
+    fn dataloader_checkpoint_validates_natural_and_custom_sampler_identity() {
+        let dataset = make_dataset(3, 1);
+        let mut natural = DataLoader::new(&dataset, DataLoaderConfig::new(2));
+        let before = natural.state_dict();
+        for pending_shuffle in [false, true] {
+            let mut invalid = before.clone();
+            if pending_shuffle {
+                invalid.pending_shuffle = true;
+            } else {
+                invalid.indices.swap(0, 1);
+            }
+            assert!(natural.load_state_dict(&invalid).is_err());
+            assert_eq!(natural.state_dict(), before);
+        }
+        let mut custom =
+            DataLoader::with_indices(&dataset, vec![2, 0, 2], DataLoaderConfig::new(2));
+        let saved = custom.state_dict();
+        assert!(natural.load_state_dict(&saved).is_err());
+        assert!(custom.load_state_dict(&before).is_err());
+        let mut invalid = saved.clone();
+        invalid.indices.swap(0, 1);
+        assert!(custom.load_state_dict(&invalid).is_err());
+        assert_eq!(custom.state_dict(), saved);
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        natural.next_batch(&mut session).unwrap().unwrap();
+        let midway = natural.state_dict();
+        natural.reset();
+        natural.load_state_dict(&midway).unwrap();
+        assert_eq!(
+            remaining_loader_targets(&mut natural, &mut session),
+            vec![2.0]
+        );
+    }
+
+    #[test]
+    fn dataloader_checkpoint_handles_empty_and_zero_batch_loaders() {
+        for (samples, batch_size) in [(0, 2), (3, 0), (0, 0)] {
+            for shuffle in [false, true] {
+                let dataset = make_dataset(samples, 1);
+                let config = DataLoaderConfig::new(batch_size).with_shuffle(shuffle);
+                let mut loader = DataLoader::new(&dataset, config.clone()).seed(17);
+                let mut restored = DataLoader::new(&dataset, config);
+                let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+                for _ in 0..2 {
+                    let saved = loader.state_dict();
+                    restored.load_state_dict(&saved).unwrap();
+                    assert!(restored.next_batch(&mut session).unwrap().is_none());
+                    assert!(loader.next_batch(&mut session).unwrap().is_none());
+                    assert_eq!(restored.state_dict(), loader.state_dict());
+                    let saved = loader.state_dict();
+                    restored.load_state_dict(&saved).unwrap();
+                    loader.reset();
+                }
+                if samples > 0 {
+                    let before = restored.state_dict();
+                    let mut invalid = before.clone();
+                    invalid.position = samples;
+                    assert!(restored.load_state_dict(&invalid).is_err());
+                    assert_eq!(restored.state_dict(), before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dataloader_checkpoint_json_rejects_unknown_fields_and_noninteger_cursors() {
+        let dataset = make_dataset(3, 1);
+        let loader = DataLoader::new(&dataset, DataLoaderConfig::new(2));
+        let saved = serde_json::to_value(loader.state_dict()).unwrap();
+        for mutation in 0..4 {
+            let mut invalid = saved.clone();
+            match mutation {
+                0 => invalid["unknown"] = serde_json::json!(true),
+                1 => invalid["config"]["unknown"] = serde_json::json!(true),
+                2 => invalid["position"] = serde_json::json!(-1),
+                _ => invalid["position"] = serde_json::json!(1.5),
+            }
+            assert!(serde_json::from_value::<DataLoaderState>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn dataloader_checkpoint_never_reads_samples_during_save_or_restore() {
+        struct ObservedDataset(std::cell::Cell<usize>);
+
+        impl Dataset for ObservedDataset {
+            fn len(&self) -> usize {
+                3
+            }
+
+            fn get(&self, index: usize) -> DataItem {
+                self.0.set(self.0.get() + 1);
+                DataItem::single("input", vec![index as f64], vec![])
+            }
+        }
+
+        let dataset = ObservedDataset(std::cell::Cell::new(0));
+        let config = DataLoaderConfig::new(2).with_shuffle(true);
+        let source = DataLoader::new(&dataset, config.clone()).seed(17);
+        let saved = source.state_dict();
+        let mut restored = DataLoader::new(&dataset, config);
+        restored.load_state_dict(&saved).unwrap();
+        assert_eq!(dataset.0.get(), 0);
+        let mut invalid = saved.clone();
+        invalid.indices[0] = 3;
+        assert!(restored.load_state_dict(&invalid).is_err());
+        assert_eq!(dataset.0.get(), 0);
+        assert_eq!(restored.state_dict(), saved);
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        restored.next_batch(&mut session).unwrap().unwrap();
+        assert_eq!(dataset.0.get(), 2);
     }
 
     #[test]

@@ -921,6 +921,8 @@ dependencies = [
  "frankentorch-autograd",
  "frankentorch-core",
  "frankentorch-dispatch",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
