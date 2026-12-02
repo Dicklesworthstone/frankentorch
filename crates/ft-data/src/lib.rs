@@ -899,9 +899,15 @@ pub struct DataLoader<'a, D: Dataset> {
     custom_indices: bool,
     auto_shuffle: bool,
     pending_shuffle: bool,
+    collate_fn: Option<Box<CollateFn<'a>>>,
     /// Simple LCG state for shuffling (deterministic, no external deps).
     rng_state: u64,
 }
+
+type CollateFn<'a> = dyn Fn(&mut FrankenTorchSession, Vec<DataItem>) -> Result<Batch, AutogradError>
+    + Send
+    + Sync
+    + 'a;
 
 impl<'a, D: Dataset> DataLoader<'a, D> {
     /// Create a new `DataLoader` for the given dataset and config.
@@ -917,6 +923,7 @@ impl<'a, D: Dataset> DataLoader<'a, D> {
             custom_indices: false,
             auto_shuffle,
             pending_shuffle: auto_shuffle,
+            collate_fn: None,
             rng_state: 0xDEAD_BEEF_CAFE_1234,
         }
     }
@@ -931,8 +938,26 @@ impl<'a, D: Dataset> DataLoader<'a, D> {
             custom_indices: true,
             auto_shuffle: false,
             pending_shuffle: false,
+            collate_fn: None,
             rng_state: 0xDEAD_BEEF_CAFE_1234,
         }
+    }
+
+    /// Collate the sampled items with a caller-supplied function, for example
+    /// to pad variable-length sequences and return their original lengths.
+    /// The function receives the items in sampler order, including duplicates.
+    /// It overrides the dataset's optimized default collation. Restoring a
+    /// loader checkpoint restores sampling progress; configure the same
+    /// collator when constructing the destination loader.
+    pub fn with_collate_fn(
+        mut self,
+        collate_fn: impl Fn(&mut FrankenTorchSession, Vec<DataItem>) -> Result<Batch, AutogradError>
+        + Send
+        + Sync
+        + 'a,
+    ) -> Self {
+        self.collate_fn = Some(Box::new(collate_fn));
+        self
     }
 
     /// Set the random seed for shuffling.
@@ -1117,16 +1142,18 @@ impl<'a, D: Dataset> DataLoader<'a, D> {
                 )));
             }
         }
-        let batch = if let Some(batch) = self.dataset.collate_indices(batch_indices, session) {
+        let samples = || {
+            batch_indices
+                .iter()
+                .map(|&idx| self.dataset.get(idx))
+                .collect::<Vec<_>>()
+        };
+        let batch = if let Some(collate_fn) = &self.collate_fn {
+            collate_fn(session, samples())?
+        } else if let Some(batch) = self.dataset.collate_indices(batch_indices, session) {
             batch?
         } else {
-            // Collect samples for this batch
-            let mut samples = Vec::with_capacity(batch_size);
-            for &idx in batch_indices {
-                samples.push(self.dataset.get(idx));
-            }
-
-            // Collate: stack tensors along a new batch dimension
+            let samples = samples();
             collate(session, &samples, batch_size)?
         };
         self.position = batch_end;
@@ -1979,6 +2006,84 @@ mod tests {
             targets.extend(session.tensor_values(batch.target().unwrap()).unwrap());
         }
         targets
+    }
+
+    #[test]
+    fn custom_collator_batches_ragged_sequences_and_resumes_in_sampler_order() {
+        let dataset = TensorDataset::new(vec![
+            DataItem::single("input", vec![2.0], vec![1]),
+            DataItem::single("input", vec![4.0, 5.0, 6.0], vec![3]),
+        ]);
+        let make_loader = || {
+            DataLoader::with_indices(&dataset, vec![1, 0, 1], DataLoaderConfig::new(2))
+                .with_collate_fn(|session, samples| {
+                    let width = samples
+                        .iter()
+                        .map(|item| item.tensors[0].1.len())
+                        .max()
+                        .unwrap();
+                    let size = samples.len();
+                    let mut padded = vec![0.0; size * width];
+                    let mut lengths = Vec::with_capacity(size);
+                    for (row, item) in samples.into_iter().enumerate() {
+                        let values = &item.tensors[0].1;
+                        padded[row * width..row * width + values.len()].copy_from_slice(values);
+                        lengths.push(values.len() as f64);
+                    }
+                    Ok(Batch {
+                        tensors: vec![
+                            (
+                                "input".into(),
+                                session.tensor_variable(padded, vec![size, width], false)?,
+                            ),
+                            (
+                                "lengths".into(),
+                                session.tensor_variable(lengths, vec![size], false)?,
+                            ),
+                        ],
+                    })
+                })
+        };
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let mut loader = make_loader();
+        let first = loader.next_batch(&mut session).unwrap().unwrap();
+        assert_eq!(
+            session.tensor_values(first.input().unwrap()).unwrap(),
+            [4., 5., 6., 2., 0., 0.]
+        );
+        assert_eq!(
+            session
+                .tensor_values(first.get("lengths").unwrap())
+                .unwrap(),
+            [3., 1.]
+        );
+        let mut resumed = make_loader();
+        resumed.load_state_dict(&loader.state_dict()).unwrap();
+        let last = resumed.next_batch(&mut session).unwrap().unwrap();
+        assert_eq!(session.tensor_shape(last.input().unwrap()).unwrap(), [1, 3]);
+        assert_eq!(
+            session.tensor_values(last.input().unwrap()).unwrap(),
+            [4., 5., 6.]
+        );
+        assert!(resumed.next_batch(&mut session).unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_custom_collation_retries_the_same_samples() {
+        let dataset = make_dataset(3, 1);
+        let mut loader = DataLoader::new(&dataset, DataLoaderConfig::new(2))
+            .with_collate_fn(|_, _| Err(dataloader_error("custom collation failed")));
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let before = loader.state_dict();
+        assert!(loader.next_batch(&mut session).is_err());
+        assert_eq!(loader.state_dict(), before);
+        let mut loader =
+            loader.with_collate_fn(|session, items| collate(session, &items, items.len()));
+        let batch = loader.next_batch(&mut session).unwrap().unwrap();
+        assert_eq!(
+            session.tensor_values(batch.target().unwrap()).unwrap(),
+            [0., 1.]
+        );
     }
 
     #[test]
