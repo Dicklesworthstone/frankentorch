@@ -40526,14 +40526,13 @@ impl FrankenTorchSession {
                 normalized
             };
             let output = self.tensor_to_dtype(output, input_dtype)?;
-            // Broadcasting can materialize the affine weight. Its original
-            // value is needed by the input derivative when multiplication
-            // used it at its native precision.
+            // PyTorch's multiply saves the original weight for the input
+            // derivative, including when its kernel promotes that weight.
+            // Our explicit casts and broadcasts can materialize a copy.
             if let Some(w) = weight
                 && self.is_grad_enabled()
                 && batch_numel != 0
                 && self.tensor_requires_grad(input)?
-                && matches!(self.tensor_dtype(w)?, DType::F32 | DType::F64)
             {
                 self.tensor_save_input_versions(output, &[w])?;
             }

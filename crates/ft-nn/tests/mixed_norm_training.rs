@@ -189,15 +189,19 @@ fn mixed_rms_norm_promotes_affine_weights_before_rounding_output() {
                     .unwrap();
                 let out = model.forward(&mut s, x).unwrap();
                 assert_eq!(s.tensor_values_lossy_f64(out).unwrap(), y);
-                let promoted = s.tensor_to_dtype(out, DType::F32).unwrap();
-                let loss = s.tensor_sum(promoted).unwrap();
-                s.tensor_update_param_values(model.weight(), vec![0.0; 2])
-                    .unwrap();
-                assert!(matches!(
-                    s.tensor_backward(loss),
-                    Err(AutogradError::BorrowedInputVersionMismatch { node, .. }) if node == model.weight()
-                ));
             }
+            let promoted = s.tensor_to_dtype(out, DType::F32).unwrap();
+            let loss = s.tensor_sum(promoted).unwrap();
+            let replacement =
+                DenseTensor::from_contiguous_values(vec![0.0; 2], vec![2], Device::Cpu)
+                    .unwrap()
+                    .to_dtype(weight_dtype)
+                    .unwrap();
+            s.tensor_load_state(&[(w, replacement)]).unwrap();
+            assert!(matches!(
+                s.tensor_backward(loss),
+                Err(AutogradError::BorrowedInputVersionMismatch { node, .. }) if node == w
+            ));
         }
     }
 }
