@@ -14556,6 +14556,7 @@ impl Module for ConvTranspose3d {
 fn recurrent_cell_gate_size(
     input_size: usize,
     hidden_size: usize,
+    recurrent_size: usize,
     gates: usize,
 ) -> Result<usize, AutogradError> {
     let gate_size = checked_mul(hidden_size, gates, "recurrent cell gate size overflow")?;
@@ -14566,7 +14567,7 @@ fn recurrent_cell_gate_size(
     )?;
     checked_mul(
         gate_size,
-        hidden_size,
+        recurrent_size,
         "recurrent cell hidden weight size overflow",
     )?;
     Ok(gate_size)
@@ -14578,7 +14579,7 @@ fn recurrent_cell_gate_size(
 fn validate_recurrent_cell_inputs(
     session: &FrankenTorchSession,
     input: TensorNodeId,
-    states: &[TensorNodeId],
+    states: &[(TensorNodeId, usize)],
     parameters: [TensorNodeId; 4],
     input_size: usize,
     hidden_size: usize,
@@ -14593,9 +14594,8 @@ fn validate_recurrent_cell_inputs(
     let dtype = session.tensor_dtype(input)?;
     let device = session.tensor_device(input)?;
     let batch = input_shape[0];
-    let state_shape = [batch, hidden_size];
-    for &state in states {
-        if session.tensor_shape(state)? != state_shape
+    for &(state, width) in states {
+        if session.tensor_shape(state)? != [batch, width]
             || session.tensor_dtype(state)? != dtype
             || session.tensor_device(state)? != device
         {
@@ -14604,10 +14604,10 @@ fn validate_recurrent_cell_inputs(
             ));
         }
     }
-    let gate_size = recurrent_cell_gate_size(input_size, hidden_size, gates)?;
+    let gate_size = recurrent_cell_gate_size(input_size, hidden_size, states[0].1, gates)?;
     let shapes = [
         vec![gate_size, input_size],
-        vec![gate_size, hidden_size],
+        vec![gate_size, states[0].1],
         vec![gate_size],
         vec![gate_size],
     ];
@@ -14625,12 +14625,12 @@ fn validate_recurrent_cell_inputs(
 }
 
 fn recurrent_parameter_slots(
-    cells: impl IntoIterator<Item = [TensorNodeId; 4]>,
+    cells: impl IntoIterator<Item = ([TensorNodeId; 4], Option<TensorNodeId>)>,
     bidirectional: bool,
 ) -> Vec<(String, Option<TensorNodeId>)> {
     let directions = if bidirectional { 2 } else { 1 };
     let mut parameters = Vec::new();
-    for (index, cell) in cells.into_iter().enumerate() {
+    for (index, (cell, projection)) in cells.into_iter().enumerate() {
         let layer = index / directions;
         let suffix = if index % directions == 1 {
             "_reverse"
@@ -14642,6 +14642,9 @@ fn recurrent_parameter_slots(
             .zip(cell)
         {
             parameters.push((format!("{name}_l{layer}{suffix}"), Some(parameter)));
+        }
+        if let Some(weight) = projection {
+            parameters.push((format!("weight_hr_l{layer}{suffix}"), Some(weight)));
         }
     }
     parameters
@@ -14682,7 +14685,7 @@ impl<const N: usize> DenseRecurrentBatch<N> {
         input: TensorNodeId,
         initial_states: [Option<TensorNodeId>; N],
         input_size: usize,
-        hidden_size: usize,
+        state_widths: [usize; N],
         total_layers: usize,
         batch_first: bool,
     ) -> Result<Self, AutogradError> {
@@ -14698,14 +14701,14 @@ impl<const N: usize> DenseRecurrentBatch<N> {
                 "recurrent input must have at least one timestep and match input_size",
             ));
         }
-        let state_shape = [total_layers, batch, hidden_size];
-        let unbatched_shape = [total_layers, hidden_size];
-        let expected = if unbatched {
-            &unbatched_shape[..]
-        } else {
-            &state_shape[..]
-        };
-        for state in initial_states {
+        for (state, width) in initial_states.into_iter().zip(state_widths) {
+            let state_shape = [total_layers, batch, width];
+            let unbatched_shape = [total_layers, width];
+            let expected = if unbatched {
+                &unbatched_shape[..]
+            } else {
+                &state_shape[..]
+            };
             validate_recurrent_initial_state(session, input, state, expected)?;
         }
 
@@ -14717,11 +14720,11 @@ impl<const N: usize> DenseRecurrentBatch<N> {
             input
         };
         let mut states = [input; N];
-        for (slot, state) in states.iter_mut().zip(initial_states) {
+        for ((slot, state), width) in states.iter_mut().zip(initial_states).zip(state_widths) {
             *slot = match state {
                 Some(id) if unbatched => session.tensor_unsqueeze(id, 1)?,
                 Some(id) => id,
-                None => recurrent_zero_state(session, input, state_shape.to_vec())?,
+                None => recurrent_zero_state(session, input, vec![total_layers, batch, width])?,
             };
         }
         Ok(Self {
@@ -14818,7 +14821,7 @@ struct PackedRecurrentSpec<'a> {
 fn forward_packed_recurrent<F>(
     session: &mut FrankenTorchSession,
     packed: &PackedSequence,
-    initial_states: &[Option<TensorNodeId>],
+    initial_states: &[(Option<TensorNodeId>, usize)],
     spec: PackedRecurrentSpec<'_>,
     mut step: F,
 ) -> Result<(PackedSequence, Vec<TensorNodeId>), AutogradError>
@@ -14856,7 +14859,7 @@ where
         "packed recurrent cell count overflow",
     )?;
     let width = checked_mul(
-        spec.hidden_size,
+        initial_states[0].1,
         directions,
         "packed recurrent output width overflow",
     )?;
@@ -14866,8 +14869,6 @@ where
         "packed recurrent gate size overflow",
     )?;
     let batch_size = packed.batch_sizes[0];
-    let state_shape = vec![cells, batch_size, spec.hidden_size];
-    let state_numel = checked_shape_numel(&state_shape, "packed recurrent state size overflow")?;
     checked_mul(shape[0], width, "packed recurrent output size overflow")?;
     if spec.parameters.len() != cells || spec.dropout_layers.len() != spec.num_layers - 1 {
         return Err(incompatible_error(
@@ -14884,7 +14885,7 @@ where
         };
         let expected = [
             vec![gate_width, input_width],
-            vec![gate_width, spec.hidden_size],
+            vec![gate_width, initial_states[0].1],
             vec![gate_width],
             vec![gate_width],
         ];
@@ -14899,15 +14900,8 @@ where
             }
         }
     }
-    for &state in initial_states.iter().flatten() {
-        if session.tensor_shape(state)? != state_shape
-            || session.tensor_dtype(state)? != dtype
-            || session.tensor_device(state)? != device
-        {
-            return Err(incompatible_error(
-                "packed recurrent initial states must match [layers * directions, batch, hidden_size], dtype, and device",
-            ));
-        }
+    for &(state, width) in initial_states {
+        validate_recurrent_initial_state(session, packed.data, state, &[cells, batch_size, width])?;
     }
     for dropout in spec.dropout_layers {
         validate_dropout_probability(
@@ -14935,18 +14929,10 @@ where
         false,
     )?;
     let mut per_cell_initial = Vec::with_capacity(initial_states.len());
-    for &initial in initial_states {
+    for &(initial, width) in initial_states {
         let initial = match initial {
             Some(initial) => session.tensor_index_select(initial, 1, sorted)?,
-            None => {
-                let zeros = DenseTensor::from_contiguous_values(
-                    vec![0.0; state_numel],
-                    state_shape.clone(),
-                    device,
-                )?
-                .to_dtype(dtype)?;
-                session.tensor_variable_from_storage(zeros, false)
-            }
+            None => recurrent_zero_state(session, packed.data, vec![cells, batch_size, width])?,
         };
         per_cell_initial.push(session.tensor_unbind(initial, 0)?);
     }
@@ -15074,7 +15060,7 @@ impl RNNCell {
         dtype: DType,
     ) -> Result<Self, AutogradError> {
         validate_parameter_dtype(dtype)?;
-        recurrent_cell_gate_size(input_size, hidden_size, 1)?;
+        recurrent_cell_gate_size(input_size, hidden_size, hidden_size, 1)?;
         let bound = if hidden_size == 0 {
             0.0
         } else {
@@ -15165,7 +15151,7 @@ impl RNNCell {
         validate_recurrent_cell_inputs(
             session,
             input,
-            &[hx],
+            &[(hx, self.hidden_size)],
             [self.w_ih, self.w_hh, self.b_ih, self.b_hh],
             self.input_size,
             self.hidden_size,
@@ -15274,6 +15260,9 @@ pub struct LSTMCell {
     w_hh: TensorNodeId,
     b_ih: TensorNodeId,
     b_hh: TensorNodeId,
+    // Present only for layers of a projected LSTM.
+    w_hr: Option<TensorNodeId>,
+    output_size: usize,
     hidden_size: usize,
     input_size: usize,
 }
@@ -15295,8 +15284,23 @@ impl LSTMCell {
         hidden_size: usize,
         dtype: DType,
     ) -> Result<Self, AutogradError> {
+        Self::new_for_layer(session, input_size, hidden_size, 0, dtype)
+    }
+
+    fn new_for_layer(
+        session: &mut FrankenTorchSession,
+        input_size: usize,
+        hidden_size: usize,
+        proj_size: usize,
+        dtype: DType,
+    ) -> Result<Self, AutogradError> {
         validate_parameter_dtype(dtype)?;
-        let gate_size = recurrent_cell_gate_size(input_size, hidden_size, 4)?;
+        let output_size = if proj_size == 0 {
+            hidden_size
+        } else {
+            proj_size
+        };
+        let gate_size = recurrent_cell_gate_size(input_size, hidden_size, output_size, 4)?;
         let bound = if hidden_size == 0 {
             0.0
         } else {
@@ -15305,17 +15309,29 @@ impl LSTMCell {
 
         // W_ih: [4*hidden_size, input_size]
         let w_ih = RNNCell::init_weight(session, gate_size, input_size, bound, dtype)?;
-        // W_hh: [4*hidden_size, hidden_size]
-        let w_hh = RNNCell::init_weight(session, gate_size, hidden_size, bound, dtype)?;
+        let w_hh = RNNCell::init_weight(session, gate_size, output_size, bound, dtype)?;
         // b_ih, b_hh: [4*hidden_size]
         let b_ih = RNNCell::init_bias(session, gate_size, bound, dtype)?;
         let b_hh = RNNCell::init_bias(session, gate_size, bound, dtype)?;
+        let w_hr = if proj_size == 0 {
+            None
+        } else {
+            Some(RNNCell::init_weight(
+                session,
+                proj_size,
+                hidden_size,
+                bound,
+                dtype,
+            )?)
+        };
 
         Ok(Self {
             w_ih,
             w_hh,
             b_ih,
             b_hh,
+            w_hr,
+            output_size,
             hidden_size,
             input_size,
         })
@@ -15338,7 +15354,7 @@ impl LSTMCell {
         let batch_size = validate_recurrent_cell_inputs(
             session,
             input,
-            &[hx, cx],
+            &[(hx, self.output_size), (cx, self.hidden_size)],
             [self.w_ih, self.w_hh, self.b_ih, self.b_hh],
             self.input_size,
             self.hidden_size,
@@ -15382,6 +15398,12 @@ impl LSTMCell {
             vec![batch_size, self.hidden_size]
         );
 
+        let hx_new = if let Some(weight) = self.w_hr {
+            let transposed = session.tensor_transpose(weight, 0, 1)?;
+            session.tensor_matmul(hx_new, transposed)?
+        } else {
+            hx_new
+        };
         Ok((hx_new, cx_new))
     }
 
@@ -15533,7 +15555,9 @@ impl LSTMCell {
 
     /// Collect trainable parameters.
     pub fn parameters(&self) -> Vec<TensorNodeId> {
-        vec![self.w_ih, self.w_hh, self.b_ih, self.b_hh]
+        let mut parameters = vec![self.w_ih, self.w_hh, self.b_ih, self.b_hh];
+        parameters.extend(self.w_hr);
+        parameters
     }
 }
 
@@ -15575,7 +15599,7 @@ impl GRUCell {
         dtype: DType,
     ) -> Result<Self, AutogradError> {
         validate_parameter_dtype(dtype)?;
-        let gate_size = recurrent_cell_gate_size(input_size, hidden_size, 3)?;
+        let gate_size = recurrent_cell_gate_size(input_size, hidden_size, hidden_size, 3)?;
         let bound = if hidden_size == 0 {
             0.0
         } else {
@@ -15612,7 +15636,7 @@ impl GRUCell {
         validate_recurrent_cell_inputs(
             session,
             input,
-            &[hx],
+            &[(hx, self.hidden_size)],
             [self.w_ih, self.w_hh, self.b_ih, self.b_hh],
             self.input_size,
             self.hidden_size,
@@ -15766,9 +15790,11 @@ impl GRUCell {
 /// lstm(input, (h_0, c_0)) -> (output, (h_n, c_n))
 /// ```
 ///
-/// - `h_0`, `c_0`: initial hidden/cell states `[num_layers * num_directions, batch, hidden_size]`
-/// - `output`: `[seq_len, batch, hidden_size * num_directions]` (or batch_first variant)
-/// - `h_n`, `c_n`: final hidden/cell states `[num_layers * num_directions, batch, hidden_size]`
+/// With `output_size = proj_size` for projected LSTMs and `hidden_size` otherwise:
+///
+/// - `h_0`, `h_n`: `[layers * directions, batch, output_size]`
+/// - `c_0`, `c_n`: `[layers * directions, batch, hidden_size]`
+/// - `output`: `[seq_len, batch, output_size * directions]` (or batch-first equivalent)
 pub struct LSTM {
     /// Per-layer cells. For bidirectional, even indices are forward, odd are reverse.
     cells: Vec<LSTMCell>,
@@ -15776,6 +15802,7 @@ pub struct LSTM {
     dropout_layers: Vec<Dropout>,
     input_size: usize,
     hidden_size: usize,
+    proj_size: usize,
     num_layers: usize,
     bidirectional: bool,
     batch_first: bool,
@@ -15784,10 +15811,11 @@ pub struct LSTM {
 
 /// Output of LSTM forward pass.
 pub struct LSTMOutput {
-    /// Output tensor: `[seq_len, batch, hidden_size * num_directions]`
+    /// Output tensor: `[seq_len, batch, output_size * num_directions]`
     /// (or `[batch, seq_len, ...]` if `batch_first`).
     pub output: TensorNodeId,
-    /// Final hidden state: `[num_layers * num_directions, batch, hidden_size]`.
+    /// Final hidden state: `[layers * directions, batch, output_size]`, where
+    /// `output_size` is the projection size when a projection is enabled.
     pub h_n: TensorNodeId,
     /// Final cell state: `[num_layers * num_directions, batch, hidden_size]`.
     pub c_n: TensorNodeId,
@@ -15795,9 +15823,9 @@ pub struct LSTMOutput {
 
 /// Packed LSTM outputs with final states in the original batch order.
 pub struct PackedLSTMOutput {
-    /// Packed last-layer output with features `[directions * hidden_size]`.
+    /// Packed last-layer output with features `[directions * output_size]`.
     pub output: PackedSequence,
-    /// Final hidden state `[layers * directions, batch, hidden_size]`.
+    /// Final hidden state `[layers * directions, batch, output_size]`.
     pub h_n: TensorNodeId,
     /// Final cell state `[layers * directions, batch, hidden_size]`.
     pub c_n: TensorNodeId,
@@ -15847,7 +15875,41 @@ impl LSTM {
         batch_first: bool,
         dtype: DType,
     ) -> Result<Self, AutogradError> {
+        Self::new_with_projection(
+            session,
+            input_size,
+            hidden_size,
+            num_layers,
+            bidirectional,
+            dropout,
+            batch_first,
+            0,
+            dtype,
+        )
+    }
+
+    /// Equivalent to configuring `torch.nn.LSTM(..., proj_size=proj_size)`.
+    /// A positive projection size must be smaller than the cell width.
+    /// Each direction projects its hidden state before passing it to the next
+    /// timestep and layer; cell states retain the full `hidden_size` width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_projection(
+        session: &mut FrankenTorchSession,
+        input_size: usize,
+        hidden_size: usize,
+        num_layers: usize,
+        bidirectional: bool,
+        dropout: f64,
+        batch_first: bool,
+        proj_size: usize,
+        dtype: DType,
+    ) -> Result<Self, AutogradError> {
         validate_parameter_dtype(dtype)?;
+        if proj_size != 0 && proj_size >= hidden_size {
+            return Err(incompatible_error(
+                "LSTM projection size must be smaller than hidden_size",
+            ));
+        }
         if num_layers == 0 {
             return Err(AutogradError::Dispatch(DispatchError::Key(
                 DispatchKeyError::IncompatibleSet {
@@ -15863,29 +15925,34 @@ impl LSTM {
 
         let num_directions: usize = if bidirectional { 2 } else { 1 };
         let total_layers = checked_mul(num_layers, num_directions, "LSTM layer count overflow")?;
-        let mut cells = Vec::with_capacity(total_layers);
-        let hidden_dir = checked_mul(hidden_size, num_directions, "LSTM hidden size overflow")?;
+        let output_size = if proj_size == 0 {
+            hidden_size
+        } else {
+            proj_size
+        };
+        let hidden_dir = checked_mul(output_size, num_directions, "LSTM hidden size overflow")?;
+        recurrent_cell_gate_size(input_size, hidden_size, output_size, 4)?;
+        if num_layers > 1 {
+            recurrent_cell_gate_size(hidden_dir, hidden_size, output_size, 4)?;
+        }
 
-        for layer in 0..num_layers {
-            let layer_input_size = if layer == 0 { input_size } else { hidden_dir };
-
-            // Forward direction cell
-            cells.push(LSTMCell::new_with_dtype(
+        let mut cells = Vec::new();
+        cells
+            .try_reserve_exact(total_layers)
+            .map_err(|_| incompatible_error("LSTM layer count exceeds allocation capacity"))?;
+        for index in 0..total_layers {
+            let layer_input_size = if index < num_directions {
+                input_size
+            } else {
+                hidden_dir
+            };
+            cells.push(LSTMCell::new_for_layer(
                 session,
                 layer_input_size,
                 hidden_size,
+                proj_size,
                 dtype,
             )?);
-
-            // Reverse direction cell (if bidirectional)
-            if bidirectional {
-                cells.push(LSTMCell::new_with_dtype(
-                    session,
-                    layer_input_size,
-                    hidden_size,
-                    dtype,
-                )?);
-            }
         }
 
         // Create dropout modules between layers (not after last layer)
@@ -15901,6 +15968,7 @@ impl LSTM {
             dropout_layers,
             input_size,
             hidden_size,
+            proj_size,
             num_layers,
             bidirectional,
             batch_first,
@@ -15910,8 +15978,9 @@ impl LSTM {
 
     /// Run an LSTM over variable-length sequences without processing padding.
     ///
-    /// Initial and final states have shape `[layers * directions, batch, hidden_size]`
-    /// in the original, unsorted batch order. The packed output retains the input's
+    /// States have shape `[layers * directions, batch, width]` in the original
+    /// batch order. Hidden states use the projected width when enabled; cell
+    /// states use the full hidden width. The packed output retains the input's
     /// permutation metadata and active batch sizes. `batch_first` has no effect
     /// on packed input. Dropout is applied only between recurrent layers.
     pub fn forward_packed(
@@ -15921,6 +15990,7 @@ impl LSTM {
         h_0: Option<TensorNodeId>,
         c_0: Option<TensorNodeId>,
     ) -> Result<PackedLSTMOutput, AutogradError> {
+        self.validate_projection_weights(session, input.data)?;
         let spec = PackedRecurrentSpec {
             input_size: self.input_size,
             hidden_size: self.hidden_size,
@@ -15937,7 +16007,7 @@ impl LSTM {
         let (output, states) = forward_packed_recurrent(
             session,
             input,
-            &[h_0, c_0],
+            &[(h_0, self.output_size()), (c_0, self.hidden_size)],
             spec,
             |session, cell, input, state| {
                 let (h, c) = self.cells[cell].forward_cell(session, input, state[0], state[1])?;
@@ -15958,7 +16028,7 @@ impl LSTM {
     /// dimension, regardless of `batch_first`.
     ///
     /// * `input` - input tensor `[seq_len, batch, input_size]` (or `[batch, seq_len, input_size]` if `batch_first`)
-    /// * `h_0` - optional initial hidden state `[num_layers * num_directions, batch, hidden_size]`
+    /// * `h_0` - optional initial hidden state `[num_layers * num_directions, batch, output_size]`
     /// * `c_0` - optional initial cell state `[num_layers * num_directions, batch, hidden_size]`
     ///
     /// Returns `LSTMOutput { output, h_n, c_n }`.
@@ -15969,6 +16039,7 @@ impl LSTM {
         h_0: Option<TensorNodeId>,
         c_0: Option<TensorNodeId>,
     ) -> Result<LSTMOutput, AutogradError> {
+        self.validate_projection_weights(session, input)?;
         let num_directions: usize = if self.bidirectional { 2 } else { 1 };
 
         let total_layers =
@@ -15978,7 +16049,7 @@ impl LSTM {
             input,
             [h_0, c_0],
             self.input_size,
-            self.hidden_size,
+            [self.output_size(), self.hidden_size],
             total_layers,
             self.batch_first,
         )?;
@@ -16109,6 +16180,10 @@ impl LSTM {
                     inputs[0], h_0, c_0, cell.w_ih, cell.w_hh, cell.b_ih, cell.b_hh,
                 ],
             )?
+            && match cell.w_hr {
+                Some(weight) => recurrent_cpu_f64(session, &[weight])?,
+                None => true,
+            }
         {
             return self.run_direction_no_grad(session, cell, inputs, h_0, c_0, reverse);
         }
@@ -16122,28 +16197,27 @@ impl LSTM {
         // projection is bit-for-bit identical to the per-timestep matmul.
         let w_ih_t = cell.w_ih_transposed(session)?;
         let w_hh_t = cell.w_hh_transposed(session)?;
+        let w_hr_t = cell
+            .w_hr
+            .map(|w| session.tensor_transpose(w, 0, 1))
+            .transpose()?;
         let batch_size = session.tensor_shape(inputs[0])?[0];
         let stacked = session.tensor_cat(inputs, 0)?;
         let xw_all = session.tensor_matmul(stacked, w_ih_t)?;
 
+        for step in 0..seq_len {
+            let t = if reverse { seq_len - 1 - step } else { step };
+            let xw = session.tensor_narrow(xw_all, 0, t * batch_size, batch_size)?;
+            let (raw_h, new_c) = cell.forward_cell_projected(session, xw, h, c, w_hh_t)?;
+            h = match w_hr_t {
+                Some(weight) => session.tensor_matmul(raw_h, weight)?,
+                None => raw_h,
+            };
+            c = new_c;
+            outputs.push(h);
+        }
         if reverse {
-            for t in (0..seq_len).rev() {
-                let xw = session.tensor_narrow(xw_all, 0, t * batch_size, batch_size)?;
-                let (h_new, c_new) = cell.forward_cell_projected(session, xw, h, c, w_hh_t)?;
-                outputs.push(h_new);
-                h = h_new;
-                c = c_new;
-            }
-            // Reverse outputs so they align with the forward time ordering
             outputs.reverse();
-        } else {
-            for t in 0..seq_len {
-                let xw = session.tensor_narrow(xw_all, 0, t * batch_size, batch_size)?;
-                let (h_new, c_new) = cell.forward_cell_projected(session, xw, h, c, w_hh_t)?;
-                outputs.push(h_new);
-                h = h_new;
-                c = c_new;
-            }
         }
 
         Ok((outputs, h, c))
@@ -16181,6 +16255,10 @@ impl LSTM {
         let stacked_vals = session.tensor_values(stacked)?;
         let w_ih = session.tensor_values(cell.w_ih)?;
         let w_hh = session.tensor_values(cell.w_hh)?;
+        let w_hr = cell
+            .w_hr
+            .map(|weight| session.tensor_values(weight))
+            .transpose()?;
         let b_ih = session.tensor_values(cell.b_ih)?;
         let b_hh = session.tensor_values(cell.b_hh)?;
         let mut h = session.tensor_values(h_0)?;
@@ -16197,41 +16275,55 @@ impl LSTM {
         );
 
         let mut outputs_raw: Vec<Vec<f64>> = vec![Vec::new(); seq_len];
-        let step =
-            |t: usize, h: &mut Vec<f64>, c: &mut Vec<f64>, outputs_raw: &mut Vec<Vec<f64>>| {
-                let hw = ft_kernel_cpu::linear_tensor_f64(h, &w_hh, None, batch, h_size, four_h);
-                let mut h_new = vec![0.0f64; batch * h_size];
-                let mut c_new = vec![0.0f64; batch * h_size];
-                for b in 0..batch {
-                    let xw_base = (t * batch + b) * four_h;
-                    let hw_base = b * four_h;
-                    for j in 0..h_size {
-                        let gi = xw_all[xw_base + j] + hw[hw_base + j] + b_ih[j] + b_hh[j];
-                        let gf = xw_all[xw_base + h_size + j]
-                            + hw[hw_base + h_size + j]
-                            + b_ih[h_size + j]
-                            + b_hh[h_size + j];
-                        let gg = xw_all[xw_base + 2 * h_size + j]
-                            + hw[hw_base + 2 * h_size + j]
-                            + b_ih[2 * h_size + j]
-                            + b_hh[2 * h_size + j];
-                        let go = xw_all[xw_base + 3 * h_size + j]
-                            + hw[hw_base + 3 * h_size + j]
-                            + b_ih[3 * h_size + j]
-                            + b_hh[3 * h_size + j];
-                        let i_g = 1.0 / (1.0 + (-gi).exp());
-                        let f_g = 1.0 / (1.0 + (-gf).exp());
-                        let g_g = gg.tanh();
-                        let o_g = 1.0 / (1.0 + (-go).exp());
-                        let c_val = f_g * c[b * h_size + j] + i_g * g_g;
-                        c_new[b * h_size + j] = c_val;
-                        h_new[b * h_size + j] = o_g * c_val.tanh();
-                    }
+        let step = |t: usize,
+                    h: &mut Vec<f64>,
+                    c: &mut Vec<f64>,
+                    outputs_raw: &mut Vec<Vec<f64>>| {
+            let hw =
+                ft_kernel_cpu::linear_tensor_f64(h, &w_hh, None, batch, cell.output_size, four_h);
+            let mut h_new = vec![0.0f64; batch * h_size];
+            let mut c_new = vec![0.0f64; batch * h_size];
+            for b in 0..batch {
+                let xw_base = (t * batch + b) * four_h;
+                let hw_base = b * four_h;
+                for j in 0..h_size {
+                    let gi = xw_all[xw_base + j] + hw[hw_base + j] + b_ih[j] + b_hh[j];
+                    let gf = xw_all[xw_base + h_size + j]
+                        + hw[hw_base + h_size + j]
+                        + b_ih[h_size + j]
+                        + b_hh[h_size + j];
+                    let gg = xw_all[xw_base + 2 * h_size + j]
+                        + hw[hw_base + 2 * h_size + j]
+                        + b_ih[2 * h_size + j]
+                        + b_hh[2 * h_size + j];
+                    let go = xw_all[xw_base + 3 * h_size + j]
+                        + hw[hw_base + 3 * h_size + j]
+                        + b_ih[3 * h_size + j]
+                        + b_hh[3 * h_size + j];
+                    let i_g = 1.0 / (1.0 + (-gi).exp());
+                    let f_g = 1.0 / (1.0 + (-gf).exp());
+                    let g_g = gg.tanh();
+                    let o_g = 1.0 / (1.0 + (-go).exp());
+                    let c_val = f_g * c[b * h_size + j] + i_g * g_g;
+                    c_new[b * h_size + j] = c_val;
+                    h_new[b * h_size + j] = o_g * c_val.tanh();
                 }
-                outputs_raw[t] = h_new.clone();
-                *h = h_new;
-                *c = c_new;
+            }
+            let h_new = match &w_hr {
+                Some(weight) => ft_kernel_cpu::linear_tensor_f64(
+                    &h_new,
+                    weight,
+                    None,
+                    batch,
+                    h_size,
+                    cell.output_size,
+                ),
+                None => h_new,
             };
+            outputs_raw[t] = h_new.clone();
+            *h = h_new;
+            *c = c_new;
+        };
 
         if reverse {
             for t in (0..seq_len).rev() {
@@ -16245,9 +16337,9 @@ impl LSTM {
 
         let mut outputs = Vec::with_capacity(seq_len);
         for out in outputs_raw {
-            outputs.push(session.tensor_variable(out, vec![batch, h_size], false)?);
+            outputs.push(session.tensor_variable(out, vec![batch, cell.output_size], false)?);
         }
-        let h_n = session.tensor_variable(h, vec![batch, h_size], false)?;
+        let h_n = session.tensor_variable(h, vec![batch, cell.output_size], false)?;
         let c_n = session.tensor_variable(c, vec![batch, h_size], false)?;
         Ok((outputs, h_n, c_n))
     }
@@ -16262,6 +16354,45 @@ impl LSTM {
     #[must_use]
     pub fn hidden_size(&self) -> usize {
         self.hidden_size
+    }
+
+    /// Width of the optional recurrent projection, or zero for a standard LSTM.
+    #[must_use]
+    pub fn proj_size(&self) -> usize {
+        self.proj_size
+    }
+
+    /// Hidden/output width per direction, accounting for the optional projection.
+    #[must_use]
+    pub fn output_size(&self) -> usize {
+        if self.proj_size == 0 {
+            self.hidden_size
+        } else {
+            self.proj_size
+        }
+    }
+
+    fn validate_projection_weights(
+        &self,
+        session: &FrankenTorchSession,
+        input: TensorNodeId,
+    ) -> Result<(), AutogradError> {
+        if self.proj_size == 0 {
+            return Ok(());
+        }
+        let dtype = session.tensor_dtype(input)?;
+        let device = session.tensor_device(input)?;
+        for weight in self.cells.iter().filter_map(|cell| cell.w_hr) {
+            if session.tensor_shape(weight)? != [self.proj_size, self.hidden_size]
+                || session.tensor_dtype(weight)? != dtype
+                || session.tensor_device(weight)? != device
+            {
+                return Err(incompatible_error(
+                    "LSTM projection weight must match [proj_size, hidden_size], input dtype, and device",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Get the number of layers.
@@ -16299,7 +16430,7 @@ impl Module for LSTM {
         recurrent_parameter_slots(
             self.cells
                 .iter()
-                .map(|cell| [cell.w_ih, cell.w_hh, cell.b_ih, cell.b_hh]),
+                .map(|cell| ([cell.w_ih, cell.w_hh, cell.b_ih, cell.b_hh], cell.w_hr)),
             self.bidirectional,
         )
     }
@@ -16506,7 +16637,7 @@ impl GRU {
         let (output, states) = forward_packed_recurrent(
             session,
             input,
-            &[h_0],
+            &[(h_0, self.hidden_size)],
             spec,
             |session, cell, input, state| {
                 Ok(vec![
@@ -16544,7 +16675,7 @@ impl GRU {
             input,
             [h_0],
             self.input_size,
-            self.hidden_size,
+            [self.hidden_size],
             total_layers,
             self.batch_first,
         )?;
@@ -16808,7 +16939,7 @@ impl Module for GRU {
         recurrent_parameter_slots(
             self.cells
                 .iter()
-                .map(|cell| [cell.w_ih, cell.w_hh, cell.b_ih, cell.b_hh]),
+                .map(|cell| ([cell.w_ih, cell.w_hh, cell.b_ih, cell.b_hh], None)),
             self.bidirectional,
         )
     }
@@ -17022,7 +17153,7 @@ impl RNN {
         let (output, states) = forward_packed_recurrent(
             session,
             input,
-            &[h_0],
+            &[(h_0, self.hidden_size)],
             spec,
             |session, cell, input, state| {
                 Ok(vec![
@@ -17060,7 +17191,7 @@ impl RNN {
             input,
             [h_0],
             self.input_size,
-            self.hidden_size,
+            [self.hidden_size],
             total_layers,
             self.batch_first,
         )?;
@@ -17311,7 +17442,7 @@ impl Module for RNN {
         recurrent_parameter_slots(
             self.cells
                 .iter()
-                .map(|cell| [cell.w_ih, cell.w_hh, cell.b_ih, cell.b_hh]),
+                .map(|cell| ([cell.w_ih, cell.w_hh, cell.b_ih, cell.b_hh], None)),
             self.bidirectional,
         )
     }
