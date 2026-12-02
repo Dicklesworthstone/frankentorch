@@ -5595,6 +5595,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Sigmoid { input },
         });
+        self.save_activation_value(out, out);
 
         Ok((
             out,
@@ -5642,6 +5643,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Tanh { input },
         });
+        self.save_activation_value(out, out);
 
         Ok((
             out,
@@ -6491,6 +6493,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Gelu { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6535,6 +6538,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Silu { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6579,6 +6583,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::LeakyRelu { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6623,6 +6628,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Elu { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6799,6 +6805,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Hardswish { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6843,6 +6850,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Hardsigmoid { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6887,6 +6895,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Hardtanh { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6931,6 +6940,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Softplus { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6975,6 +6985,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Mish { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -8575,6 +8586,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Softmax { input, dim },
         });
+        self.save_activation_value(out, out);
 
         Ok((
             out,
@@ -8621,6 +8633,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::LogSoftmax { input, dim },
         });
+        self.save_activation_value(out, out);
 
         Ok((
             out,
@@ -9675,6 +9688,16 @@ impl TensorTape {
             },
         });
         Ok(out)
+    }
+
+    /// Capture the version of the forward input or result used by this
+    /// activation's backward. Both nodes already exist on this tape.
+    fn save_activation_value(&mut self, output: TensorNodeId, saved: TensorNodeId) {
+        if self.nodes[output.0].requires_grad {
+            let version = self.nodes[saved.0].tensor.version();
+            self.native_input_versions
+                .insert(output.0, vec![(saved, version)]);
+        }
     }
 
     /// Register original operands whose saved values a composed operation needs
@@ -19158,19 +19181,30 @@ impl TensorTape {
                     });
                 }
                 TensorNodeOp::Softplus { input } => {
-                    // d(softplus(x))/dx = sigmoid(x). Using the output y = softplus(x) >= 0,
-                    // sigmoid(x) = 1 - exp(-y), which is numerically stable (exp argument <= 0)
-                    // and composes from cg primitives so the gradient node depends on the input.
-                    // Double-backward is then correct: softplus''(x) = sigmoid(x)*(1-sigmoid(x))
-                    // is nonzero; a detached leaf dropped it.
-                    let shape = self.nodes[input.0].tensor.meta().shape().to_vec();
-                    let numel =
-                        Self::checked_shape_numel(&shape, "softplus backward shape overflow")?;
-                    let one = self.leaf(vec![1.0; numel], shape, false)?;
-                    let neg_out = self.cg_neg(node_id)?;
-                    let exp_neg_out = self.cg_exp(neg_out)?;
-                    let sigmoid = self.cg_sub(one, exp_neg_out)?;
-                    let grad_in = self.cg_mul(incoming_id, sigmoid)?;
+                    // The native backward saves x. Its linear branch starts
+                    // above 20; PyTorch's double backward masks curvature
+                    // starting at 20 itself.
+                    let x = self.cg_to_f64(input)?;
+                    let sigmoid = self.sigmoid(x, ExecutionMode::Strict)?.0;
+                    let values = self.nodes[x.0].tensor.contiguous_values_as_f64()?;
+                    let slope = if values.iter().any(|&v| v >= 20.0) {
+                        let shape = self.nodes[x.0].tensor.meta().shape().to_vec();
+                        let saturated = values
+                            .iter()
+                            .map(|&v| if v >= 20.0 { 1.0 } else { 0.0 })
+                            .collect();
+                        let at_threshold = 1.0 / (1.0 + (-20.0_f64).exp());
+                        let constants = values
+                            .iter()
+                            .map(|&v| if v == 20.0 { at_threshold } else { 1.0 })
+                            .collect();
+                        let mask = self.leaf(saturated, shape.clone(), false)?;
+                        let flat = self.leaf(constants, shape, false)?;
+                        self.cg_where(mask, flat, sigmoid)?
+                    } else {
+                        sigmoid
+                    };
+                    let grad_in = self.cg_mul(incoming_id, slope)?;
                     self.cg_accumulate(input, &mut grad_nodes, grad_in)?;
                     Self::complete_dependency(&mut pending, input, &mut queue)?;
                     steps.push(TensorBackwardStep {
@@ -30672,6 +30706,100 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn activation_saved_values_reject_mutation_before_backward_side_effects() {
+        type Activation = fn(&mut TensorTape, TensorNodeId, ExecutionMode) -> TensorNodeId;
+        let input_saved: &[Activation] = &[
+            |t, x, m| t.gelu(x, m).unwrap().0,
+            |t, x, m| t.silu(x, m).unwrap().0,
+            |t, x, m| t.leaky_relu(x, m).unwrap().0,
+            |t, x, m| t.elu(x, m).unwrap().0,
+            |t, x, m| t.hardswish(x, m).unwrap().0,
+            |t, x, m| t.hardsigmoid(x, m).unwrap().0,
+            |t, x, m| t.hardtanh(x, m).unwrap().0,
+            |t, x, m| t.softplus(x, m).unwrap().0,
+            |t, x, m| t.mish(x, m).unwrap().0,
+        ];
+        let result_saved: &[Activation] = &[
+            |t, x, m| t.sigmoid(x, m).unwrap().0,
+            |t, x, m| t.tanh(x, m).unwrap().0,
+            |t, x, m| t.softmax(x, 0, m).unwrap().0,
+            |t, x, m| t.log_softmax(x, 0, m).unwrap().0,
+        ];
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for create_graph in [false, true] {
+                for (ops, saves_input) in [(input_saved, true), (result_saved, false)] {
+                    for op in ops {
+                        let mut tape = TensorTape::new();
+                        let x = tape.leaf(vec![-1.0, 2.0], vec![2], true).unwrap();
+                        let y = op(&mut tape, x, mode);
+                        let loss = tape.sum(y, mode).unwrap().0;
+                        let saved = if saves_input { x } else { y };
+                        tape.update_tensor_values(saved, vec![3.0, -4.0]).unwrap();
+                        tape.register_tensor_hook(loss, |_| panic!("version guard ran too late"))
+                            .unwrap();
+                        let count = tape.node_count();
+                        let options =
+                            BackwardOptions::for_mode(mode).with_create_graph(create_graph);
+                        assert!(matches!(
+                            tape.backward_with_options(loss, options),
+                            Err(AutogradError::BorrowedInputVersionMismatch { node, .. }) if node == saved
+                        ));
+                        assert_eq!(tape.node_count(), count);
+                        assert!(tape.tensor_accumulated_gradient(x).unwrap().is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn activation_saved_values_allow_changes_to_unused_tensor() {
+        for create_graph in [false, true] {
+            let mode = ExecutionMode::Strict;
+            let options = BackwardOptions::for_mode(mode).with_create_graph(create_graph);
+            let mut tape = TensorTape::new();
+            let x = tape.leaf_f32(vec![0.0], vec![1], true).unwrap();
+            let y = tape.sigmoid(x, mode).unwrap().0;
+            tape.update_tensor_values_f32(x, vec![2.0]).unwrap();
+            assert_eq!(
+                tape.backward_with_options(y, options).unwrap().gradient(x),
+                Some(&[0.25][..])
+            );
+
+            let x = tape.leaf(vec![0.0], vec![1], true).unwrap();
+            let y = tape.silu(x, mode).unwrap().0;
+            tape.update_tensor_values(y, vec![2.0]).unwrap();
+            assert_eq!(
+                tape.backward_with_options(y, options).unwrap().gradient(x),
+                Some(&[0.5][..])
+            );
+        }
+    }
+
+    #[test]
+    fn activation_saved_softplus_input_controls_tail_and_threshold_curvature() {
+        let mut tape = TensorTape::new();
+        let x = tape
+            .leaf(vec![-50.0, 0.0, 20.0, 21.0], vec![4], true)
+            .unwrap();
+        let y = tape.softplus(x, ExecutionMode::Strict).unwrap().0;
+        // Neither backward needs the forward result bytes.
+        tape.update_tensor_values(y, vec![1.0; 4]).unwrap();
+        let first = tape
+            .backward_with_options(y, BackwardOptions::strict_default().with_create_graph(true))
+            .unwrap();
+        let tail = 1.0 / (1.0 + 50.0_f64.exp());
+        let threshold = 1.0 / (1.0 + (-20.0_f64).exp());
+        let grad = first.gradient(x).unwrap();
+        assert!((grad[0] / tail - 1.0).abs() < 1e-12);
+        assert_eq!(&grad[1..], &[0.5, threshold, 1.0]);
+        let second = tape.backward(first.gradient_node(x).unwrap()).unwrap();
+        let curvature = second.gradient(x).unwrap();
+        assert!((curvature[0] / tail - 1.0).abs() < 1e-12);
+        assert_eq!(&curvature[1..], &[0.25, 0.0, 0.0]);
     }
 
     // ── f32 dtype tests ──────────────────────────────────────────────
