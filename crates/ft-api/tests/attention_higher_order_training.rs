@@ -598,6 +598,58 @@ fn grouped_attention_validates_heads_before_sampling_or_recording() {
 }
 
 #[test]
+fn grouped_attention_fused_inference_validates_logical_masks_and_devices() {
+    let shapes: [&[usize]; 4] = [&[2, 2, 1, 1], &[2, 1, 2, 1], &[2, 1, 2, 1], &[1, 2]];
+    let data = [
+        vec![0.0; 4],
+        vec![0.0; 4],
+        vec![1.0, 3.0, 5.0, 7.0],
+        vec![0.0, f64::NEG_INFINITY],
+    ];
+    for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+        let mut s = FrankenTorchSession::new(mode);
+        for foreign in [None, Some(0), Some(1), Some(2), Some(3)] {
+            let [q, k, v, m]: [TensorNodeId; 4] = std::array::from_fn(|index| {
+                let device = if Some(index) == foreign {
+                    Device::Cpu
+                } else {
+                    Device::Metal
+                };
+                let storage = DenseTensor::from_contiguous_values(
+                    data[index].clone(),
+                    shapes[index].to_vec(),
+                    device,
+                )
+                .unwrap();
+                s.tensor_variable_from_storage(storage, false)
+            });
+            let before = s.autograd_graph_node_count();
+            let output =
+                s.scaled_dot_product_attention_full(q, k, v, Some(m), 0.0, false, None, true);
+            if foreign.is_some() {
+                assert!(output.is_err());
+                assert_eq!(s.autograd_graph_node_count(), before);
+            } else {
+                let output = output.unwrap();
+                assert_eq!(s.tensor_device(output).unwrap(), Device::Metal);
+                assert_eq!(values(&s, output), [1.0, 1.0, 5.0, 5.0]);
+                // B*H equals four, but [4,1,2] cannot broadcast to [2,2,1,2].
+                let mask =
+                    DenseTensor::from_contiguous_values(vec![0.0; 8], vec![4, 1, 2], Device::Metal)
+                        .unwrap();
+                let bad = s.tensor_variable_from_storage(mask, false);
+                let before = s.autograd_graph_node_count();
+                assert!(
+                    s.scaled_dot_product_attention_full(q, k, v, Some(bad), 0.0, false, None, true)
+                        .is_err()
+                );
+                assert_eq!(s.autograd_graph_node_count(), before);
+            }
+        }
+    }
+}
+
+#[test]
 fn native_attention_preserves_saved_operand_version_checks_in_both_backwards() {
     for dtype in [DType::F64, DType::F32] {
         for create_graph in [false, true] {

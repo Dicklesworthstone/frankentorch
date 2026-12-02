@@ -8182,6 +8182,38 @@ impl FrankenTorchSession {
         self.tensor_add(scaled_input, scaled)
     }
 
+    fn sdpa_device(
+        &self,
+        query: TensorNodeId,
+        key: TensorNodeId,
+        value: TensorNodeId,
+        mask: Option<TensorNodeId>,
+    ) -> Result<Device, AutogradError> {
+        let device = self.tensor_device(query)?;
+        if self.tensor_device(key)? != device || self.tensor_device(value)? != device {
+            return Err(Self::incompatible_tensor_args(
+                "scaled_dot_product_attention: query, key and value must have the same device",
+            ));
+        }
+        if let Some(mask) = mask
+            && self.tensor_device(mask)? != device
+        {
+            return Err(Self::incompatible_tensor_args(
+                "scaled_dot_product_attention: attn_mask must be on the query device",
+            ));
+        }
+        Ok(device)
+    }
+
+    fn validate_sdpa_mask_shape(scores: &[usize], mask: &[usize]) -> Result<(), AutogradError> {
+        if Self::broadcast_shape(scores, mask)? != scores {
+            return Err(Self::incompatible_tensor_args(
+                "scaled_dot_product_attention: attn_mask must broadcast to the attention scores",
+            ));
+        }
+        Ok(())
+    }
+
     /// Validate and normalize the inputs shared by both SDPA entry points.
     /// Batch dimensions must broadcast axis by axis: equal flattened batch
     /// volumes do not imply equal attention batches. Only actual broadcasts
@@ -8212,7 +8244,6 @@ impl FrankenTorchSession {
             ));
         }
         let dtype = self.tensor_dtype(query)?;
-        let device = self.tensor_device(query)?;
         if !dtype.is_floating_point()
             || self.tensor_dtype(key)? != dtype
             || self.tensor_dtype(value)? != dtype
@@ -8221,11 +8252,7 @@ impl FrankenTorchSession {
                 "scaled_dot_product_attention: query, key and value must have the same floating dtype",
             ));
         }
-        if self.tensor_device(key)? != device || self.tensor_device(value)? != device {
-            return Err(Self::incompatible_tensor_args(
-                "scaled_dot_product_attention: query, key and value must have the same device",
-            ));
-        }
+        self.sdpa_device(query, key, value, attn_mask)?;
         let q_shape = &shapes[0];
         let k_shape = &shapes[1];
         let v_shape = &shapes[2];
@@ -8256,17 +8283,8 @@ impl FrankenTorchSession {
                     "scaled_dot_product_attention: additive attn_mask must be float32 or the query dtype",
                 ));
             }
-            if self.tensor_device(mask)? != device {
-                return Err(Self::incompatible_tensor_args(
-                    "scaled_dot_product_attention: attn_mask must be on the query device",
-                ));
-            }
             let mask_shape = self.tensor_shape(mask)?;
-            if Self::broadcast_shape(&scores_shape, &mask_shape)? != scores_shape {
-                return Err(Self::incompatible_tensor_args(
-                    "scaled_dot_product_attention: attn_mask must broadcast to the attention scores",
-                ));
-            }
+            Self::validate_sdpa_mask_shape(&scores_shape, &mask_shape)?;
             if mask_dtype != dtype {
                 Some(self.tensor_to_dtype(mask, dtype)?)
             } else {
@@ -44229,6 +44247,12 @@ impl FrankenTorchSession {
                         && d_k_dim > 0
                         && d_v > 0
                     {
+                        // A flattened [B*H, L, S] buffer can fit this kernel
+                        // even when it cannot broadcast to the logical score shape.
+                        let mut scores_shape = q_shape.clone();
+                        scores_shape[nd - 1] = seq_k;
+                        Self::validate_sdpa_mask_shape(&scores_shape, &m_shape)?;
+                        let device = self.sdpa_device(query, key, value, attn_mask)?;
                         let scale_factor = scale.unwrap_or(1.0 / (d_k_dim as f64).sqrt());
                         let mut out_shape = q_shape.clone();
                         out_shape[nd - 1] = d_v;
@@ -44253,7 +44277,8 @@ impl FrankenTorchSession {
                                 mbs,
                             )
                         };
-                        return self.tensor_variable(out, out_shape, false);
+                        let tensor = DenseTensor::from_contiguous_values(out, out_shape, device)?;
+                        return Ok(self.tensor_variable_from_storage(tensor, false));
                     }
                 }
             }
