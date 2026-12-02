@@ -170,6 +170,7 @@ jobs:
           cargo test --locked -j 1
           -p frankentorch-core -p ft-data -p frankentorch-autograd -p ft-nn -p ft-serialize --lib --
           dataloader_stacks_ dataloader_checkpoint_ transforms_normalize_and_scale_strided_
+          custom_collator_ failed_custom_collation_ activation_saved_
           strided_matmul_preserves_ strided_dot_and_outer_ tensor_values_len_
           dense_view_ tensor_mul_scalar_ mha_distinct_kdim_vdim_ onnx_ safetensors_
 
@@ -178,7 +179,7 @@ jobs:
           cargo test --locked -j 1 -p frankentorch-api --test classification_nd_training_parity
           cargo test --locked -j 1 -p ft-nn --test mixed_norm_training
           cargo test --locked -j 1 -p ft-nn --lib unbatched_attention_
-          cargo test --locked -j 1 -p ft-optim --lib adafactor_
+          cargo test --locked -j 1 -p ft-optim --lib -- adafactor_ grad_scaler_
 
       - name: Metric-learning losses and gradients
         run: cargo test --locked -j 1 -p frankentorch-api -p ft-nn --test metric_learning_contracts

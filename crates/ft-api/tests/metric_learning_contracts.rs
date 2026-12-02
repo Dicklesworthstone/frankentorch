@@ -338,7 +338,15 @@ fn metric_learning_preflight_is_atomic() {
     let p = variable(&mut session, &[0.0; 4], &[2, 2], DType::F32, true);
     let n = variable(&mut session, &[0.0; 6], &[3, 2], DType::F32, true);
     let rank_mismatch = variable(&mut session, &[0.0, 0.0], &[2], DType::F32, true);
-    let integers = variable(&mut session, &[1.0, 2.0], &[1, 2], DType::I64, false);
+    // Complex tensors can reach the operator, which accepts only real floats.
+    // Integer storage is rejected earlier, at DenseTensor construction.
+    let complex = DenseTensor::from_contiguous_values_complex64(
+        vec![ft_core::Complex64::new(1.0, 0.0); 2],
+        vec![1, 2],
+        Device::Cpu,
+    )
+    .unwrap();
+    let complex = session.tensor_variable_from_storage(complex, false);
     let empty = variable(&mut session, &[], &[2, 0], DType::F32, true);
     let boundary = session.autograd_graph_node_count();
     assert!(
@@ -367,7 +375,7 @@ fn metric_learning_preflight_is_atomic() {
     assert_eq!(session.autograd_graph_node_count(), boundary);
     assert!(
         session
-            .tensor_pairwise_distance(a, integers, 2.0, 1e-6)
+            .tensor_pairwise_distance(a, complex, 2.0, 1e-6)
             .is_err()
     );
     assert_eq!(session.autograd_graph_node_count(), boundary);

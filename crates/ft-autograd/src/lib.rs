@@ -18213,9 +18213,15 @@ impl TensorTape {
                     let incoming_val = self.nodes[incoming_id.0]
                         .tensor
                         .contiguous_values_as_f64()?[0];
-                    let expanded_data = vec![incoming_val; input_numel];
-                    let expanded =
-                        self.cg_expand(incoming_id, expanded_data, input_shape.clone())?;
+                    // Full reductions return [1] even for a rank-zero input.
+                    // Preserve the singleton rank change as a reshape so that
+                    // differentiating this backward can restore the seed shape.
+                    let expanded = if input_numel == 1 {
+                        self.cg_reshape(incoming_id, input_shape.clone())?
+                    } else {
+                        let expanded_data = vec![incoming_val; input_numel];
+                        self.cg_expand(incoming_id, expanded_data, input_shape.clone())?
+                    };
                     let n_leaf =
                         self.leaf(vec![input_numel as f64; input_numel], input_shape, false)?;
                     let grad_in = self.cg_div(expanded, n_leaf)?;
