@@ -7363,49 +7363,7 @@ impl Module for CELU {
         session: &mut FrankenTorchSession,
         input: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        // Compose CELU through autograd primitives so the backward
-        // pass actually flows through the input. The previous body
-        // extracted tensor_values and rebuilt a requires_grad=false
-        // leaf, severing the tape — same severed-autograd pattern
-        // recently fixed for SELU / Threshold / Hardtanh / Unfold /
-        // Fold and the index_* / scatter_* family.
-        //
-        // CELU(x) = max(0, x) + min(0, alpha * (exp(x/alpha) - 1))
-        // is equivalent to
-        //     where(x >= 0, x, alpha * (exp(x/alpha) - 1))
-        // which composes through tensor_where, tensor_div / tensor_mul
-        // by a constant alpha tensor, tensor_exp, and tensor_sub —
-        // all autograd-aware.
-        //
-        // Backward correctness (chain rule through the composition):
-        //   x >= 0: grad_x = grad_out * 1 (via the `x` branch of where)
-        //                    + grad_out * 0 * d(neg)/dx (the neg branch
-        //                                                is masked out)
-        //                  = grad_out                        ← analytic
-        //   x <  0: grad_x = grad_out * 0           (`x` branch masked)
-        //                    + grad_out * 1 * (alpha * (1/alpha) *
-        //                                      exp(x/alpha))
-        //                  = grad_out * exp(x/alpha)         ← analytic
-        // The continuity at x=0 is preserved because both branches
-        // give the same derivative there.
-        if !self.alpha.is_finite() || self.alpha == 0.0 {
-            return Err(AutogradError::Dispatch(DispatchError::Key(
-                DispatchKeyError::IncompatibleSet {
-                    reason: "CELU: alpha must be finite and non-zero",
-                },
-            )));
-        }
-        let input_shape = session.tensor_shape(input)?;
-        let alpha_tensor = session.full(input_shape.clone(), self.alpha, false)?;
-        let scaled = session.tensor_div(input, alpha_tensor)?;
-        let exp_scaled = session.tensor_exp(scaled)?;
-        let ones = session.full(input_shape.clone(), 1.0, false)?;
-        let exp_minus_one = session.tensor_sub(exp_scaled, ones)?;
-        let alpha_factor = session.full(input_shape.clone(), self.alpha, false)?;
-        let neg_branch = session.tensor_mul(alpha_factor, exp_minus_one)?;
-        let zeros = session.full(input_shape, 0.0, false)?;
-        let mask = session.tensor_ge(input, zeros)?;
-        session.tensor_where(mask, input, neg_branch)
+        session.tensor_celu(input, self.alpha)
     }
 
     fn parameters(&self) -> Vec<TensorNodeId> {
@@ -7492,11 +7450,7 @@ impl Module for Threshold {
         session: &mut FrankenTorchSession,
         input: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        let shape = session.tensor_shape(input)?;
-        let threshold = session.full(shape.clone(), self.threshold, false)?;
-        let mask = session.tensor_gt(input, threshold)?;
-        let replacement = session.full(shape, self.value, false)?;
-        session.tensor_where(mask, input, replacement)
+        session.tensor_threshold(input, self.threshold, self.value)
     }
 
     fn parameters(&self) -> Vec<TensorNodeId> {
@@ -7517,34 +7471,7 @@ impl Module for SELU {
         session: &mut FrankenTorchSession,
         input: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        // PyTorch SELU constants (matches torch.nn.functional.selu).
-        const ALPHA: f64 = 1.6732632423543772;
-        const SCALE: f64 = 1.0507009873554805;
-
-        // Compose SELU through autograd primitives so the backward
-        // pass actually flows through the input. The previous
-        // implementation read `tensor_values` and rebuilt a fresh
-        // leaf with `requires_grad=false`, which severed the tape and
-        // silently zeroed gradients for any upstream parameter.
-        //
-        // SELU(x) = scale * (alpha * elu(x; alpha=1) + (1 - alpha) * relu(x))
-        //
-        // Verification:
-        //   x >= 0:  alpha*x + (1 - alpha)*x = x       → scale * x
-        //   x <  0:  alpha*(e^x - 1) + (1 - alpha)*0   → scale * alpha * (e^x - 1)
-        //
-        // Both match torch.nn.functional.selu's piecewise definition,
-        // and tensor_elu / tensor_relu both have full autograd support.
-        let shape = session.tensor_shape(input)?;
-        let elu_x = session.tensor_elu(input)?;
-        let relu_x = session.tensor_relu(input)?;
-        let alpha_t = session.full(shape.clone(), ALPHA, false)?;
-        let one_minus_alpha_t = session.full(shape.clone(), 1.0 - ALPHA, false)?;
-        let scale_t = session.full(shape, SCALE, false)?;
-        let alpha_elu = session.tensor_mul(alpha_t, elu_x)?;
-        let omalpha_relu = session.tensor_mul(one_minus_alpha_t, relu_x)?;
-        let blended = session.tensor_add(alpha_elu, omalpha_relu)?;
-        session.tensor_mul(scale_t, blended)
+        session.tensor_selu(input)
     }
 
     fn parameters(&self) -> Vec<TensorNodeId> {
@@ -7622,35 +7549,7 @@ impl Module for Softshrink {
             )));
         }
 
-        // Softshrink(x) = x - λ  if x > λ
-        //               = x + λ  if x < -λ
-        //               = 0      otherwise
-        //
-        // Composed as
-        //     where(x > λ,
-        //           x - λ,
-        //           where(x < -λ, x + λ, 0))
-        //
-        // Backward delivers the analytical adjoint piecewise: 1 in
-        // both shifted regions, 0 in the dead-zone — the chain rule
-        // through tensor_sub / tensor_add / tensor_where takes care
-        // of it without bespoke kernels.
-        let shape = session.tensor_shape(input)?;
-        let lambda_t = session.full(shape.clone(), self.lambda, false)?;
-        let neg_lambda_t = session.full(shape.clone(), -self.lambda, false)?;
-        // Positive shift: x - λ
-        let pos_branch = session.tensor_sub(input, lambda_t)?;
-        // Negative shift: x + λ
-        let neg_lambda_factor = session.full(shape.clone(), self.lambda, false)?;
-        let neg_branch = session.tensor_add(input, neg_lambda_factor)?;
-        let zeros = session.full(shape.clone(), 0.0, false)?;
-        // mask_neg = (x < -λ); inner = where(mask_neg, neg_branch, 0)
-        let mask_neg = session.tensor_lt(input, neg_lambda_t)?;
-        let inner = session.tensor_where(mask_neg, neg_branch, zeros)?;
-        // mask_pos = (x > λ); outer = where(mask_pos, pos_branch, inner)
-        let lambda_t2 = session.full(shape, self.lambda, false)?;
-        let mask_pos = session.tensor_gt(input, lambda_t2)?;
-        session.tensor_where(mask_pos, pos_branch, inner)
+        session.tensor_softshrink(input, self.lambda)
     }
 
     fn parameters(&self) -> Vec<TensorNodeId> {
@@ -7692,17 +7591,7 @@ impl Module for Hardshrink {
             )));
         }
 
-        // Hardshrink(x) = x if |x| > λ else 0.
-        // Compose through tensor_abs + tensor_gt + tensor_where.
-        // Backward is automatically piecewise-constant: 1 in the
-        // |x| > λ region, 0 elsewhere — matching the analytical
-        // adjoint of this piecewise-linear activation.
-        let shape = session.tensor_shape(input)?;
-        let abs_x = session.tensor_abs(input)?;
-        let lambda_t = session.full(shape.clone(), self.lambda, false)?;
-        let mask = session.tensor_gt(abs_x, lambda_t)?;
-        let zeros = session.full(shape, 0.0, false)?;
-        session.tensor_where(mask, input, zeros)
+        session.tensor_hardshrink(input, self.lambda)
     }
 
     fn parameters(&self) -> Vec<TensorNodeId> {
@@ -7747,14 +7636,7 @@ impl Module for Softsign {
         session: &mut FrankenTorchSession,
         input: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        // Softsign(x) = x / (1 + |x|). Composing through tensor_abs,
-        // tensor_add (with broadcast ones), and tensor_div yields the
-        // analytical derivative 1 / (1 + |x|)^2 via the chain rule.
-        let shape = session.tensor_shape(input)?;
-        let abs_x = session.tensor_abs(input)?;
-        let ones = session.full(shape, 1.0, false)?;
-        let denom = session.tensor_add(ones, abs_x)?;
-        session.tensor_div(input, denom)
+        session.tensor_softsign(input)
     }
 
     fn parameters(&self) -> Vec<TensorNodeId> {
@@ -8107,8 +7989,10 @@ impl Module for GroupNorm {
 
         // Reshape to [N, num_groups, channels_per_group * spatial] for per-group normalization
         let compute_input = session.tensor_to_dtype(input, dtype)?;
-        let reshaped =
-            session.tensor_reshape(compute_input, vec![batch_size, self.num_groups, group_numel])?;
+        let reshaped = session.tensor_reshape(
+            compute_input,
+            vec![batch_size, self.num_groups, group_numel],
+        )?;
 
         // Compute mean per group: mean_dim along dim=2 -> [N, num_groups]
         let mean = session.tensor_mean_dim(reshaped, 2)?;
@@ -21807,9 +21691,7 @@ impl Module for CosineSimilarity {
         session: &mut FrankenTorchSession,
         input: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        let norm = session.tensor_norm_dim(input, 2.0, self.dim)?;
-        let denom = session.tensor_clamp_min(norm, self.eps)?;
-        session.tensor_div(input, denom)
+        session.tensor_normalize(input, 2.0, self.dim, self.eps)
     }
 
     fn parameters(&self) -> Vec<TensorNodeId> {
@@ -21825,18 +21707,7 @@ impl CosineSimilarity {
         x1: TensorNodeId,
         x2: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        // dot = sum(x1 * x2, dim)
-        let prod = session.tensor_mul(x1, x2)?;
-        let dot = session.tensor_sum_dim(prod, self.dim)?;
-
-        // norms
-        let norm1 = session.tensor_norm_dim(x1, 2.0, self.dim)?;
-        let norm2 = session.tensor_norm_dim(x2, 2.0, self.dim)?;
-        let norm1 = session.tensor_clamp_min(norm1, self.eps)?;
-        let norm2 = session.tensor_clamp_min(norm2, self.eps)?;
-        let denom = session.tensor_mul(norm1, norm2)?;
-
-        session.tensor_div(dot, denom)
+        session.tensor_cosine_similarity(x1, x2, self.dim, self.eps)
     }
 }
 
@@ -33757,7 +33628,10 @@ mod tests {
                         ],
                     ),
                     (mha.v_proj.bias.unwrap(), vec![1., -2.]),
-                    (mha.out_proj.weight, vec![y[0], y[1], -2. * y[0], -2. * y[1]]),
+                    (
+                        mha.out_proj.weight,
+                        vec![y[0], y[1], -2. * y[0], -2. * y[1]],
+                    ),
                     (mha.out_proj.bias.unwrap(), vec![1., -2.]),
                 ] {
                     assert_typed_convolution_close(
@@ -35970,7 +35844,9 @@ mod tests {
         let logits = session
             .tensor_variable_f32(vec![0.0; 4], vec![2, 2], true)
             .unwrap();
-        let loss = CrossEntropyLoss.forward(&mut session, logits, &labels).unwrap();
+        let loss = CrossEntropyLoss
+            .forward(&mut session, logits, &labels)
+            .unwrap();
         assert!((session.tensor_values_lossy_f64(loss).unwrap()[0] - 2.0_f64.ln()).abs() < 1e-6);
         let report = session.tensor_backward(loss).unwrap();
         assert_eq!(report.gradient(logits).unwrap(), &[0.5, -0.5, 0.0, 0.0]);
@@ -35980,7 +35856,11 @@ mod tests {
         let loss = NLLLoss.forward(&mut session, input, &labels).unwrap();
         assert_eq!(session.tensor_values(loss).unwrap(), vec![3.0]);
         assert_eq!(
-            session.tensor_backward(loss).unwrap().gradient(input).unwrap(),
+            session
+                .tensor_backward(loss)
+                .unwrap()
+                .gradient(input)
+                .unwrap(),
             &[0.0, -1.0, 0.0, 0.0]
         );
     }

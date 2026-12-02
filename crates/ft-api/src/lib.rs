@@ -58,9 +58,9 @@ use ft_autograd::{
     masked_conv2d::{Conv2dMaskPlan, multiply_forward_f64},
 };
 use ft_core::{
-    BFloat16, Complex64, Complex128, DType, DenseI64Tensor, DenseTensor, Device, ExecutionMode,
-    Float16, SparseCOOTensor, SparseCSRTensor, SparseTensorError, TensorCompatError, TensorMeta,
-    TensorStorage, contiguous_strides,
+    BFloat16, Complex64, Complex128, DType, DenseI32Tensor, DenseI64Tensor, DenseTensor, Device,
+    ExecutionMode, Float16, SparseCOOTensor, SparseCSRTensor, SparseTensorError, TensorCompatError,
+    TensorMeta, TensorStorage, contiguous_strides,
 };
 pub use ft_device::{
     DeviceError, DeviceGuard, active_device_guard, current_device, ensure_matches_active_device,
@@ -93,6 +93,38 @@ impl<'a> From<&'a DenseI64Tensor> for ClassificationTarget<'a> {
 }
 
 impl From<TensorNodeId> for ClassificationTarget<'_> {
+    fn from(node: TensorNodeId) -> Self {
+        Self::Tensor(node)
+    }
+}
+
+/// Non-differentiable lookup indices, either exact integer storage or an
+/// existing tape tensor containing integer-valued floating-point indices.
+///
+/// Passing a [`DenseI32Tensor`] or [`DenseI64Tensor`] preserves integer bounds
+/// checks before any conversion to the tape's internal gather representation.
+/// Integer inputs do not allocate a tape leaf and can be reused across training
+/// steps.
+#[derive(Clone, Copy)]
+pub enum IndexTensor<'a> {
+    I32(&'a DenseI32Tensor),
+    I64(&'a DenseI64Tensor),
+    Tensor(TensorNodeId),
+}
+
+impl<'a> From<&'a DenseI32Tensor> for IndexTensor<'a> {
+    fn from(indices: &'a DenseI32Tensor) -> Self {
+        Self::I32(indices)
+    }
+}
+
+impl<'a> From<&'a DenseI64Tensor> for IndexTensor<'a> {
+    fn from(indices: &'a DenseI64Tensor) -> Self {
+        Self::I64(indices)
+    }
+}
+
+impl From<TensorNodeId> for IndexTensor<'_> {
     fn from(node: TensorNodeId) -> Self {
         Self::Tensor(node)
     }
@@ -15870,20 +15902,105 @@ impl FrankenTorchSession {
     /// - `weight`: Embedding weight matrix, shape (num_embeddings, embedding_dim)
     /// - `padding_idx`: If set, this row receives no gradient. Its stored
     ///   values are still returned, including a custom loaded padding vector.
-    pub fn tensor_embedding(
+    pub fn tensor_embedding<'a>(
         &mut self,
-        input: TensorNodeId,
+        input: impl Into<IndexTensor<'a>>,
         weight: TensorNodeId,
         padding_idx: Option<usize>,
     ) -> Result<TensorNodeId, AutogradError> {
-        let input_shape = self.tensor_shape(input)?;
+        self.tensor_embedding_with_options(input, weight, padding_idx, None, 2.0, false)
+    }
+
+    fn index_tensor_meta<'a>(
+        &'a self,
+        input: &'a IndexTensor<'_>,
+    ) -> Result<&'a TensorMeta, AutogradError> {
+        match input {
+            IndexTensor::I32(indices) => Ok(indices.meta()),
+            IndexTensor::I64(indices) => Ok(indices.meta()),
+            IndexTensor::Tensor(node) => self.tensor_tape.tensor_meta(*node),
+        }
+    }
+
+    /// Resolve integer inputs before gathering or mutating a parameter. A
+    /// floating-point tape view is read in logical order; exact integer storage
+    /// never passes through f64 before bounds checks.
+    fn nonnegative_index_values(
+        &self,
+        input: IndexTensor<'_>,
+    ) -> Result<Vec<usize>, AutogradError> {
+        match input {
+            IndexTensor::I32(indices) => indices
+                .contiguous_values()?
+                .iter()
+                .map(|&index| {
+                    usize::try_from(index).map_err(|_| {
+                        Self::incompatible_tensor_args(
+                            "embedding indices must be nonnegative integers representable as usize",
+                        )
+                    })
+                })
+                .collect(),
+            IndexTensor::I64(indices) => indices
+                .contiguous_values()?
+                .iter()
+                .map(|&index| {
+                    usize::try_from(index).map_err(|_| {
+                        Self::incompatible_tensor_args(
+                            "embedding indices must be nonnegative integers representable as usize",
+                        )
+                    })
+                })
+                .collect(),
+            IndexTensor::Tensor(node) => {
+                if !self.tensor_dtype(node)?.is_floating_point() {
+                    return Err(Self::incompatible_tensor_args(
+                        "embedding indices require integer storage or integer-valued real tensors",
+                    ));
+                }
+                self.tensor_tape
+                    .compact_tensor(node)?
+                    .contiguous_values_as_f64()?
+                    .into_iter()
+                    .map(|index| {
+                        Self::exact_nonnegative_index_to_usize(
+                            index,
+                            "embedding indices must be finite nonnegative integers",
+                        )
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Embedding lookup with padding exclusion, optional in-place row
+    /// renormalization, and sparse weight gradients. Exact I32/I64 inputs and
+    /// existing tape index tensors share the same validated lookup path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tensor_embedding_with_options<'a>(
+        &mut self,
+        input: impl Into<IndexTensor<'a>>,
+        weight: TensorNodeId,
+        padding_idx: Option<usize>,
+        max_norm: Option<f64>,
+        norm_type: f64,
+        sparse: bool,
+    ) -> Result<TensorNodeId, AutogradError> {
+        let input = input.into();
+        let input_meta = self.index_tensor_meta(&input)?;
+        let input_shape = input_meta.shape().to_vec();
         let weight_shape = self.tensor_shape(weight)?;
-        if weight_shape.len() != 2 {
+        if weight_shape.len() != 2 || !self.tensor_dtype(weight)?.is_floating_point() {
             return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
                 ft_dispatch::DispatchKeyError::IncompatibleSet {
-                    reason: "embedding: weight must be 2D (num_embeddings, embedding_dim)",
+                    reason: "embedding: weight must be a real floating 2D tensor",
                 },
             )));
+        }
+        if input_meta.device() != self.tensor_device(weight)? {
+            return Err(Self::incompatible_tensor_args(
+                "embedding: indices and weight must use the same device",
+            ));
         }
         let num_embeddings = weight_shape[0];
         let embedding_dim = weight_shape[1];
@@ -15894,59 +16011,141 @@ impl FrankenTorchSession {
                 },
             )));
         }
-        let input_vals = self.tensor_values(input)?;
-        let num_indices: usize = input_shape.iter().product();
-        // Resolve + bounds-check the (non-differentiable) lookup indices.
-        let mut idx_usize: Vec<usize> = Vec::with_capacity(num_indices);
-        for &v in &input_vals {
-            if !v.is_finite() || v < 0.0 || v.fract() != 0.0 {
-                return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                    ft_dispatch::DispatchKeyError::IncompatibleSet {
-                        reason: "embedding: indices must be non-negative integer-valued",
-                    },
-                )));
-            }
-            let idx = v as usize;
-            if idx >= num_embeddings {
-                return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                    ft_dispatch::DispatchKeyError::IncompatibleSet {
-                        reason: "embedding: index out of range",
-                    },
-                )));
-            }
-            idx_usize.push(idx);
+        if max_norm.is_some_and(|value| !value.is_finite() || value <= 0.0)
+            || norm_type.is_nan()
+            || norm_type <= 0.0
+        {
+            return Err(Self::incompatible_tensor_args(
+                "embedding: max_norm must be finite and positive and norm_type must be positive",
+            ));
         }
+        let num_indices =
+            Self::checked_shape_numel(&input_shape, "embedding: input size overflow")?;
+        Self::checked_mul(
+            num_indices,
+            embedding_dim,
+            "embedding: output size overflow",
+        )?;
+        let idx_usize = self.nonnegative_index_values(input)?;
+        if idx_usize.iter().any(|&index| index >= num_embeddings) {
+            return Err(Self::incompatible_tensor_args(
+                "embedding: index out of range",
+            ));
+        }
+
+        if let Some(max_norm) = max_norm {
+            // All index, shape and option checks precede this sole mutation.
+            let mut accessed = idx_usize.clone();
+            accessed.sort_unstable();
+            accessed.dedup();
+            let mut values = self
+                .tensor_tape
+                .compact_tensor(weight)?
+                .contiguous_values_as_f64()?;
+            let mut changed = false;
+            for index in accessed {
+                let row = &mut values[index * embedding_dim..(index + 1) * embedding_dim];
+                let norm = if norm_type.is_infinite() {
+                    row.iter()
+                        .fold(0.0_f64, |maximum, &value| maximum.max(value.abs()))
+                } else {
+                    row.iter()
+                        .map(|value| value.abs().powf(norm_type))
+                        .sum::<f64>()
+                        .powf(1.0 / norm_type)
+                };
+                if norm > max_norm {
+                    let scale = max_norm / (norm + 1e-7);
+                    for value in row {
+                        *value *= scale;
+                    }
+                    changed = true;
+                }
+            }
+            if changed {
+                let updated = DenseTensor::from_contiguous_values(
+                    values,
+                    weight_shape,
+                    self.tensor_device(weight)?,
+                )?
+                .to_dtype(self.tensor_dtype(weight)?)?;
+                // Write logical elements atomically, retaining strides,
+                // storage padding, dtype and parameter identity. Optimizer's
+                // contiguous F32/F64 update path cannot cover these views or
+                // half-precision embedding tables.
+                self.tensor_tape
+                    .copy_tensors_from_storage(&[(weight, updated)])?;
+                self.record_tensor_in_place_operation("embedding_renorm_", weight, None);
+            }
+        }
+        self.embedding_lookup_validated(input_shape, idx_usize, weight, padding_idx, sparse)
+    }
+
+    fn embedding_select_rows(
+        &mut self,
+        weight: TensorNodeId,
+        indices: &[f64],
+        sparse: bool,
+    ) -> Result<TensorNodeId, AutogradError> {
+        if sparse {
+            self.tensor_tape.index_select_sparse(weight, 0, indices)
+        } else {
+            self.tensor_tape.index_select(weight, 0, indices)
+        }
+    }
+
+    fn embedding_lookup_validated(
+        &mut self,
+        input_shape: Vec<usize>,
+        idx_usize: Vec<usize>,
+        weight: TensorNodeId,
+        padding_idx: Option<usize>,
+        sparse: bool,
+    ) -> Result<TensorNodeId, AutogradError> {
+        let embedding_dim = self.tensor_shape(weight)?[1];
+        let num_indices = idx_usize.len();
         let mut out_shape = input_shape;
         out_shape.push(embedding_dim);
+
+        if embedding_dim == 0 {
+            // A zero-width table can have an enormous logical row count without
+            // allocating data. Keep exact integer validation above and avoid
+            // converting a valid row beyond 2^53 into an imprecise gather index.
+            let empty = self.tensor_narrow(weight, 0, 0, 0)?;
+            return self.tensor_reshape(empty, out_shape);
+        }
 
         let weight_meta = self.tensor_tape.tensor(weight)?.meta().clone();
         if self.tensor_requires_grad(weight)?
             || !matches!(weight_meta.dtype(), DType::F64 | DType::F32)
             || !weight_meta.is_contiguous()
+            || weight_meta.device() != Device::Cpu
+            || sparse
         {
             // Native gather preserves the weight dtype and its differentiable
             // scatter-add adjoint. A detached branch suppresses only padding's
             // gradient; multiplication by a zero mask would corrupt nonfinite
             // padding values and would not preserve a loaded padding vector.
-            let selected = self.tensor_tape.index_select(weight, 0, &input_vals)?;
-            let selected = if let Some(padding) = padding_idx {
-                let detached = self.tensor_detach(selected)?;
-                let mask = idx_usize
-                    .iter()
-                    .flat_map(|&index| {
-                        std::iter::repeat_n(if index == padding { 1.0 } else { 0.0 }, embedding_dim)
-                    })
-                    .collect();
-                let mask = DenseTensor::from_contiguous_values(
-                    mask,
-                    vec![num_indices, embedding_dim],
-                    weight_meta.device(),
-                )?
-                .to_dtype(weight_meta.dtype())?;
-                let mask = self.tensor_variable_from_storage(mask, false);
-                self.tensor_where(mask, detached, selected)?
+            let selected = if let Some(padding) = padding_idx.filter(|p| idx_usize.contains(p)) {
+                let live_count = idx_usize.iter().filter(|&&index| index != padding).count();
+                let mut live = Vec::with_capacity(live_count);
+                let mut positions = Vec::with_capacity(num_indices);
+                for &index in &idx_usize {
+                    if index == padding {
+                        positions.push(live_count as f64);
+                    } else {
+                        positions.push(live.len() as f64);
+                        live.push(index as f64);
+                    }
+                }
+                let selected = self.embedding_select_rows(weight, &live, sparse)?;
+                let padding_row = self.embedding_select_rows(weight, &[padding as f64], false)?;
+                let padding_row = self.tensor_detach(padding_row)?;
+                let rows = self.tensor_cat(&[selected, padding_row], 0)?;
+                self.tensor_tape.index_select(rows, 0, &positions)?
             } else {
-                selected
+                let input_vals: Vec<f64> = idx_usize.iter().map(|&index| index as f64).collect();
+                self.embedding_select_rows(weight, &input_vals, sparse)?
             };
             return self.tensor_reshape(selected, out_shape);
         }
@@ -16028,7 +16227,128 @@ impl FrankenTorchSession {
         self.tensor_variable(result, out_shape, false)
     }
 
-    /// Compute sums or means of embedding bags.
+    fn embedding_bag_composed(
+        &mut self,
+        weight: TensorNodeId,
+        indices: &[usize],
+        ranges: &[(usize, usize)],
+        mode: &str,
+        padding_idx: Option<usize>,
+        per_sample_weights: Option<TensorNodeId>,
+    ) -> Result<TensorNodeId, AutogradError> {
+        let dim = self.tensor_shape(weight)?[1];
+        let num_bags = ranges.len();
+        let dtype = self.tensor_dtype(weight)?;
+        let device = self.tensor_device(weight)?;
+        let output_numel = Self::checked_mul(num_bags, dim, "embedding_bag: output size overflow")?;
+
+        // Exclude padding before lookup and per-sample weighting. Multiplying
+        // excluded values by zero would let NaN padding corrupt the result and
+        // its gradients. Empty gathers retain the parameter gradient edges.
+        let mut live_indices = Vec::with_capacity(indices.len());
+        let mut live_positions = Vec::with_capacity(indices.len());
+        let mut live_bags = Vec::with_capacity(indices.len());
+        let mut live_ranges = Vec::with_capacity(num_bags);
+        for (bag, &(start, end)) in ranges.iter().enumerate() {
+            let live_start = live_indices.len();
+            for (position, &index) in indices.iter().enumerate().take(end).skip(start) {
+                if Some(index) != padding_idx {
+                    live_indices.push(index);
+                    live_positions.push(position as f64);
+                    live_bags.push(bag as f64);
+                }
+            }
+            live_ranges.push((live_start, live_indices.len()));
+        }
+        let live_count = live_indices.len();
+        let live_numel = Self::checked_mul(live_count, dim, "embedding_bag: lookup size overflow")?;
+        let rows =
+            self.embedding_lookup_validated(vec![live_count], live_indices, weight, None, false)?;
+        let rows = if let Some(per_sample) = per_sample_weights {
+            let per_sample = self.tensor_contiguous(per_sample)?;
+            let selected = self
+                .tensor_tape
+                .index_select(per_sample, 0, &live_positions)?;
+            let selected = self.tensor_unsqueeze(selected, 1)?;
+            let selected = self.tensor_expand(selected, vec![live_count, dim])?;
+            self.tensor_mul(rows, selected)?
+        } else {
+            rows
+        };
+        if dim == 0 {
+            return self.tensor_reshape(rows, vec![num_bags, dim]);
+        }
+
+        if mode == "sum" || mode == "mean" {
+            // Half means must divide before narrowing: a representable mean
+            // can have an overflowing half sum, and the bag count itself may
+            // overflow F16 or lose integer precision in BF16.
+            let reduction_dtype = if mode == "mean" && matches!(dtype, DType::F16 | DType::BF16) {
+                DType::F32
+            } else {
+                dtype
+            };
+            let rows = if reduction_dtype != dtype {
+                self.tensor_to_dtype(rows, reduction_dtype)?
+            } else {
+                rows
+            };
+            let mut bag_ids = Vec::with_capacity(live_numel);
+            for bag in live_bags {
+                bag_ids.extend(std::iter::repeat_n(bag, dim));
+            }
+            let bag_ids =
+                DenseTensor::from_contiguous_values(bag_ids, vec![live_count, dim], device)?;
+            let bag_ids = self.tensor_variable_from_storage(bag_ids, false);
+            let zeros = self.tensor_new_zeros(rows, vec![num_bags, dim], false)?;
+            let summed = self.tensor_scatter_add(zeros, 0, bag_ids, rows)?;
+            if mode == "mean" {
+                // Padding is absent from the denominator. Empty bags divide
+                // their zero sum by one, so their output and gradient stay zero.
+                let counts = live_ranges
+                    .iter()
+                    .map(|&(start, end)| (end - start).max(1) as f64)
+                    .collect();
+                let counts =
+                    DenseTensor::from_contiguous_values(counts, vec![num_bags, 1], device)?
+                        .to_dtype(reduction_dtype)?;
+                let counts = self.tensor_variable_from_storage(counts, false);
+                let counts = self.tensor_expand(counts, vec![num_bags, dim])?;
+                let mean = self.tensor_div(summed, counts)?;
+                return self.tensor_to_dtype(mean, dtype);
+            }
+            return Ok(summed);
+        }
+
+        // Seed a nonempty bag from its first retained row. Strict comparison
+        // preserves the first winner for ties, all-negative-infinity bags,
+        // and the CPU embedding-bag maximum's NaN behavior.
+        let values = self.tensor_values_lossy_f64(rows)?;
+        let mut argmax = vec![live_count as f64; output_numel];
+        for (bag, &(start, end)) in live_ranges.iter().enumerate() {
+            if start == end {
+                continue;
+            }
+            for column in 0..dim {
+                let mut best = start;
+                for row in start + 1..end {
+                    if values[row * dim + column] > values[best * dim + column] {
+                        best = row;
+                    }
+                }
+                argmax[bag * dim + column] = best as f64;
+            }
+        }
+        // Empty bags gather a genuine zero row, never an arbitrary embedding
+        // multiplied by zero. The live lookup keeps its weight gradient edge.
+        let zero = self.tensor_new_zeros(weight, vec![1, dim], false)?;
+        let rows = self.tensor_cat(&[rows, zero], 0)?;
+        let argmax = DenseTensor::from_contiguous_values(argmax, vec![num_bags, dim], device)?;
+        let argmax = self.tensor_variable_from_storage(argmax, false);
+        self.tensor_gather(rows, 0, argmax)
+    }
+
+    /// Compute sums, means, or maxima of embedding bags.
     ///
     /// Equivalent to `torch.nn.functional.embedding_bag(input, weight, offsets, mode)`.
     /// Groups embeddings by offsets and reduces each group.
@@ -16037,16 +16357,36 @@ impl FrankenTorchSession {
     /// - `weight`: Embedding weight matrix, shape (num_embeddings, embedding_dim)
     /// - `offsets`: 1D tensor of starting indices for each bag
     /// - `mode`: "sum", "mean", or "max"
-    pub fn tensor_embedding_bag(
+    pub fn tensor_embedding_bag<'a>(
         &mut self,
-        input: TensorNodeId,
+        input: impl Into<IndexTensor<'a>>,
         weight: TensorNodeId,
-        offsets: TensorNodeId,
+        offsets: impl Into<IndexTensor<'a>>,
         mode: &str,
     ) -> Result<TensorNodeId, AutogradError> {
-        let input_shape = self.tensor_shape(input)?;
+        self.tensor_embedding_bag_with_options(input, weight, offsets, mode, None, None)
+    }
+
+    /// Reduce embedding bags with padding exclusion and optional trainable
+    /// per-sample weights. Weights are supported in sum mode only. Exact I32/I64
+    /// tokens and offsets are validated without converting them to floats.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tensor_embedding_bag_with_options<'a>(
+        &mut self,
+        input: impl Into<IndexTensor<'a>>,
+        weight: TensorNodeId,
+        offsets: impl Into<IndexTensor<'a>>,
+        mode: &str,
+        padding_idx: Option<usize>,
+        per_sample_weights: Option<TensorNodeId>,
+    ) -> Result<TensorNodeId, AutogradError> {
+        let input = input.into();
+        let offsets = offsets.into();
+        let input_meta = self.index_tensor_meta(&input)?;
+        let offsets_meta = self.index_tensor_meta(&offsets)?;
+        let input_shape = input_meta.shape();
         let weight_shape = self.tensor_shape(weight)?;
-        let offsets_shape = self.tensor_shape(offsets)?;
+        let offsets_shape = offsets_meta.shape();
         if input_shape.len() != 1 {
             return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
                 ft_dispatch::DispatchKeyError::IncompatibleSet {
@@ -16054,10 +16394,10 @@ impl FrankenTorchSession {
                 },
             )));
         }
-        if weight_shape.len() != 2 {
+        if weight_shape.len() != 2 || !self.tensor_dtype(weight)?.is_floating_point() {
             return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
                 ft_dispatch::DispatchKeyError::IncompatibleSet {
-                    reason: "embedding_bag: weight must be 2D",
+                    reason: "embedding_bag: weight must be a real floating 2D tensor",
                 },
             )));
         }
@@ -16071,6 +16411,24 @@ impl FrankenTorchSession {
         let num_embeddings = weight_shape[0];
         let embedding_dim = weight_shape[1];
         let num_bags = offsets_shape[0];
+        let input_len = input_shape[0];
+        let dtype = self.tensor_dtype(weight)?;
+        let device = self.tensor_device(weight)?;
+        if input_meta.device() != device || offsets_meta.device() != device {
+            return Err(Self::incompatible_tensor_args(
+                "embedding_bag: indices, offsets, and weight must use the same device",
+            ));
+        }
+        Self::checked_mul(
+            num_bags,
+            embedding_dim,
+            "embedding_bag: output size overflow",
+        )?;
+        if padding_idx.is_some_and(|index| index >= num_embeddings) {
+            return Err(Self::incompatible_tensor_args(
+                "embedding_bag: padding index out of range",
+            ));
+        }
         match mode {
             "sum" | "mean" | "max" => {}
             _ => {
@@ -16081,9 +16439,61 @@ impl FrankenTorchSession {
                 )));
             }
         }
-        let input_vals = self.tensor_values(input)?;
-        let offsets_vals = self.tensor_values(offsets)?;
-        let input_len = input_vals.len();
+        let indices = self.nonnegative_index_values(input)?;
+        let offsets = self.nonnegative_index_values(offsets)?;
+        if indices.iter().any(|&index| index >= num_embeddings) {
+            return Err(Self::incompatible_tensor_args(
+                "embedding_bag: index out of range",
+            ));
+        }
+        if (num_bags == 0 && input_len != 0)
+            || offsets.first().is_some_and(|&offset| offset != 0)
+            || offsets.iter().any(|&offset| offset > input_len)
+            || offsets.windows(2).any(|pair| pair[0] > pair[1])
+        {
+            return Err(Self::incompatible_tensor_args(
+                "embedding_bag: offsets must start at zero and be nondecreasing within the input length",
+            ));
+        }
+        if let Some(per_sample) = per_sample_weights {
+            if mode != "sum" {
+                return Err(Self::incompatible_tensor_args(
+                    "embedding_bag: per-sample weights require sum mode",
+                ));
+            }
+            if self.tensor_shape(per_sample)? != [input_len]
+                || self.tensor_dtype(per_sample)? != dtype
+                || self.tensor_device(per_sample)? != device
+            {
+                return Err(Self::incompatible_tensor_args(
+                    "embedding_bag: per-sample weights must match token count, weight dtype, and device",
+                ));
+            }
+        }
+        let ranges: Vec<(usize, usize)> = offsets
+            .iter()
+            .enumerate()
+            .map(|(bag, &start)| (start, offsets.get(bag + 1).copied().unwrap_or(input_len)))
+            .collect();
+        if self.tensor_requires_grad(weight)?
+            || per_sample_weights.is_some()
+            || padding_idx.is_some()
+            || embedding_dim == 0
+            || !matches!(dtype, DType::F32 | DType::F64)
+            || !self.tensor_tape.tensor(weight)?.meta().is_contiguous()
+            || device != Device::Cpu
+        {
+            return self.embedding_bag_composed(
+                weight,
+                &indices,
+                &ranges,
+                mode,
+                padding_idx,
+                per_sample_weights,
+            );
+        }
+        let input_vals: Vec<f64> = indices.iter().map(|&index| index as f64).collect();
+        let offsets_vals: Vec<f64> = offsets.iter().map(|&offset| offset as f64).collect();
 
         // No-grad f32 fast path (asymmetric-dtype bandwidth): the grad path routes `weight`
         // through apply_function, which UPCASTS the entire f32 table to f64 (read 25MB + write
@@ -16321,7 +16731,8 @@ impl FrankenTorchSession {
     /// Compute cosine similarity between tensors along a dimension.
     ///
     /// Equivalent to `torch.nn.functional.cosine_similarity(x1, x2, dim, eps)`.
-    /// Returns cos(angle) = (x1 · x2) / (||x1|| * ||x2||).
+    /// Broadcasts the inputs, normalizes each vector with its own clamped
+    /// norm, and reduces their product. Vector inputs produce a scalar.
     pub fn tensor_cosine_similarity(
         &mut self,
         x1: TensorNodeId,
@@ -16329,24 +16740,59 @@ impl FrankenTorchSession {
         dim: usize,
         eps: f64,
     ) -> Result<TensorNodeId, AutogradError> {
-        let shape1 = self.tensor_shape(x1)?;
-        let shape2 = self.tensor_shape(x2)?;
-        if shape1 != shape2 {
+        let meta1 = self.tensor_tape.tensor_meta(x1)?;
+        let meta2 = self.tensor_tape.tensor_meta(x2)?;
+        if !meta1.dtype().is_floating_point() || !meta2.dtype().is_floating_point() {
+            return Err(Self::incompatible_tensor_args(
+                "cosine_similarity: inputs must have real floating-point dtypes",
+            ));
+        }
+        if meta1.device() != meta2.device() {
+            return Err(Self::incompatible_tensor_args(
+                "cosine_similarity: inputs must be on the same device",
+            ));
+        }
+        if eps.is_nan() || eps < 0.0 {
+            return Err(Self::incompatible_tensor_args(
+                "cosine_similarity: eps must be nonnegative",
+            ));
+        }
+        let shape = Self::broadcast_shape(meta1.shape(), meta2.shape())?;
+        Self::checked_shape_numel(&shape, "cosine_similarity: broadcast size overflow")?;
+        if dim >= shape.len().max(1) {
             return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Kernel(
-                ft_kernel_cpu::KernelError::ShapeMismatch {
-                    lhs: shape1,
-                    rhs: shape2,
+                ft_kernel_cpu::KernelError::InvalidDimension {
+                    dim,
+                    ndim: shape.len(),
                 },
             )));
         }
-        // Native-f32 no-grad fast path. The composed path below routes through tensor_sum_dim,
-        // which UPCASTS f32->F64 (so f32 cosine_similarity returned F64 — wrong dtype, torch->f32 —
-        // and paid 2x memory). For a contiguous f32 pair reducing over the LAST dim with grad off,
-        // compute dot / ||x1|| / ||x2|| per row in f32 (one parallel pass over rows), output F32.
-        // denom = max(n1*n2, eps) matching the composed tensor_maximum. Other dims / grad / non-
-        // contiguous / non-f32 fall through.
-        if !self.tensor_requires_grad(x1)?
-            && !self.tensor_requires_grad(x2)?
+        // Complete validation before materialization appends graph nodes.
+        // Broadcast expansion reads contiguous storage, even for equal shapes.
+        let x1 = self.tensor_contiguous(x1)?;
+        let x2 = self.tensor_contiguous(x2)?;
+        let x1 = self.maybe_autocast_fp32(x1)?;
+        let x2 = self.maybe_autocast_fp32(x2)?;
+        let inputs = self.tensor_broadcast_tensors(&[x1, x2])?;
+        let x1 = self.tensor_contiguous(inputs[0])?;
+        let x2 = self.tensor_contiguous(inputs[1])?;
+        let (x1, x2, shape1) = if shape.is_empty() {
+            (
+                self.tensor_reshape(x1, vec![1])?,
+                self.tensor_reshape(x2, vec![1])?,
+                vec![1],
+            )
+        } else {
+            (x1, x2, shape)
+        };
+        let mut output_shape = shape1.clone();
+        output_shape.remove(dim);
+        let needs_grad = self.tensor_tape.is_grad_enabled()
+            && (self.tensor_requires_grad(x1)? || self.tensor_requires_grad(x2)?);
+        // Normalize before multiplying, just as the differentiable path does.
+        // A dot product of the original vectors can overflow even when the
+        // normalized vectors and final similarity are finite.
+        if !needs_grad
             && self.tensor_dtype(x1)? == DType::F32
             && self.tensor_dtype(x2)? == DType::F32
             && !shape1.is_empty()
@@ -16368,16 +16814,19 @@ impl FrankenTorchSession {
                         .map(|r| {
                             let row1 = &av[r * d..r * d + d];
                             let row2 = &bv[r * d..r * d + d];
-                            let mut dot = 0.0f32;
                             let mut s1 = 0.0f32;
                             let mut s2 = 0.0f32;
                             for k in 0..d {
-                                dot += row1[k] * row2[k];
                                 s1 += row1[k] * row1[k];
                                 s2 += row2[k] * row2[k];
                             }
-                            let denom = (s1.sqrt() * s2.sqrt()).max(epsf);
-                            dot / denom
+                            let n1 = s1.sqrt().clamp(epsf, f32::INFINITY);
+                            let n2 = s2.sqrt().clamp(epsf, f32::INFINITY);
+                            let mut dot = 0.0f32;
+                            for k in 0..d {
+                                dot += (row1[k] / n1) * (row2[k] / n2);
+                            }
+                            dot
                         })
                         .collect();
                     Some(out)
@@ -16386,25 +16835,16 @@ impl FrankenTorchSession {
                 }
             };
             if let Some(out) = built {
-                let out_shape: Vec<usize> = shape1[..dim].to_vec();
-                let out_shape = if out_shape.is_empty() {
-                    vec![1]
-                } else {
-                    out_shape
-                };
-                return self.tensor_variable_f32(out, out_shape, false);
+                let device = self.tensor_tape.tensor_meta(x1)?.device();
+                return Ok(self.tensor_variable_from_storage(
+                    DenseTensor::from_contiguous_values_f32(out, output_shape, device)?,
+                    false,
+                ));
             }
         }
-        // Native-f64 no-grad fast path (asymmetric-dtype mirror of the f32 path above): the compose
-        // below is ~10 tape ops (3 mul + 3 sum_dim + 2 sqrt + mul + full + max + div), materializing
-        // three full-size products then reducing each. For a contiguous f64 pair reducing over the
-        // LAST dim with grad off, compute dot/‖x1‖/‖x2‖ per row in ONE parallel pass. BIT-EXACT to the
-        // compose: `dot`/`s1`/`s2` reduce the SAME materialized product lane through the SAME
-        // `pairwise_sum_f64` that `sum_dim` uses (a per-thread scratch holds the product row), sqrt is
-        // the identical IEEE `.sqrt()`, and `denom` replicates `tensor_maximum(norm_prod, eps)`
-        // (NaN-propagating). Other dims / grad / non-contiguous fall through. frankentorch-cossim-f64.
-        if !self.tensor_requires_grad(x1)?
-            && !self.tensor_requires_grad(x2)?
+        // Reuse the norm kernel and reduction order of the composed path,
+        // retaining a per-worker product row instead of full-size temporaries.
+        if !needs_grad
             && self.tensor_dtype(x1)? == DType::F64
             && self.tensor_dtype(x2)? == DType::F64
             && !shape1.is_empty()
@@ -16418,6 +16858,16 @@ impl FrankenTorchSession {
                     let av = a.contiguous_values()?;
                     let bv = b.contiguous_values()?;
                     let outer = av.len() / d;
+                    let meta =
+                        TensorMeta::from_shape(shape1.clone(), DType::F64, a.meta().device());
+                    let norms1 = ft_kernel_cpu::norm_dim_tensor_contiguous_f64(av, &meta, 2.0, dim)
+                        .map_err(|error| {
+                            AutogradError::Dispatch(ft_dispatch::DispatchError::Kernel(error))
+                        })?;
+                    let norms2 = ft_kernel_cpu::norm_dim_tensor_contiguous_f64(bv, &meta, 2.0, dim)
+                        .map_err(|error| {
+                            AutogradError::Dispatch(ft_dispatch::DispatchError::Kernel(error))
+                        })?;
                     use rayon::prelude::*;
                     let out: Vec<f64> = (0..outer)
                         .into_par_iter()
@@ -16426,26 +16876,12 @@ impl FrankenTorchSession {
                             |scratch, r| {
                                 let row1 = &av[r * d..r * d + d];
                                 let row2 = &bv[r * d..r * d + d];
-                                // dot = pairwise_sum(x1*x2) == sum_dim(mul(x1,x2)).
+                                let n1 = norms1[r].clamp(eps, f64::INFINITY);
+                                let n2 = norms2[r].clamp(eps, f64::INFINITY);
                                 for k in 0..d {
-                                    scratch[k] = row1[k] * row2[k];
+                                    scratch[k] = (row1[k] / n1) * (row2[k] / n2);
                                 }
-                                let dot = ft_kernel_cpu::pairwise_sum_f64(scratch);
-                                for k in 0..d {
-                                    scratch[k] = row1[k] * row1[k];
-                                }
-                                let s1 = ft_kernel_cpu::pairwise_sum_f64(scratch);
-                                for k in 0..d {
-                                    scratch[k] = row2[k] * row2[k];
-                                }
-                                let s2 = ft_kernel_cpu::pairwise_sum_f64(scratch);
-                                let norm_prod = s1.sqrt() * s2.sqrt();
-                                let denom = if norm_prod.is_nan() || eps.is_nan() {
-                                    f64::NAN
-                                } else {
-                                    norm_prod.max(eps)
-                                };
-                                dot / denom
+                                ft_kernel_cpu::pairwise_sum_f64(scratch)
                             },
                         )
                         .collect();
@@ -16455,32 +16891,36 @@ impl FrankenTorchSession {
                 }
             };
             if let Some(out) = built {
-                let out_shape: Vec<usize> = shape1[..dim].to_vec();
-                let out_shape = if out_shape.is_empty() {
-                    vec![1]
-                } else {
-                    out_shape
-                };
-                return self.tensor_variable(out, out_shape, false);
+                let device = self.tensor_tape.tensor_meta(x1)?.device();
+                return Ok(self.tensor_variable_from_storage(
+                    DenseTensor::from_contiguous_values(out, output_shape, device)?,
+                    false,
+                ));
             }
         }
-        // dot = sum(x1 * x2, dim)
-        let prod = self.tensor_mul(x1, x2)?;
-        let dot = self.tensor_sum_dim(prod, dim)?;
-        // norm1 = sqrt(sum(x1^2, dim))
-        let x1_sq = self.tensor_mul(x1, x1)?;
-        let norm1_sq = self.tensor_sum_dim(x1_sq, dim)?;
-        let norm1 = self.tensor_sqrt(norm1_sq)?;
-        // norm2 = sqrt(sum(x2^2, dim))
-        let x2_sq = self.tensor_mul(x2, x2)?;
-        let norm2_sq = self.tensor_sum_dim(x2_sq, dim)?;
-        let norm2 = self.tensor_sqrt(norm2_sq)?;
-        // denom = max(norm1 * norm2, eps)
-        let norm_prod = self.tensor_mul(norm1, norm2)?;
-        let eps_shape = self.tensor_shape(norm_prod)?;
-        let eps_t = self.full(eps_shape, eps, false)?;
-        let denom = self.tensor_maximum(norm_prod, eps_t)?;
-        self.tensor_div(dot, denom)
+        let mut normalized = [x1, x2];
+        let mut norm_shape = shape1;
+        norm_shape[dim] = 1;
+        for input in &mut normalized {
+            let norm = self.tensor_norm_dim(*input, 2.0, dim)?;
+            // PyTorch clamps a clone under no-grad. Keep the original norm
+            // unchanged for its backward, and retain an identity edge through
+            // the clamped copy even when the norm lies below epsilon.
+            let norm_copy = self.tensor_mul_scalar(norm, 1.0)?;
+            let dtype = self.tensor_dtype(norm_copy)?;
+            let clamp_copy = if matches!(dtype, DType::F16 | DType::BF16) {
+                self.tensor_to_dtype(norm_copy, DType::F32)?
+            } else {
+                norm_copy
+            };
+            self.with_no_grad(|session| session.tensor_clamp_min_(clamp_copy, eps))?;
+            let norm_copy = self.tensor_to_dtype(clamp_copy, dtype)?;
+            let denominator = self.tensor_reshape(norm_copy, norm_shape.clone())?;
+            *input = self.tensor_div(*input, denominator)?;
+        }
+        let product = self.tensor_mul(normalized[0], normalized[1])?;
+        let similarity = self.tensor_sum_dim(product, dim)?;
+        self.tensor_reshape(similarity, output_shape)
     }
 
     /// Pairwise distance between two tensors.
@@ -16653,8 +17093,36 @@ impl FrankenTorchSession {
         dim: usize,
         eps: f64,
     ) -> Result<TensorNodeId, AutogradError> {
-        // norm = ||input||_p along dim
+        let meta = self.tensor_tape.tensor_meta(input)?;
+        if !meta.dtype().is_floating_point() {
+            return Err(Self::incompatible_tensor_args(
+                "normalize: input must have a real floating-point dtype",
+            ));
+        }
+        let original_shape = meta.shape().to_vec();
+        if dim >= original_shape.len().max(1) {
+            return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Kernel(
+                ft_kernel_cpu::KernelError::InvalidDimension {
+                    dim,
+                    ndim: original_shape.len(),
+                },
+            )));
+        }
+        if original_shape.get(dim) == Some(&0) && (p < 0.0 || p == f64::INFINITY) {
+            return Err(Self::incompatible_tensor_args(
+                "normalize: this order has no identity for an empty reduction",
+            ));
+        }
+        let input = self.maybe_autocast_fp32(input)?;
+        let input = self.tensor_contiguous(input)?;
+        let input = if original_shape.is_empty() {
+            self.tensor_reshape(input, vec![1])?
+        } else {
+            input
+        };
         let input_shape = self.tensor_shape(input)?;
+        let device = self.tensor_tape.tensor_meta(input)?.device();
+        let needs_grad = self.tensor_tape.is_grad_enabled() && self.tensor_requires_grad(input)?;
 
         // No-grad f64 fast path: compute the per-slice L_p norm INLINE and divide each slice in
         // place by max(norm, eps) in one fused parallel pass. The composed path (a) used
@@ -16663,9 +17131,10 @@ impl FrankenTorchSession {
         // together the 8.44x wall. For p=2 the norm is `sqrt(sum x*x)` (x*x, the torch-correct fast
         // norm that `cosine_similarity` already uses and PyTorch's normalize uses); general p falls
         // back to powf. Same value as the x*x norm + division. frankentorch-normalize-fused.
-        if dim < input_shape.len()
+        if p.is_finite()
+            && p > 0.0
             && self.tensor_dtype(input)? == DType::F64
-            && !self.tensor_requires_grad(input)?
+            && !needs_grad
             && self.tensor_tape.tensor(input)?.meta().is_contiguous()
         {
             let dim_size = input_shape[dim];
@@ -16687,7 +17156,11 @@ impl FrankenTorchSession {
                                 acc += if p2 { v * v } else { v.abs().powf(p) };
                             }
                             let norm = if p2 { acc.sqrt() } else { acc.powf(1.0 / p) };
-                            let denom = norm.max(eps);
+                            let denom = if norm.is_nan() || eps.is_nan() {
+                                f64::NAN
+                            } else {
+                                norm.max(eps)
+                            };
                             for k in 0..dim_size {
                                 out_block[k * inner + i] = in_block[k * inner + i] / denom;
                             }
@@ -16709,7 +17182,10 @@ impl FrankenTorchSession {
                     out
                 };
                 let _ = outer;
-                return self.tensor_variable(out, input_shape, false);
+                return Ok(self.tensor_variable_from_storage(
+                    DenseTensor::from_contiguous_values(out, original_shape, device)?,
+                    false,
+                ));
             }
         }
 
@@ -16721,7 +17197,7 @@ impl FrankenTorchSession {
         if dim < input_shape.len()
             && p == 2.0
             && self.tensor_dtype(input)? == DType::F32
-            && !self.tensor_requires_grad(input)?
+            && !needs_grad
             && self.tensor_tape.tensor(input)?.meta().is_contiguous()
         {
             let dim_size = input_shape[dim];
@@ -16754,7 +17230,7 @@ impl FrankenTorchSession {
                             acc += v * v;
                         }
                         let norm = acc.sqrt();
-                        if norm.is_nan() {
+                        if norm.is_nan() || eps_f.is_nan() {
                             f32::NAN
                         } else {
                             norm.max(eps_f)
@@ -16783,25 +17259,23 @@ impl FrankenTorchSession {
                     out
                 };
                 let _ = outer;
-                return self.tensor_variable_f32(out, input_shape, false);
+                return Ok(self.tensor_variable_from_storage(
+                    DenseTensor::from_contiguous_values_f32(out, original_shape, device)?,
+                    false,
+                ));
             }
         }
 
         let norm = self.tensor_norm_dim(input, p, dim)?;
-        // unsqueeze norm back to original dim for broadcasting
-        let norm_unsq = self.tensor_unsqueeze(norm, dim)?;
-        // denom = max(norm, eps)
-        let eps_shape = self.tensor_shape(norm_unsq)?;
-        let eps_t = self.full(eps_shape, eps, false)?;
-        let denom = self.tensor_maximum(norm_unsq, eps_t)?;
-        // Broadcast the keepdim norm [.., 1, ..] up to the input shape before
-        // dividing: the elementwise tensor_div does NOT itself broadcast a
-        // size-1 axis in this codebase, so dividing [N, D] by [N, 1] failed with
-        // a ShapeMismatch — silently breaking tensor_normalize for every
-        // [N, D]-along-dim-1 input (cosine_similarity, info_nce_loss, SVD power
-        // iteration). frankentorch-c5g4.
-        let denom_b = self.tensor_expand(denom, input_shape)?;
-        self.tensor_div(input, denom_b)
+        // Unlike cosine_similarity, F.normalize differentiates through the
+        // clamp. Scalar bounds retain the input dtype and clamp_min's unit
+        // derivative at the boundary (maximum would split that derivative).
+        let denom = self.tensor_clamp_min(norm, eps)?;
+        let mut norm_shape = input_shape;
+        norm_shape[dim] = 1;
+        let denom = self.tensor_reshape(denom, norm_shape)?;
+        let normalized = self.tensor_div(input, denom)?;
+        self.tensor_reshape(normalized, original_shape)
     }
 
     // ── Loss Functions ───────────────────────────────────────────────────
@@ -17553,9 +18027,11 @@ impl FrankenTorchSession {
                     let class = usize::try_from(label)
                         .ok()
                         .filter(|&class| class < classes)
-                        .ok_or_else(|| Self::incompatible_tensor_args(
-                            "classification loss: target class index out of range",
-                        ))?;
+                        .ok_or_else(|| {
+                            Self::incompatible_tensor_args(
+                                "classification loss: target class index out of range",
+                            )
+                        })?;
                     values.push(class);
                     keep.push(1.0);
                 }
@@ -17635,7 +18111,8 @@ impl FrankenTorchSession {
         target: ClassificationTarget<'_>,
     ) -> Result<Option<TensorNodeId>, AutogradError> {
         if let ClassificationTarget::Tensor(node) = target
-            && self.tensor_tape.tensor_meta(input)?.shape() == self.tensor_tape.tensor_meta(node)?.shape()
+            && self.tensor_tape.tensor_meta(input)?.shape()
+                == self.tensor_tape.tensor_meta(node)?.shape()
         {
             return Ok(Some(node));
         }
@@ -18163,7 +18640,8 @@ impl FrankenTorchSession {
             } else {
                 self.tensor_log_softmax(input, 1)?
             };
-            let loss = self.classification_nll_flat(log_probs, None, classes, &labels, reduction)?;
+            let loss =
+                self.classification_nll_flat(log_probs, None, classes, &labels, reduction)?;
             return self.classification_restore_loss(loss, reduction, loss_shape);
         }
 
@@ -23692,8 +24170,8 @@ impl FrankenTorchSession {
         // No-grad fast path: the composed path below (const_tensor_like x3 + gt + lt + sub +
         // add + where x2 = ~9 passes over numel) measured 8.14x SLOWER than torch. For no-grad
         // contiguous f64, borrow the input and compute softshrink in ONE parallel pass:
-        // x > λ ? x-λ : (x < -λ ? x+λ : 0). Bit-exact with the composed three-way where (the
-        // two masks are mutually exclusive; boundary/NaN match: x==±λ and NaN fall to 0).
+        // x > λ ? x-λ : (x < -λ ? x+λ : x*0). As in ATen's scalar kernel,
+        // the inclusive dead zone becomes zero while NaN propagates.
         // f32 / grad / non-contiguous fall through.
         if !self.tensor_requires_grad(input)? && self.tensor_dtype(input)? == DType::F64 {
             let built = {
@@ -23709,7 +24187,7 @@ impl FrankenTorchSession {
                             } else if x < -lambd {
                                 x + lambd
                             } else {
-                                0.0
+                                x * 0.0
                             }
                         })
                         .collect();
@@ -23724,7 +24202,7 @@ impl FrankenTorchSession {
         }
         // F32 mirror (was F64-only → f32 took the ~9-pass composed path, ~43x SLOWER vs torch).
         // The composed path's const_tensor_like casts λ to f32 and runs f32 gt/sub/add, so a single
-        // f32 pass with `lambd as f32` is bit-exact (same comparisons + shifts; x==±λ and NaN → 0).
+        // f32 pass with `lambd as f32` retains the same comparisons and shifts.
         if !self.tensor_requires_grad(input)? && self.tensor_dtype(input)? == DType::F32 {
             #[allow(clippy::cast_possible_truncation)]
             let lf = lambd as f32;
@@ -23741,7 +24219,7 @@ impl FrankenTorchSession {
                             } else if x < -lf {
                                 x + lf
                             } else {
-                                0.0
+                                x * 0.0
                             }
                         })
                         .collect();
@@ -23754,29 +24232,24 @@ impl FrankenTorchSession {
                 return self.tensor_variable_f32(out, shape, false);
             }
         }
-        // Single shared lambd_t across the gt mask, sub-shift, and
-        // add-shift call sites (frankentorch-10mv) — tensor_gt /
-        // tensor_sub / tensor_add only READ their operands, so one
-        // full(shape, lambd) suffices for all three. -2 full() +
-        // -2 tape nodes per call.
-        let zeros = self.const_tensor_like(input, shape.clone(), 0.0)?;
-        let lambd_t = self.const_tensor_like(input, shape.clone(), lambd)?;
-        let neg_lambd_t = self.const_tensor_like(input, shape, -lambd)?;
+        let input_original = input;
+        let input = self.tensor_contiguous(input)?;
+        let zeros = self.full_like(input, 0.0, false)?;
+        let lambd_t = self.full_like(input, lambd, false)?;
+        let neg_lambd_t = self.full_like(input, -lambd, false)?;
 
-        let pos_mask = self.tensor_gt(input, lambd_t)?;
+        // Select the complement of <= so NaN follows a shifted input branch,
+        // matching the native kernels instead of silently replacing it by zero.
+        let not_above_mask = self.tensor_le(input, lambd_t)?;
         let neg_mask = self.tensor_lt(input, neg_lambd_t)?;
 
         let shifted_pos = self.tensor_sub(input, lambd_t)?;
         let shifted_neg = self.tensor_add(input, lambd_t)?;
 
-        // First branch: positive side
-        let step1 = self.tensor_where(pos_mask, shifted_pos, zeros)?;
-        // Second branch: negative side overrides only where neg_mask
-        // is true; otherwise keep step1's choice. The two masks are
-        // mutually exclusive (x > lambd and x < -lambd can't both
-        // hold for lambd >= 0), so this gives the correct three-way
-        // split.
-        self.tensor_where(neg_mask, shifted_neg, step1)
+        let below_or_zero = self.tensor_where(neg_mask, shifted_neg, zeros)?;
+        let out = self.tensor_where(not_above_mask, below_or_zero, shifted_pos)?;
+        self.tensor_save_input_versions(out, &[input_original])?;
+        Ok(out)
     }
 
     /// HardShrink activation: hard thresholding by `lambd`.
@@ -23856,12 +24329,15 @@ impl FrankenTorchSession {
                 return self.tensor_variable(out, shape, false);
             }
         }
-        let shape = self.tensor_shape(input)?;
-        let zeros = self.const_tensor_like(input, shape.clone(), 0.0)?;
-        let lambd_t = self.const_tensor_like(input, shape, lambd)?;
+        let input_original = input;
+        let input = self.tensor_contiguous(input)?;
+        let zeros = self.full_like(input, 0.0, false)?;
+        let lambd_t = self.full_like(input, lambd, false)?;
         let abs_x = self.tensor_abs(input)?;
-        let mask = self.tensor_gt(abs_x, lambd_t)?;
-        self.tensor_where(mask, input, zeros)
+        let inside = self.tensor_le(abs_x, lambd_t)?;
+        let out = self.tensor_where(inside, zeros, input)?;
+        self.tensor_save_input_versions(out, &[input_original])?;
+        Ok(out)
     }
 
     /// TanhShrink activation: `x - tanh(x)`.
@@ -23915,10 +24391,14 @@ impl FrankenTorchSession {
         // Build the `1` constant in the INPUT dtype (full() is always F64, which
         // upcast f32/half inputs to F64; torch keeps the input dtype).
         // frankentorch-37czu.
+        let input_original = input;
+        let input = self.tensor_contiguous(input)?;
         let abs_x = self.tensor_abs(input)?;
         let one = self.full_like(input, 1.0, false)?;
         let denom = self.tensor_add(one, abs_x)?;
-        self.tensor_div(input, denom)
+        let out = self.tensor_div(input, denom)?;
+        self.tensor_save_input_versions(out, &[input_original])?;
+        Ok(out)
     }
 
     /// Power-of-two exponential: `2^x`.
@@ -24376,6 +24856,12 @@ impl FrankenTorchSession {
     pub fn tensor_selu(&mut self, input: TensorNodeId) -> Result<TensorNodeId, AutogradError> {
         const ALPHA: f64 = 1.6732632423543772848170429916717;
         const SCALE: f64 = 1.0507009873554804934193349852946;
+        let dt = self.tensor_dtype(input)?;
+        if !dt.is_floating_point() {
+            return Err(Self::incompatible_tensor_args(
+                "selu: input must have a real floating-point dtype",
+            ));
+        }
         // f32-native fast path (sibling of celu): the f32 branch below UPCASTS to f64 +
         // apply_function + narrows = ~8.5x SLOWER than torch. Same value, bit-identical.
         if let Some(out) = self.try_f32_unary_native(input, |x| {
@@ -24389,84 +24875,81 @@ impl FrankenTorchSession {
         }
         // f32/half: compute in f64 then cast back (torch keeps the input dtype;
         // the f64 borrowed-inputs path errors on non-f64 storage). frankentorch-x9yuq.
-        let dt = self.tensor_dtype(input)?;
         if dt != DType::F64 {
             let in64 = self.tensor_to_dtype(input, DType::F64)?;
             let out64 = self.tensor_selu(in64)?;
-            return self.tensor_to_dtype(out64, dt);
+            let out = self.tensor_to_dtype(out64, dt)?;
+            self.tensor_save_input_versions(out, &[input])?;
+            return Ok(out);
         }
-        let out = self.tensor_apply_function_with_create_graph(
-            &[input],
-            |ctx, inputs| {
-                let (vals, shape) = inputs[0];
-                // Skip the backward-only input clone in no-grad inference:
-                // apply_function returns a plain Leaf and discards ctx unless an
-                // input needs grad. Grad path unchanged. frankentorch-zva0u.
-                if ctx.needs_input_grad().iter().any(|&g| g) {
-                    ctx.save_for_backward(vals.to_vec(), shape.to_vec());
-                }
-                // The negative branch evaluates exp_m1 per element — fan the
-                // independent lanes over Rayon (par_map preserves index order =>
-                // bit-for-bit identical to the serial map).
-                let values = par_map_f64(vals, |x| {
-                    if x > 0.0 {
-                        SCALE * x
-                    } else {
-                        SCALE * ALPHA * x.exp_m1()
+        let input_original = input;
+        let input = self.tensor_contiguous(input)?;
+        let out = self
+            .tensor_tape
+            .apply_function_with_create_graph_borrowed_inputs(
+                &[input],
+                |_ctx, inputs| {
+                    let (vals, shape) = inputs[0];
+                    // The negative branch evaluates exp_m1 per element — fan the
+                    // independent lanes over Rayon (par_map preserves index order =>
+                    // bit-for-bit identical to the serial map).
+                    let values = par_map_f64(vals, |x| {
+                        if x > 0.0 {
+                            SCALE * x
+                        } else {
+                            SCALE * ALPHA * x.exp_m1()
+                        }
+                    });
+                    Ok((values, shape.to_vec()))
+                },
+                // Borrow the version-checked input, avoiding a saved forward clone.
+                |_ctx, grad_outputs, borrowed| {
+                    let grad_out = grad_outputs[0];
+                    let x_vals = borrowed[0].0;
+                    if grad_out.len() != x_vals.len() {
+                        return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                            ft_dispatch::DispatchKeyError::IncompatibleSet {
+                                reason: "selu backward: gradient length mismatch",
+                            },
+                        )));
                     }
-                });
-                Ok((values, shape.to_vec()))
-            },
-            // 1st-order backward (reads the saved input).
-            |ctx, grad_outputs| {
-                let grad_out = grad_outputs[0];
-                let x_vals = &ctx.saved_tensors()[0];
-                if grad_out.len() != x_vals.len() {
-                    return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                        ft_dispatch::DispatchKeyError::IncompatibleSet {
-                            reason: "selu backward: gradient length mismatch",
-                        },
-                    )));
-                }
-                let grad_in = par_zip_map_f64(x_vals, grad_out, |x, go| {
-                    if x > 0.0 {
-                        go * SCALE
-                    } else {
-                        go * SCALE * ALPHA * x.exp()
-                    }
-                });
-                Ok(vec![Some(grad_in)])
-            },
-            // create_graph backward: selu'(x) = SCALE·(x>0?1:ALPHA·exp(x)), built
-            // from differentiable tape ops (constant masks + exp) so selu''(x<0) =
-            // SCALE·ALPHA·exp(x) propagates instead of erroring. frankentorch-1avc3.
-            |_ctx, grad_outs, inputs, tape| {
-                let mode = ft_core::ExecutionMode::Strict;
-                let (xv, shape) = {
-                    let t = tape.tensor(inputs[0])?;
-                    (t.contiguous_values_as_f64()?, t.meta().shape().to_vec())
-                };
-                let pos: Vec<f64> = xv
-                    .iter()
-                    .map(|&x| if x > 0.0 { SCALE } else { 0.0 })
-                    .collect();
-                let negf: Vec<f64> = xv
-                    .iter()
-                    .map(|&x| if x > 0.0 { 0.0 } else { SCALE * ALPHA })
-                    .collect();
-                let pos_node = tape.leaf(pos, shape.clone(), false)?;
-                let negf_node = tape.leaf(negf, shape, false)?;
-                let exp_node = tape.exp(inputs[0], mode)?.0;
-                let neg_term = tape.mul(negf_node, exp_node, mode)?.0;
-                let deriv = tape.add(pos_node, neg_term, mode)?.0;
-                let grad_in = tape.mul(grad_outs[0], deriv, mode)?.0;
-                Ok(vec![Some(grad_in)])
-            },
-        )?;
+                    let grad_in = par_zip_map_f64(x_vals, grad_out, |x, go| {
+                        if x > 0.0 {
+                            go * SCALE
+                        } else {
+                            go * SCALE * ALPHA * x.exp()
+                        }
+                    });
+                    Ok(vec![Some(grad_in)])
+                },
+                // Mask the input before exp: multiplying exp(large_positive) by
+                // zero would otherwise poison both first and higher derivatives.
+                |_ctx, grad_outs, inputs, tape| {
+                    let mode = ft_core::ExecutionMode::Strict;
+                    let (xv, shape) = {
+                        let t = tape.tensor(inputs[0])?;
+                        (t.contiguous_values_as_f64()?, t.meta().shape().to_vec())
+                    };
+                    let positive: Vec<f64> = xv
+                        .iter()
+                        .map(|&x| if x > 0.0 { 1.0 } else { 0.0 })
+                        .collect();
+                    let positive = tape.leaf(positive, shape.clone(), false)?;
+                    let zeros = tape.leaf(vec![0.0; xv.len()], shape.clone(), false)?;
+                    let positive_deriv = tape.leaf(vec![SCALE; xv.len()], shape, false)?;
+                    let negative_input = tape.tensor_where(positive, zeros, inputs[0])?;
+                    let exp_node = tape.exp(negative_input, mode)?.0;
+                    let negative_deriv = tape.mul_scalar(exp_node, SCALE * ALPHA)?.0;
+                    let deriv = tape.tensor_where(positive, positive_deriv, negative_deriv)?;
+                    let grad_in = tape.mul(grad_outs[0], deriv, mode)?.0;
+                    Ok(vec![Some(grad_in)])
+                },
+            )?;
         self.runtime.ledger_mut().record(
             EvidenceKind::Dispatch,
-            format!("selu in={} out={}", input.0, out.0),
+            format!("selu in={} out={}", input_original.0, out.0),
         );
+        self.tensor_save_input_versions(out, &[input_original])?;
         Ok(out)
     }
 
@@ -24480,6 +24963,17 @@ impl FrankenTorchSession {
         input: TensorNodeId,
         alpha: f64,
     ) -> Result<TensorNodeId, AutogradError> {
+        if !alpha.is_finite() || alpha == 0.0 {
+            return Err(Self::incompatible_tensor_args(
+                "celu: alpha must be finite and non-zero",
+            ));
+        }
+        let dt = self.tensor_dtype(input)?;
+        if !dt.is_floating_point() {
+            return Err(Self::incompatible_tensor_args(
+                "celu: input must have a real floating-point dtype",
+            ));
+        }
         // f32-native fast path: the f32 branch below UPCASTS to f64 (to_dtype) + apply_function
         // + narrows = ~17x SLOWER than torch. Same value (`x>0 ? x : alpha*expm1(x/alpha)` in
         // f64, narrowed) = bit-identical to current f32. frankentorch-asymf32.
@@ -24494,55 +24988,90 @@ impl FrankenTorchSession {
         }
         // f32/half: compute in f64 then cast back (torch keeps the input dtype;
         // the f64 borrowed-inputs path errors on non-f64 storage). frankentorch-x9yuq.
-        let dt = self.tensor_dtype(input)?;
         if dt != DType::F64 {
             let in64 = self.tensor_to_dtype(input, DType::F64)?;
             let out64 = self.tensor_celu(in64, alpha)?;
-            return self.tensor_to_dtype(out64, dt);
+            let out = self.tensor_to_dtype(out64, dt)?;
+            self.tensor_save_input_versions(out, &[input])?;
+            return Ok(out);
         }
-        let out = self.tensor_apply_function_f64_borrowed_inputs(
-            &[input],
-            move |_ctx, inputs| {
-                let (vals, shape) = inputs[0];
-                let values: Vec<f64> = vals
-                    .iter()
-                    .map(|&x| {
-                        if x > 0.0 {
-                            x
-                        } else {
-                            alpha * (x / alpha).exp_m1()
-                        }
-                    })
-                    .collect();
-                Ok((values, shape.to_vec()))
-            },
-            // Borrowed-inputs: backward re-reads x from the live leaf. frankentorch-3jmy3.
-            move |_ctx, grad_outputs, borrowed| {
-                let grad_out = grad_outputs[0];
-                let x_vals = borrowed[0].0;
-                if grad_out.len() != x_vals.len() {
-                    return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                        ft_dispatch::DispatchKeyError::IncompatibleSet {
-                            reason: "celu backward: gradient length mismatch",
-                        },
-                    )));
-                }
-                let grad_in: Vec<f64> = x_vals
-                    .iter()
-                    .zip(grad_out.iter())
-                    .map(
-                        |(&x, &go)| {
-                            if x > 0.0 { go } else { go * (x / alpha).exp() }
-                        },
-                    )
-                    .collect();
-                Ok(vec![Some(grad_in)])
-            },
-        )?;
+        let input_original = input;
+        let input = self.tensor_contiguous(input)?;
+        let out = self
+            .tensor_tape
+            .apply_function_with_create_graph_borrowed_inputs(
+                &[input],
+                move |_ctx, inputs| {
+                    let (vals, shape) = inputs[0];
+                    let values: Vec<f64> = vals
+                        .iter()
+                        .map(|&x| {
+                            if x > 0.0 {
+                                x
+                            } else {
+                                alpha * (x / alpha).exp_m1()
+                            }
+                        })
+                        .collect();
+                    Ok((values, shape.to_vec()))
+                },
+                // Borrowed-inputs: backward re-reads x from the live leaf. frankentorch-3jmy3.
+                move |_ctx, grad_outputs, borrowed| {
+                    let grad_out = grad_outputs[0];
+                    let x_vals = borrowed[0].0;
+                    if grad_out.len() != x_vals.len() {
+                        return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                            ft_dispatch::DispatchKeyError::IncompatibleSet {
+                                reason: "celu backward: gradient length mismatch",
+                            },
+                        )));
+                    }
+                    let grad_in: Vec<f64> = x_vals
+                        .iter()
+                        .zip(grad_out.iter())
+                        .map(
+                            |(&x, &go)| {
+                                if x > 0.0 { go } else { go * (x / alpha).exp() }
+                            },
+                        )
+                        .collect();
+                    Ok(vec![Some(grad_in)])
+                },
+                move |_ctx, grad_outs, inputs, tape| {
+                    let mode = ft_core::ExecutionMode::Strict;
+                    let (values, shape) = {
+                        let tensor = tape.tensor(inputs[0])?;
+                        (
+                            tensor.contiguous_values_as_f64()?,
+                            tensor.meta().shape().to_vec(),
+                        )
+                    };
+                    let positive = tape.leaf(
+                        values
+                            .iter()
+                            .map(|&x| if x > 0.0 { 1.0 } else { 0.0 })
+                            .collect(),
+                        shape.clone(),
+                        false,
+                    )?;
+                    let zeros = tape.leaf(vec![0.0; values.len()], shape.clone(), false)?;
+                    let ones = tape.leaf(vec![1.0; values.len()], shape.clone(), false)?;
+                    let alpha_node = tape.leaf(vec![alpha; values.len()], shape, false)?;
+                    // Positive values must never reach the exponential, even when
+                    // their output is later discarded by the branch selection.
+                    let negative_input = tape.tensor_where(positive, zeros, inputs[0])?;
+                    let scaled = tape.div(negative_input, alpha_node, mode)?.0;
+                    let negative_deriv = tape.exp(scaled, mode)?.0;
+                    let deriv = tape.tensor_where(positive, ones, negative_deriv)?;
+                    let grad_in = tape.mul(grad_outs[0], deriv, mode)?.0;
+                    Ok(vec![Some(grad_in)])
+                },
+            )?;
         self.runtime.ledger_mut().record(
             EvidenceKind::Dispatch,
-            format!("celu in={} out={}", input.0, out.0),
+            format!("celu in={} out={}", input_original.0, out.0),
         );
+        self.tensor_save_input_versions(out, &[input_original])?;
         Ok(out)
     }
 
@@ -25878,13 +26407,13 @@ impl FrankenTorchSession {
     ///
     /// Equivalent to `torch.threshold(input, threshold, value)` and
     /// `torch.nn.functional.threshold(input, threshold, value)`:
-    /// returns `x` where `x > threshold`, else `value`. The
+    /// returns `value` where `x <= threshold`, else `x`. The
     /// distinguishing trait from `tensor_relu` is that the cutoff
     /// and the replacement are independent parameters — useful for
     /// gating layers in inference and for sparsifying logits with a
     /// custom sentinel. Composes through autograd-aware
-    /// `tensor_gt` + `tensor_where`; gradient is 1 where x >
-    /// threshold and 0 elsewhere (matches torch). Tracked under
+    /// `tensor_le` + `tensor_where`; gradient is 0 where x <=
+    /// threshold and 1 elsewhere (including NaN). Tracked under
     /// frankentorch-hptx.
     pub fn tensor_threshold(
         &mut self,
@@ -25892,16 +26421,14 @@ impl FrankenTorchSession {
         threshold: f64,
         value: f64,
     ) -> Result<TensorNodeId, AutogradError> {
-        // For non-NaN input x: return x if x > threshold else value.
-        // For NaN input: propagate NaN (matches current torch.threshold;
-        // older torch returned the value branch since NaN > t is false,
-        // but the current upstream behavior propagates NaN through
-        // threshold). frankentorch-w9kc.
+        // ATen selects the replacement only when x <= threshold. Keeping this
+        // comparison orientation preserves NaN inputs and NaN thresholds in
+        // both the value and gradient branches.
         let shape = self.tensor_shape(input)?;
         // F32 no-grad fast path: the composed implementation builds full-size
-        // threshold/value/NaN tensors, then runs isnan + gt + two where passes.
+        // threshold/value tensors, then runs le + where.
         // Threshold is a positional select, so contiguous no-grad f32 can do the
-        // same scalar-cast semantics and canonical NaN propagation in one pass.
+        // same scalar-cast semantics and NaN propagation in one pass.
         if !self.tensor_requires_grad(input)? && self.tensor_dtype(input)? == DType::F32 {
             let built = {
                 let it = self.tensor_tape.tensor(input)?;
@@ -25913,28 +26440,12 @@ impl FrankenTorchSession {
                         use rayon::prelude::*;
                         values
                             .par_iter()
-                            .map(|&x| {
-                                if x.is_nan() {
-                                    f32::NAN
-                                } else if x > threshold {
-                                    x
-                                } else {
-                                    value
-                                }
-                            })
+                            .map(|&x| if x <= threshold { value } else { x })
                             .collect()
                     } else {
                         values
                             .iter()
-                            .map(|&x| {
-                                if x.is_nan() {
-                                    f32::NAN
-                                } else if x > threshold {
-                                    x
-                                } else {
-                                    value
-                                }
-                            })
+                            .map(|&x| if x <= threshold { value } else { x })
                             .collect()
                     };
                     Some(out)
@@ -25946,10 +26457,7 @@ impl FrankenTorchSession {
                 return self.tensor_variable_f32(out, shape, false);
             }
         }
-        // F64 no-grad fast path (the f64 sibling; f64 fell through to the composed path below —
-        // const_tensor_like x3 [full-size F64 allocs] + isnan + gt + where x2 = ~6 passes). One
-        // parallel pass: NaN -> NaN, x>threshold -> x, else value. Bit-exact with the composed
-        // form (same select + canonical NaN propagation).
+        // F64 no-grad fast path: the same compare/select in one parallel pass.
         if !self.tensor_requires_grad(input)? && self.tensor_dtype(input)? == DType::F64 {
             let built = {
                 let it = self.tensor_tape.tensor(input)?;
@@ -25959,15 +26467,7 @@ impl FrankenTorchSession {
                     Some(
                         values
                             .par_iter()
-                            .map(|&x| {
-                                if x.is_nan() {
-                                    f64::NAN
-                                } else if x > threshold {
-                                    x
-                                } else {
-                                    value
-                                }
-                            })
+                            .map(|&x| if x <= threshold { value } else { x })
                             .collect::<Vec<f64>>(),
                     )
                 } else {
@@ -25978,13 +26478,14 @@ impl FrankenTorchSession {
                 return self.tensor_variable(out, shape, false);
             }
         }
-        let threshold_t = self.const_tensor_like(input, shape.clone(), threshold)?;
-        let value_t = self.const_tensor_like(input, shape.clone(), value)?;
-        let nan_t = self.const_tensor_like(input, shape, f64::NAN)?;
-        let nan_mask = self.tensor_isnan(input)?;
-        let above_mask = self.tensor_gt(input, threshold_t)?;
-        let above_or_value = self.tensor_where(above_mask, input, value_t)?;
-        self.tensor_where(nan_mask, nan_t, above_or_value)
+        let input_original = input;
+        let input = self.tensor_contiguous(input)?;
+        let threshold_t = self.full_like(input, threshold, false)?;
+        let value_t = self.full_like(input, value, false)?;
+        let below_mask = self.tensor_le(input, threshold_t)?;
+        let out = self.tensor_where(below_mask, value_t, input)?;
+        self.tensor_save_input_versions(out, &[input_original])?;
+        Ok(out)
     }
 
     pub fn tensor_softplus(&mut self, input: TensorNodeId) -> Result<TensorNodeId, AutogradError> {
@@ -30712,38 +31213,7 @@ impl FrankenTorchSession {
         p: f64,
         dim: usize,
     ) -> Result<TensorNodeId, AutogradError> {
-        let shape = self.tensor_shape(input)?;
-        let ndim = shape.len();
-        if dim >= ndim {
-            // KernelError::InvalidDimension carries dim + ndim in
-            // the diagnostic; matches the policy used by tensor_glu
-            // (frankentorch-oagi) and tensor_diag. Tracked under
-            // frankentorch-6zyy.
-            return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Kernel(
-                ft_kernel_cpu::KernelError::InvalidDimension { dim, ndim },
-            )));
-        }
-
-        // Compose through autograd primitives so gradients flow.
-        // Math: y = x / max(||x||_p along dim, eps)
-        // Tracked under frankentorch-c5g4. Previously this body
-        // extracted values, divided in plain f64, and rebuilt a
-        // requires_grad=false leaf — silently severing the tape
-        // through every L2-normalization layer (a common pattern
-        // in retrieval / contrastive / metric-learning models).
-        //
-        // The norm reduction is reshaped to a keepdim=true-style
-        // broadcast shape (input's shape with `dim` set to 1) so
-        // the subsequent expand + div work uniformly across 1-D
-        // and higher-rank inputs without needing a separate path
-        // for the rank-1 case.
-        let norm = self.tensor_norm_dim(input, p, dim)?;
-        let norm_c = self.tensor_clamp_min(norm, 1e-12)?;
-        let mut broadcast_shape = shape.clone();
-        broadcast_shape[dim] = 1;
-        let norm_reshaped = self.tensor_reshape(norm_c, broadcast_shape)?;
-        let norm_b = self.tensor_expand(norm_reshaped, shape)?;
-        self.tensor_div(input, norm_b)
+        self.tensor_normalize(input, p, dim, 1e-12)
     }
 
     /// Apply dropout (random zeroing) to a tensor.
@@ -31232,67 +31702,20 @@ impl FrankenTorchSession {
     /// Equivalent to `torch.nn.functional.embedding(input, weight)`.
     /// `input` is a tensor of integer indices, `weight` is `[num_embeddings, embedding_dim]`.
     /// Returns a tensor where each index is replaced by the corresponding row of `weight`.
-    pub fn functional_embedding(
+    pub fn functional_embedding<'a>(
         &mut self,
-        input: TensorNodeId,
+        input: impl Into<IndexTensor<'a>>,
         weight: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        // Compose via tensor_reshape + tensor_index_select so gradients
-        // flow back to the weight tensor. Tracked under
-        // frankentorch-b9od. Previous body extracted both indices and
-        // weight values, looked up rows in plain f64, and rebuilt a
-        // non-grad leaf — silently severing autograd through every
-        // F.embedding call (used directly outside the nn.Embedding
-        // wrapper in custom transformer blocks, etc.).
-        let input_shape = self.tensor_shape(input)?;
-        let w_shape = self.tensor_shape(weight)?;
-        if w_shape.len() != 2 {
-            return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                ft_dispatch::DispatchKeyError::IncompatibleSet {
-                    reason: "embedding: weight must be 2-D [num_embeddings, embedding_dim]",
-                },
-            )));
-        }
-        let emb_dim = w_shape[1];
-
-        let total = input_shape.iter().product::<usize>();
-        // Validate indices once via a values read (non-grad path on
-        // input — input is an integer index tensor and therefore
-        // never has requires_grad in any sane training loop). This
-        // matches the validation that tensor_index_select itself
-        // performs internally; do it here too to keep the prior
-        // error messages in place.
-        let indices = self.tensor_values(input)?;
-        for &idx_f in &indices {
-            if !idx_f.is_finite() || idx_f < 0.0 || idx_f.fract() != 0.0 {
-                return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                    ft_dispatch::DispatchKeyError::IncompatibleSet {
-                        reason: "embedding: indices must be non-negative integer-valued",
-                    },
-                )));
-            }
-            if (idx_f as usize) >= w_shape[0] {
-                return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                    ft_dispatch::DispatchKeyError::IncompatibleSet {
-                        reason: "embedding: index out of range",
-                    },
-                )));
-            }
-        }
-
-        let flat_indices = self.tensor_reshape(input, vec![total])?;
-        let selected = self.tensor_index_select(weight, 0, flat_indices)?;
-        let mut out_shape = input_shape;
-        out_shape.push(emb_dim);
-        self.tensor_reshape(selected, out_shape)
+        self.tensor_embedding(input, weight, None)
     }
 
     /// Embedding bag (sum/mean/max of embeddings). Alias for tensor_embedding_bag.
-    pub fn functional_embedding_bag(
+    pub fn functional_embedding_bag<'a>(
         &mut self,
-        input: TensorNodeId,
+        input: impl Into<IndexTensor<'a>>,
         weight: TensorNodeId,
-        offsets: TensorNodeId,
+        offsets: impl Into<IndexTensor<'a>>,
         mode: &str,
     ) -> Result<TensorNodeId, AutogradError> {
         self.tensor_embedding_bag(input, weight, offsets, mode)
@@ -62881,19 +63304,7 @@ impl FrankenTorchSession {
         dim: usize,
         eps: f64,
     ) -> Result<TensorNodeId, AutogradError> {
-        // dot_product = sum(x1 * x2, dim)
-        let prod = self.tensor_mul(x1, x2)?;
-        let dot = self.tensor_sum_dim(prod, dim)?;
-
-        // Denominator = max(norm(x1, dim), eps) * max(norm(x2, dim), eps)
-        let norm1 = self.tensor_norm_dim(x1, 2.0, dim)?;
-        let norm2 = self.tensor_norm_dim(x2, 2.0, dim)?;
-        let norm1 = self.tensor_clamp_min(norm1, eps)?;
-        let norm2 = self.tensor_clamp_min(norm2, eps)?;
-        let denom = self.tensor_mul(norm1, norm2)?;
-
-        // cos_sim = dot / denom
-        self.tensor_div(dot, denom)
+        self.tensor_cosine_similarity(x1, x2, dim, eps)
     }
 
     // ── Loss Functions ──────────────────────────────────────────────────
@@ -93574,32 +93985,32 @@ impl FrankenTorchSession {
 
     // ── Embedding Utilities ──────────────────────────────────────────────
 
-    /// Simple embedding lookup (like nn.Embedding without trainable weights).
-    pub fn embedding_lookup(
+    /// Embedding lookup, preserving a trainable weight's gradient edge.
+    pub fn embedding_lookup<'a>(
         &mut self,
         weight: TensorNodeId,
-        indices: TensorNodeId,
+        indices: impl Into<IndexTensor<'a>>,
     ) -> Result<TensorNodeId, AutogradError> {
-        self.tensor_index_select(weight, 0, indices)
+        self.tensor_embedding(indices, weight, None)
     }
 
     /// Sum of embeddings for a bag of indices.
-    pub fn embedding_bag_sum(
+    pub fn embedding_bag_sum<'a>(
         &mut self,
         weight: TensorNodeId,
-        indices: TensorNodeId,
+        indices: impl Into<IndexTensor<'a>>,
     ) -> Result<TensorNodeId, AutogradError> {
-        let embedded = self.tensor_index_select(weight, 0, indices)?;
+        let embedded = self.tensor_embedding(indices, weight, None)?;
         self.tensor_sum_dim(embedded, 0)
     }
 
     /// Mean of embeddings for a bag of indices.
-    pub fn embedding_bag_mean(
+    pub fn embedding_bag_mean<'a>(
         &mut self,
         weight: TensorNodeId,
-        indices: TensorNodeId,
+        indices: impl Into<IndexTensor<'a>>,
     ) -> Result<TensorNodeId, AutogradError> {
-        let embedded = self.tensor_index_select(weight, 0, indices)?;
+        let embedded = self.tensor_embedding(indices, weight, None)?;
         self.tensor_mean_dim(embedded, 0)
     }
 
@@ -99305,9 +99716,9 @@ impl FrankenTorchSession {
     // ══════════════════════════════════════════════════════════════════════════════
 
     /// Embedding lookup.
-    pub fn embedding_tensor(
+    pub fn embedding_tensor<'a>(
         &mut self,
-        input: TensorNodeId,
+        input: impl Into<IndexTensor<'a>>,
         weight: TensorNodeId,
         padding_idx: Option<usize>,
     ) -> Result<TensorNodeId, AutogradError> {
@@ -99315,11 +99726,11 @@ impl FrankenTorchSession {
     }
 
     /// Embedding bag (sum/mean/max over bags).
-    pub fn embedding_bag_tensor(
+    pub fn embedding_bag_tensor<'a>(
         &mut self,
-        input: TensorNodeId,
+        input: impl Into<IndexTensor<'a>>,
         weight: TensorNodeId,
-        offsets: TensorNodeId,
+        offsets: impl Into<IndexTensor<'a>>,
         mode: &str,
     ) -> Result<TensorNodeId, AutogradError> {
         self.tensor_embedding_bag(input, weight, offsets, mode)
@@ -120185,9 +120596,9 @@ mod tests {
         );
     }
 
-    // Locks the fused cosine_similarity f64 (frankentorch-cossim-f64): the no-grad per-row native
-    // path must be bit-identical to the grad-forced compose (mul+sum_dim+sqrt+mul+full+max+div),
-    // because dot/s1/s2 reduce the same product lane through the same pairwise_sum_f64 as sum_dim.
+    // The independent no-grad and autograd paths use the same norm kernels
+    // and reduce the normalized product in the same order. This guards the
+    // native per-row implementation against divergence from training.
     #[test]
     fn cosine_similarity_f64_fused_matches_composed_path() {
         // outer*d > gate; d large enough to exercise the pairwise recursion (> 128).

@@ -4,7 +4,7 @@ use ft_api::FrankenTorchSession;
 use ft_autograd::TensorNodeId;
 use ft_core::{DType, DenseTensor, Device, ExecutionMode};
 use ft_nn::{
-    DistanceKind, Module, PairwiseDistance, Reduction, TripletMarginLoss,
+    CosineSimilarity, DistanceKind, Module, PairwiseDistance, Reduction, TripletMarginLoss,
     TripletMarginWithDistanceLoss,
 };
 
@@ -277,6 +277,102 @@ fn metric_modules_reject_invalid_batches_before_recording_nodes() {
     assert!(
         PairwiseDistance::new()
             .forward_pair(&mut session, p, n)
+            .is_err()
+    );
+    assert_eq!(session.autograd_graph_node_count(), boundary);
+}
+
+#[test]
+fn cosine_module_preserves_broadcast_training_and_norm_clone_gradients() {
+    for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+        for dtype in [DType::F32, DType::F64] {
+            let mut session = FrankenTorchSession::new(mode);
+            let x = variable(&mut session, &[0.3, 0.4], &[2], dtype, true);
+            let y = variable(&mut session, &[-0.2, 0.1], &[2], dtype, true);
+            let result = CosineSimilarity::new(0)
+                .with_eps(1.0)
+                .forward_pair(&mut session, x, y)
+                .unwrap();
+            assert!(session.tensor_shape(result).unwrap().is_empty());
+            assert_eq!(session.tensor_dtype(result).unwrap(), dtype);
+            close(
+                &session.tensor_values_lossy_f64(result).unwrap(),
+                &[-0.02],
+                1e-7,
+            );
+            let gradients = session
+                .tensor_autograd_grad(&[result], &[x, y], None, false, false)
+                .unwrap();
+            close(gradients[0].as_ref().unwrap(), &[-0.188, 0.116], 2e-6);
+            close(
+                gradients[1].as_ref().unwrap(),
+                &[0.28211145618000166, 0.40894427190999916],
+                2e-6,
+            );
+
+            let mut session = FrankenTorchSession::new(mode);
+            let x = variable(&mut session, &[3.0, 4.0], &[1, 2], dtype, true);
+            let y = variable(&mut session, &[1.0, 0.0, 0.0, 1.0], &[2, 2], dtype, false);
+            let result = CosineSimilarity::new(1)
+                .forward_pair(&mut session, x, y)
+                .unwrap();
+            assert_eq!(session.tensor_shape(result).unwrap(), vec![2]);
+            close(
+                &session.tensor_values_lossy_f64(result).unwrap(),
+                &[0.6, 0.8],
+                1e-6,
+            );
+            let gradients = session
+                .tensor_autograd_grad(&[result], &[x], Some(&[vec![2.0, -1.0]]), false, false)
+                .unwrap();
+            close(gradients[0].as_ref().unwrap(), &[0.352, -0.264], 2e-6);
+        }
+    }
+}
+
+#[test]
+fn cosine_module_single_input_normalization_keeps_axes_and_threshold_gradients() {
+    for dtype in [DType::F32, DType::F64] {
+        for (shape, dim) in [(vec![2], 0), (vec![1, 2], 1), (vec![2, 1], 0)] {
+            let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+            let x = variable(&mut session, &[3.0, 4.0], &shape, dtype, true);
+            let normalized = CosineSimilarity::new(dim)
+                .with_eps(5.0)
+                .forward(&mut session, x)
+                .unwrap();
+            assert_eq!(session.tensor_shape(normalized).unwrap(), shape);
+            assert_eq!(session.tensor_dtype(normalized).unwrap(), dtype);
+            close(
+                &session.tensor_values_lossy_f64(normalized).unwrap(),
+                &[0.6, 0.8],
+                1e-6,
+            );
+            let gradients = session
+                .tensor_autograd_grad(&[normalized], &[x], Some(&[vec![2.0, -1.0]]), false, false)
+                .unwrap();
+            close(gradients[0].as_ref().unwrap(), &[0.352, -0.264], 2e-6);
+        }
+    }
+}
+
+#[test]
+fn cosine_module_rejects_invalid_configuration_before_recording_nodes() {
+    let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+    let x = variable(&mut session, &[1.0, 2.0], &[2], DType::F32, true);
+    let y = variable(&mut session, &[1.0; 3], &[3], DType::F32, true);
+    let boundary = session.autograd_graph_node_count();
+    for (dim, eps) in [(0, -1.0), (0, f64::NAN), (1, 1e-8)] {
+        let module = CosineSimilarity::new(dim).with_eps(eps);
+        assert!(module.forward_pair(&mut session, x, x).is_err());
+        assert_eq!(session.autograd_graph_node_count(), boundary);
+        if dim == 1 {
+            assert!(module.forward(&mut session, x).is_err());
+            assert_eq!(session.autograd_graph_node_count(), boundary);
+        }
+    }
+    assert!(
+        CosineSimilarity::new(0)
+            .forward_pair(&mut session, x, y)
             .is_err()
     );
     assert_eq!(session.autograd_graph_node_count(), boundary);
