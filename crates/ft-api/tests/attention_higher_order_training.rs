@@ -510,6 +510,94 @@ fn broadcast_attention_higher_derivatives_accumulate_into_original_batches() {
 }
 
 #[test]
+fn grouped_attention_dropout_and_score_scale_match_scalar_adjoint() {
+    let queries = [-1.0, 0.75, 1.5, -0.5];
+    let keys = [0.5, -1.5, 1.0, 0.25];
+    let vals = [1.25, -0.5, -2.0, 0.5];
+    let bias = [0.5, -0.25];
+    let upstream = [2.0, -1.0, 0.5, 1.5];
+    let scale = -0.75;
+    for (dtype, tolerance) in [
+        (DType::F64, 1e-10),
+        (DType::F32, 1e-5),
+        (DType::F16, 0.002),
+        (DType::BF16, 0.01),
+    ] {
+        let mut s = FrankenTorchSession::new(ExecutionMode::Strict);
+        let q = tensor(&mut s, queries.to_vec(), &[4, 1, 1], dtype, true);
+        let k = tensor(&mut s, keys.to_vec(), &[2, 2, 1], dtype, true);
+        let v = tensor(&mut s, vals.to_vec(), &[2, 2, 1], dtype, true);
+        let mask = tensor(&mut s, bias.to_vec(), &[1, 2], DType::F32, true);
+        // Replay the public dropout stream independently of attention. The
+        // oracle below computes the softmax and its adjoint in scalar math.
+        let ones = s.ones(vec![4, 1, 2], false).unwrap();
+        s.manual_seed(18);
+        let factors = s.functional_dropout(ones, 0.5, true).unwrap();
+        let factors = values(&s, factors);
+        s.manual_seed(18);
+        let out = s
+            .scaled_dot_product_attention_full(q, k, v, Some(mask), 0.5, false, Some(scale), true)
+            .unwrap();
+        assert_eq!(s.tensor_dtype(out).unwrap(), dtype);
+        assert_eq!(s.tensor_shape(out).unwrap(), [4, 1, 1]);
+        let grads = s
+            .tensor_autograd_grad(
+                &[out],
+                &[q, k, v, mask],
+                Some(&[upstream.to_vec()]),
+                false,
+                false,
+            )
+            .unwrap();
+        let (mut result, mut dq, mut dk, mut dv, mut dm) =
+            ([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 2]);
+        for head in 0..4 {
+            let pair = 2 * (head / 2);
+            let key_diff = keys[pair] - keys[pair + 1];
+            let log_odds = scale * queries[head] * key_diff + bias[0] - bias[1];
+            let prob = 1.0 / (1.0 + (-log_odds).exp());
+            let a = factors[2 * head];
+            let b = factors[2 * head + 1];
+            let u = upstream[head];
+            result[head] = prob * a * vals[pair] + (1.0 - prob) * b * vals[pair + 1];
+            let ds = u * prob * (1.0 - prob) * (a * vals[pair] - b * vals[pair + 1]);
+            dq[head] = scale * key_diff * ds;
+            dk[pair] += scale * queries[head] * ds;
+            dk[pair + 1] -= scale * queries[head] * ds;
+            dv[pair] += u * prob * a;
+            dv[pair + 1] += u * (1.0 - prob) * b;
+            dm[0] += ds;
+            dm[1] -= ds;
+        }
+        close(&values(&s, out), &result, tolerance);
+        for (grad, expected) in grads.iter().zip([&dq[..], &dk[..], &dv[..], &dm[..]]) {
+            close(grad.as_ref().unwrap(), expected, tolerance);
+        }
+    }
+}
+
+#[test]
+fn grouped_attention_validates_heads_before_sampling_or_recording() {
+    let mut s = FrankenTorchSession::new(ExecutionMode::Strict);
+    let q = s.ones(vec![4, 1, 2], true).unwrap();
+    let k = s.ones(vec![4, 3, 2], true).unwrap();
+    let v = s.ones(vec![1, 3, 2], true).unwrap();
+    let nodes = s.autograd_graph_node_count();
+    s.manual_seed(91);
+    for p in [0.0, 0.25, 1.0, f64::NAN] {
+        assert!(
+            s.scaled_dot_product_attention_full(q, k, v, None, p, false, None, true)
+                .is_err()
+        );
+        assert_eq!(s.autograd_graph_node_count(), nodes);
+    }
+    let after = s.functional_dropout(q, 0.5, true).unwrap();
+    s.manual_seed(91);
+    let reference = s.functional_dropout(q, 0.5, true).unwrap();
+    assert_eq!(values(&s, after), values(&s, reference));
+}
+
+#[test]
 fn native_attention_preserves_saved_operand_version_checks_in_both_backwards() {
     for dtype in [DType::F64, DType::F32] {
         for create_graph in [false, true] {

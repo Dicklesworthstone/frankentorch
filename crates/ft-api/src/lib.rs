@@ -8648,6 +8648,25 @@ impl FrankenTorchSession {
         dropout_p: f64,
         is_causal: bool,
     ) -> Result<TensorNodeId, AutogradError> {
+        self.sdpa_with_scale_and_dropout(query, key, value, attn_mask, dropout_p, is_causal, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sdpa_with_scale_and_dropout(
+        &mut self,
+        query: TensorNodeId,
+        key: TensorNodeId,
+        value: TensorNodeId,
+        attn_mask: Option<TensorNodeId>,
+        dropout_p: f64,
+        is_causal: bool,
+        scale: Option<f64>,
+    ) -> Result<TensorNodeId, AutogradError> {
+        if !(0.0..=1.0).contains(&dropout_p) {
+            return Err(Self::incompatible_tensor_args(
+                "scaled_dot_product_attention: dropout_p must be in [0, 1]",
+            ));
+        }
         let query = self.maybe_autocast(query)?;
         let key = self.maybe_autocast(key)?;
         let value = self.maybe_autocast(value)?;
@@ -8669,8 +8688,8 @@ impl FrankenTorchSession {
                         _ => Ok(mask),
                     })
                     .transpose()?;
-                let output = s.scaled_dot_product_attention(
-                    query, key, value, attn_mask, dropout_p, is_causal,
+                let output = s.sdpa_with_scale_and_dropout(
+                    query, key, value, attn_mask, dropout_p, is_causal, scale,
                 )?;
                 s.tensor_to_dtype(output, dtype)
             });
@@ -8687,14 +8706,6 @@ impl FrankenTorchSession {
                 },
             )));
         }
-        if !(0.0..=1.0).contains(&dropout_p) {
-            return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                ft_dispatch::DispatchKeyError::IncompatibleSet {
-                    reason: "scaled_dot_product_attention: dropout_p must be in [0, 1]",
-                },
-            )));
-        }
-
         let d_k = q_shape.last().copied().ok_or(AutogradError::Dispatch(
             ft_dispatch::DispatchError::Key(ft_dispatch::DispatchKeyError::IncompatibleSet {
                 reason: "scaled_dot_product_attention: missing head dimension",
@@ -8707,7 +8718,7 @@ impl FrankenTorchSession {
                 },
             )));
         }
-        let scale = 1.0 / (d_k as f64).sqrt();
+        let scale = scale.unwrap_or_else(|| 1.0 / (d_k as f64).sqrt());
 
         // Fused no-grad SDPA fast path (f64/f32, batched, no dropout, no explicit
         // attn_mask): a block-row flash-attention kernel that never materialises
@@ -44052,6 +44063,81 @@ impl FrankenTorchSession {
         self.tensor_reshape(contiguous, merged)
     }
 
+    fn gqa_group_size(
+        query: &[usize],
+        key: &[usize],
+        value: &[usize],
+    ) -> Result<usize, AutogradError> {
+        if query.len() < 3 || key.len() < 3 || value.len() < 3 {
+            return Err(Self::incompatible_tensor_args(
+                "scaled_dot_product_attention: enable_gqa requires Q/K/V to be >=3-D [.., H, S, D]",
+            ));
+        }
+        let query_heads = query[query.len() - 3];
+        let kv_heads = key[key.len() - 3];
+        if value[value.len() - 3] != kv_heads {
+            return Err(Self::incompatible_tensor_args(
+                "scaled_dot_product_attention: grouped key and value head counts must match",
+            ));
+        }
+        if query_heads == kv_heads {
+            return Ok(1);
+        }
+        if kv_heads == 0 || !query_heads.is_multiple_of(kv_heads) {
+            return Err(Self::incompatible_tensor_args(
+                "scaled_dot_product_attention: query heads must be a multiple of key/value heads for enable_gqa",
+            ));
+        }
+        Ok(query_heads / kv_heads)
+    }
+
+    /// Scaled dot-product attention with additive mask or causal masking,
+    /// probability dropout, optional score scale, and grouped K/V heads.
+    /// The dropout mask is sampled independently for each query head after
+    /// softmax. Pass zero dropout during evaluation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scaled_dot_product_attention_full(
+        &mut self,
+        query: TensorNodeId,
+        key: TensorNodeId,
+        value: TensorNodeId,
+        attn_mask: Option<TensorNodeId>,
+        dropout_p: f64,
+        is_causal: bool,
+        scale: Option<f64>,
+        enable_gqa: bool,
+    ) -> Result<TensorNodeId, AutogradError> {
+        if dropout_p == 0.0 {
+            return self.tensor_scaled_dot_product_attention_gqa(
+                query, key, value, attn_mask, is_causal, scale, enable_gqa,
+            );
+        }
+        if !(0.0..=1.0).contains(&dropout_p) {
+            return Err(Self::incompatible_tensor_args(
+                "scaled_dot_product_attention: dropout_p must be in [0, 1]",
+            ));
+        }
+        if is_causal && attn_mask.is_some() {
+            return Err(Self::incompatible_tensor_args(
+                "scaled_dot_product_attention: attn_mask cannot be combined with is_causal",
+            ));
+        }
+        let (key, value) = if enable_gqa {
+            let group = Self::gqa_group_size(
+                &self.tensor_shape(query)?,
+                &self.tensor_shape(key)?,
+                &self.tensor_shape(value)?,
+            )?;
+            (
+                self.repeat_kv_heads(key, group)?,
+                self.repeat_kv_heads(value, group)?,
+            )
+        } else {
+            (key, value)
+        };
+        self.sdpa_with_scale_and_dropout(query, key, value, attn_mask, dropout_p, is_causal, scale)
+    }
+
     /// Scaled dot-product attention with grouped-query attention (GQA / MQA),
     /// matching `torch.nn.functional.scaled_dot_product_attention(..., scale,
     /// enable_gqa)`.
@@ -44080,26 +44166,12 @@ impl FrankenTorchSession {
         let q_shape = self.tensor_shape(query)?;
         let k_shape = self.tensor_shape(key)?;
         let v_shape = self.tensor_shape(value)?;
-        if q_shape.len() < 3 || k_shape.len() < 3 || v_shape.len() < 3 {
-            return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                ft_dispatch::DispatchKeyError::IncompatibleSet {
-                    reason: "scaled_dot_product_attention: enable_gqa requires Q/K/V to be >=3-D [.., H, S, D]",
-                },
-            )));
-        }
+        let group = Self::gqa_group_size(&q_shape, &k_shape, &v_shape)?;
         let h_q = q_shape[q_shape.len() - 3];
         let h_kv = k_shape[k_shape.len() - 3];
-        let (key, value) = if h_q == h_kv {
+        let (key, value) = if group == 1 {
             (key, value)
         } else {
-            if h_kv == 0 || h_q % h_kv != 0 {
-                return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                    ft_dispatch::DispatchKeyError::IncompatibleSet {
-                        reason: "scaled_dot_product_attention: query heads must be a multiple of key/value heads for enable_gqa",
-                    },
-                )));
-            }
-            let group = h_q / h_kv;
             // Direct grouped masked flash fast path (no-grad f64): index kv_head = q_head/group
             // instead of materialising `group`-repeated K/V heads, keeping each K/V head hot
             // across its whole group. Bit-exact with the expand-then-flash path below.
