@@ -2,7 +2,7 @@
 // RNN utils, init functions, and module implementations
 use std::collections::BTreeMap;
 
-use ft_api::FrankenTorchSession;
+use ft_api::{ClassificationTarget, FrankenTorchSession};
 use ft_autograd::{AutogradError, TensorNodeId};
 use ft_core::{DType, DenseTensor, DenseTensorError, Device};
 use ft_dispatch::{DispatchError, DispatchKeyError};
@@ -18776,6 +18776,18 @@ impl LossModule for L1Loss {
 /// ignored; the result is a scalar mean loss.
 pub struct CrossEntropyLoss;
 
+impl CrossEntropyLoss {
+    /// Compute mean cross entropy for native integer labels or a tape target.
+    pub fn forward<'a>(
+        &self,
+        session: &mut FrankenTorchSession,
+        input: TensorNodeId,
+        target: impl Into<ClassificationTarget<'a>>,
+    ) -> Result<TensorNodeId, AutogradError> {
+        session.cross_entropy_loss(input, target)
+    }
+}
+
 impl LossModule for CrossEntropyLoss {
     fn forward(
         &self,
@@ -18783,7 +18795,7 @@ impl LossModule for CrossEntropyLoss {
         input: TensorNodeId,
         target: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        session.cross_entropy_loss(input, target)
+        self.forward(session, input, target)
     }
 }
 
@@ -18793,6 +18805,18 @@ impl LossModule for CrossEntropyLoss {
 /// class axis removed. Class index -100 is ignored in the scalar mean loss.
 pub struct NLLLoss;
 
+impl NLLLoss {
+    /// Compute mean negative log likelihood for integer class labels.
+    pub fn forward<'a>(
+        &self,
+        session: &mut FrankenTorchSession,
+        input: TensorNodeId,
+        target: impl Into<ClassificationTarget<'a>>,
+    ) -> Result<TensorNodeId, AutogradError> {
+        session.nll_loss(input, target)
+    }
+}
+
 impl LossModule for NLLLoss {
     fn forward(
         &self,
@@ -18800,7 +18824,7 @@ impl LossModule for NLLLoss {
         input: TensorNodeId,
         target: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        session.nll_loss(input, target)
+        self.forward(session, input, target)
     }
 }
 
@@ -35965,6 +35989,30 @@ mod tests {
         let (vals, _) = session.tensor_values_meta(loss).expect("vals");
         // L1 = mean(|0.5| * 3) = 0.5
         assert!((vals[0] - 0.5).abs() < 1e-10);
+    }
+
+    #[test]
+    fn classification_modules_accept_native_int64_labels() {
+        let mut session = FrankenTorchSession::new(ExecutionMode::Strict);
+        let labels =
+            ft_core::DenseI64Tensor::from_contiguous_values(vec![1, -100], vec![2], Device::Cpu)
+                .unwrap();
+        let logits = session
+            .tensor_variable_f32(vec![0.0; 4], vec![2, 2], true)
+            .unwrap();
+        let loss = CrossEntropyLoss.forward(&mut session, logits, &labels).unwrap();
+        assert!((session.tensor_values_lossy_f64(loss).unwrap()[0] - 2.0_f64.ln()).abs() < 1e-6);
+        let report = session.tensor_backward(loss).unwrap();
+        assert_eq!(report.gradient(logits).unwrap(), &[0.5, -0.5, 0.0, 0.0]);
+        let input = session
+            .tensor_variable(vec![-1.0, -3.0, -7.0, -5.0], vec![2, 2], true)
+            .unwrap();
+        let loss = NLLLoss.forward(&mut session, input, &labels).unwrap();
+        assert_eq!(session.tensor_values(loss).unwrap(), vec![3.0]);
+        assert_eq!(
+            session.tensor_backward(loss).unwrap().gradient(input).unwrap(),
+            &[0.0, -1.0, 0.0, 0.0]
+        );
     }
 
     #[test]

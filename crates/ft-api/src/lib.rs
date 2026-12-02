@@ -78,6 +78,32 @@ use wide::{f32x8, f64x4};
 
 const INPLACE_FLOAT_REASON: &str = "in-place mutation only supported for float32/float64 tensors";
 
+/// Integer class labels or a tape tensor containing class indices or
+/// differentiable probabilities. Integer labels do not require a tape node.
+#[derive(Clone, Copy)]
+pub enum ClassificationTarget<'a> {
+    Indices(&'a DenseI64Tensor),
+    Tensor(TensorNodeId),
+}
+
+impl<'a> From<&'a DenseI64Tensor> for ClassificationTarget<'a> {
+    fn from(indices: &'a DenseI64Tensor) -> Self {
+        Self::Indices(indices)
+    }
+}
+
+impl From<TensorNodeId> for ClassificationTarget<'_> {
+    fn from(node: TensorNodeId) -> Self {
+        Self::Tensor(node)
+    }
+}
+
+struct ClassIndices {
+    /// Ignored positions use a safe gather index and a zero in `keep`.
+    values: Vec<usize>,
+    keep: Vec<f64>,
+}
+
 /// Handle for a registered module-level forward hook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ModuleHookHandle(u64);
@@ -17433,7 +17459,7 @@ impl FrankenTorchSession {
     fn classification_loss_layout(
         &self,
         input: TensorNodeId,
-        target: TensorNodeId,
+        target: ClassificationTarget<'_>,
         soft_target: bool,
         reduction: &str,
     ) -> Result<(Vec<usize>, usize, usize), AutogradError> {
@@ -17443,7 +17469,10 @@ impl FrankenTorchSession {
             ));
         }
         let input_meta = self.tensor_tape.tensor_meta(input)?;
-        let target_meta = self.tensor_tape.tensor_meta(target)?;
+        let target_meta = match target {
+            ClassificationTarget::Indices(labels) => labels.meta(),
+            ClassificationTarget::Tensor(node) => self.tensor_tape.tensor_meta(node)?,
+        };
         let shape = input_meta.shape();
         if shape.is_empty() {
             return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Kernel(
@@ -17451,11 +17480,12 @@ impl FrankenTorchSession {
             )));
         }
         if !input_meta.dtype().is_floating_point()
-            || !target_meta.dtype().is_floating_point()
+            || !(target_meta.dtype().is_floating_point()
+                || (!soft_target && target_meta.dtype() == DType::I64))
             || input_meta.device() != target_meta.device()
         {
             return Err(Self::incompatible_tensor_args(
-                "classification loss: input and target must be real floating tensors on the same device",
+                "classification loss: input must be floating point and target must have a compatible dtype and device",
             ));
         }
         let (loss_shape, classes) = if shape.len() == 1 {
@@ -17503,10 +17533,36 @@ impl FrankenTorchSession {
 
     fn classification_hard_targets(
         &self,
-        target: TensorNodeId,
+        target: ClassificationTarget<'_>,
         classes: usize,
         ignore_index: Option<i64>,
-    ) -> Result<(Vec<f64>, Vec<f64>), AutogradError> {
+    ) -> Result<ClassIndices, AutogradError> {
+        let target = match target {
+            ClassificationTarget::Indices(labels) => {
+                let labels = labels.contiguous_values()?;
+                let mut values = Vec::with_capacity(labels.len());
+                let mut keep = Vec::with_capacity(labels.len());
+                for &label in labels {
+                    // Different i64 sentinels can round to the same f64. Check
+                    // the original bits before converting valid gather indices.
+                    if Some(label) == ignore_index {
+                        values.push(0);
+                        keep.push(0.0);
+                        continue;
+                    }
+                    let class = usize::try_from(label)
+                        .ok()
+                        .filter(|&class| class < classes)
+                        .ok_or_else(|| Self::incompatible_tensor_args(
+                            "classification loss: target class index out of range",
+                        ))?;
+                    values.push(class);
+                    keep.push(1.0);
+                }
+                return Ok(ClassIndices { values, keep });
+            }
+            ClassificationTarget::Tensor(node) => node,
+        };
         let values = self
             .tensor_tape
             .compact_tensor(target)?
@@ -17521,8 +17577,11 @@ impl FrankenTorchSession {
                     "classification loss: target indices must be finite integers",
                 ));
             }
-            if ignore_index.is_some_and(|ignore| value == ignore as f64) {
-                indices.push(0.0);
+            if value >= i64::MIN as f64
+                && value < -(i64::MIN as f64)
+                && Some(value as i64) == ignore_index
+            {
+                indices.push(0);
                 keep.push(0.0);
                 continue;
             }
@@ -17535,10 +17594,13 @@ impl FrankenTorchSession {
                     "classification loss: target class index out of range",
                 ));
             }
-            indices.push(value);
+            indices.push(class);
             keep.push(1.0);
         }
-        Ok((indices, keep))
+        Ok(ClassIndices {
+            values: indices,
+            keep,
+        })
     }
 
     /// Move the class axis to the end and flatten independent observations.
@@ -17567,17 +17629,17 @@ impl FrankenTorchSession {
         }
     }
 
-    fn classification_flatten_targets(
-        &mut self,
-        target: TensorNodeId,
-        positions: usize,
-    ) -> Result<TensorNodeId, AutogradError> {
-        let target = self.tensor_contiguous(target)?;
-        if self.tensor_shape(target)? == [positions] {
-            Ok(target)
-        } else {
-            self.tensor_reshape(target, vec![positions])
+    fn classification_probability_target(
+        &self,
+        input: TensorNodeId,
+        target: ClassificationTarget<'_>,
+    ) -> Result<Option<TensorNodeId>, AutogradError> {
+        if let ClassificationTarget::Tensor(node) = target
+            && self.tensor_tape.tensor_meta(input)?.shape() == self.tensor_tape.tensor_meta(node)?.shape()
+        {
+            return Ok(Some(node));
         }
+        Ok(None)
     }
 
     fn classification_restore_loss(
@@ -17604,10 +17666,10 @@ impl FrankenTorchSession {
     /// Input should be log-probabilities from log_softmax.
     /// Target contains class indices (not one-hot encoded). Accepts [C] with a
     /// scalar target or [N, C, ...] with [N, ...] targets; -100 is ignored.
-    pub fn tensor_nll_loss(
+    pub fn tensor_nll_loss<'a>(
         &mut self,
         input: TensorNodeId,
-        target: TensorNodeId,
+        target: impl Into<ClassificationTarget<'a>>,
         reduction: &str,
     ) -> Result<TensorNodeId, AutogradError> {
         self.tensor_nll_loss_full(input, target, None, Some(-100), reduction)
@@ -17621,20 +17683,35 @@ impl FrankenTorchSession {
     /// non-ignored samples. An all-ignored batch yields NaN (0/0), matching torch.
     /// Autograd flows to `input` (and to `weight` when it requires grad); the mean
     /// denominator is treated as a constant.
-    pub fn tensor_nll_loss_full(
+    pub fn tensor_nll_loss_full<'a>(
         &mut self,
         input: TensorNodeId,
-        target: TensorNodeId,
+        target: impl Into<ClassificationTarget<'a>>,
         weight: Option<TensorNodeId>,
         ignore_index: Option<i64>,
         reduction: &str,
     ) -> Result<TensorNodeId, AutogradError> {
+        let target = target.into();
         let (loss_shape, n, c) =
             self.classification_loss_layout(input, target, false, reduction)?;
         self.classification_weight_preflight(input, weight, c)?;
-        let (safe_idx, mask) = self.classification_hard_targets(target, c, ignore_index)?;
+        let labels = self.classification_hard_targets(target, c, ignore_index)?;
         let input = self.maybe_autocast_fp32(input)?;
         let input = self.classification_flatten_classes(input, n, c)?;
+        let loss = self.classification_nll_flat(input, weight, c, &labels, reduction)?;
+        self.classification_restore_loss(loss, reduction, loss_shape)
+    }
+
+    fn classification_nll_flat(
+        &mut self,
+        input: TensorNodeId,
+        weight: Option<TensorNodeId>,
+        classes: usize,
+        labels: &ClassIndices,
+        reduction: &str,
+    ) -> Result<TensorNodeId, AutogradError> {
+        let n = labels.values.len();
+        let mask = &labels.keep;
         let weight = weight
             .map(|w| {
                 let w = self.maybe_autocast_fp32(w)?;
@@ -17642,7 +17719,7 @@ impl FrankenTorchSession {
             })
             .transpose()?;
         let kept: f64 = mask.iter().sum();
-        if c == 0 {
+        if classes == 0 {
             // Validation permits no active class index when C=0. Preserve the
             // empty input/weight gradient edges without gathering column zero.
             let mut zero = self.tensor_sum(input)?;
@@ -17658,10 +17735,13 @@ impl FrankenTorchSession {
                     self.tensor_add(zero, nan)?
                 }
             };
-            return self.classification_restore_loss(loss, reduction, loss_shape);
+            return Ok(loss);
         }
         // nll_i = -input[i, target_i]
-        let index = self.tensor_variable(safe_idx.clone(), vec![n, 1], false)?;
+        // A nonempty, allocated [n, classes] table bounds every validated
+        // index. Gather currently consumes f64 index values.
+        let safe_idx = labels.values.iter().map(|&class| class as f64).collect();
+        let index = self.tensor_variable(safe_idx, vec![n, 1], false)?;
         let gathered = self.tensor_gather(input, 1, index)?;
         let neg = self.tensor_neg(gathered)?;
         let mut nll = self.tensor_reshape(neg, vec![n])?;
@@ -17677,7 +17757,7 @@ impl FrankenTorchSession {
         // Select before multiplying: ignored NaN log-probabilities or class
         // weights must not contaminate a loss through 0 * NaN.
         let (weighted, denom) = if let Some(w) = weight {
-            let w_idx = self.tensor_variable(safe_idx.clone(), vec![n], false)?;
+            let w_idx = self.tensor_reshape(index, vec![n])?;
             let w_gathered = self.tensor_index_select(w, 0, w_idx)?;
             let scale = if let Some(mask_t) = mask_t {
                 let mask_t = self.tensor_to_dtype(mask_t, self.tensor_dtype(w_gathered)?)?;
@@ -17690,7 +17770,7 @@ impl FrankenTorchSession {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let denom: f64 = (0..n)
                 .filter(|&i| mask[i] != 0.0)
-                .map(|i| w_vals[safe_idx[i] as usize])
+                .map(|i| w_vals[labels.values[i]])
                 .sum();
             (self.tensor_mul(nll, scale)?, denom)
         } else {
@@ -17712,22 +17792,22 @@ impl FrankenTorchSession {
                 }
             }
         };
-        self.classification_restore_loss(loss, reduction, loss_shape)
+        Ok(loss)
     }
 
     /// Cross entropy with optional per-class weights and ignored hard targets.
     /// Probability targets use the full input shape and a mean over observations;
     /// a nonnegative ignore index is unsupported for probability targets.
-    pub fn tensor_cross_entropy_full(
+    pub fn tensor_cross_entropy_full<'a>(
         &mut self,
         input: TensorNodeId,
-        target: TensorNodeId,
+        target: impl Into<ClassificationTarget<'a>>,
         weight: Option<TensorNodeId>,
         ignore_index: Option<i64>,
         reduction: &str,
     ) -> Result<TensorNodeId, AutogradError> {
-        let soft_target = self.tensor_shape(input)? == self.tensor_shape(target)?;
-        if soft_target {
+        let target = target.into();
+        if let Some(target) = self.classification_probability_target(input, target)? {
             if ignore_index.is_some_and(|index| index >= 0) {
                 return Err(Self::incompatible_tensor_args(
                     "cross_entropy: ignore_index is unsupported for probability targets",
@@ -17738,17 +17818,17 @@ impl FrankenTorchSession {
         let (loss_shape, positions, classes) =
             self.classification_loss_layout(input, target, false, reduction)?;
         self.classification_weight_preflight(input, weight, classes)?;
-        self.classification_hard_targets(target, classes, ignore_index)?;
-        if classes == 0 {
-            return self.tensor_nll_loss_full(input, target, weight, ignore_index, reduction);
-        }
+        let labels = self.classification_hard_targets(target, classes, ignore_index)?;
         let input = self.maybe_autocast_fp32(input)?;
         let input = self.classification_flatten_classes(input, positions, classes)?;
-        let target = self.classification_flatten_targets(target, positions)?;
         // Preserve log_softmax's own nonfinite derivative behavior. Ignoring a
         // target selects away its NLL value, not the logits before normalization.
-        let log_probs = self.tensor_log_softmax(input, 1)?;
-        let loss = self.tensor_nll_loss_full(log_probs, target, weight, ignore_index, reduction)?;
+        let log_probs = if classes == 0 {
+            input
+        } else {
+            self.tensor_log_softmax(input, 1)?
+        };
+        let loss = self.classification_nll_flat(log_probs, weight, classes, &labels, reduction)?;
         self.classification_restore_loss(loss, reduction, loss_shape)
     }
 
@@ -17778,7 +17858,8 @@ impl FrankenTorchSession {
         weight: Option<TensorNodeId>,
         reduction: &str,
     ) -> Result<TensorNodeId, AutogradError> {
-        let (loss_shape, n, c) = self.classification_loss_layout(input, target, true, reduction)?;
+        let (loss_shape, n, c) =
+            self.classification_loss_layout(input, target.into(), true, reduction)?;
         self.classification_weight_preflight(input, weight, c)?;
         let input = self.maybe_autocast_fp32(input)?;
         let target = self.maybe_autocast_fp32(target)?;
@@ -18060,33 +18141,34 @@ impl FrankenTorchSession {
     }
 
     /// Cross entropy for class indices or probability targets, with optional reduction.
-    pub fn tensor_cross_entropy(
+    pub fn tensor_cross_entropy<'a>(
         &mut self,
         input: TensorNodeId,
-        target: TensorNodeId,
+        target: impl Into<ClassificationTarget<'a>>,
         reduction: &str,
     ) -> Result<TensorNodeId, AutogradError> {
-        if self.tensor_shape(input)? == self.tensor_shape(target)? {
+        let target = target.into();
+        if let Some(target) = self.classification_probability_target(input, target)? {
             return self.tensor_cross_entropy_soft(input, target, reduction);
         }
         let (loss_shape, positions, classes) =
             self.classification_loss_layout(input, target, false, reduction)?;
-        let (indices, keep) = self.classification_hard_targets(target, classes, Some(-100))?;
-        if classes == 0 || keep.contains(&0.0) {
-            return self.tensor_cross_entropy_full(input, target, None, Some(-100), reduction);
-        }
+        let labels = self.classification_hard_targets(target, classes, Some(-100))?;
         let input = self.maybe_autocast_fp32(input)?;
         let input = self.classification_flatten_classes(input, positions, classes)?;
         let dtype = self.tensor_dtype(input)?;
-        if !matches!(dtype, DType::F32 | DType::F64) {
-            let target = self.classification_flatten_targets(target, positions)?;
-            let log_probs = self.tensor_log_softmax(input, 1)?;
-            let loss = self.tensor_nll_loss(log_probs, target, reduction)?;
+        if classes == 0 || labels.keep.contains(&0.0) || !matches!(dtype, DType::F32 | DType::F64) {
+            let log_probs = if classes == 0 {
+                input
+            } else {
+                self.tensor_log_softmax(input, 1)?
+            };
+            let loss = self.classification_nll_flat(log_probs, None, classes, &labels, reduction)?;
             return self.classification_restore_loss(loss, reduction, loss_shape);
         }
 
         // The validated labels are shared by the native and differentiable backwards.
-        let targets: Arc<[usize]> = indices.into_iter().map(|index| index as usize).collect();
+        let targets: Arc<[usize]> = labels.values.into();
         let native_targets = Arc::clone(&targets);
         let graph_targets = Arc::clone(&targets);
         let mode = self.mode();
@@ -18170,10 +18252,10 @@ impl FrankenTorchSession {
     /// With log-probabilities `log_p = log_softmax(input)`:
     ///   loss_i = (1−ε)·nll_loss(log_p, target)_i + ε·(−mean_c log_p[i, c])
     /// then reduced. ε=0 reduces to plain cross-entropy.
-    pub fn tensor_cross_entropy_label_smoothing(
+    pub fn tensor_cross_entropy_label_smoothing<'a>(
         &mut self,
         input: TensorNodeId,
-        target: TensorNodeId,
+        target: impl Into<ClassificationTarget<'a>>,
         label_smoothing: f64,
         reduction: &str,
     ) -> Result<TensorNodeId, AutogradError> {
@@ -18187,19 +18269,12 @@ impl FrankenTorchSession {
         if label_smoothing == 0.0 {
             return self.tensor_cross_entropy(input, target, reduction);
         }
-        let soft_target = self.tensor_shape(input)? == self.tensor_shape(target)?;
+        let target = target.into();
+        let soft_target = self.classification_probability_target(input, target)?;
         let (loss_shape, positions, classes) =
-            self.classification_loss_layout(input, target, soft_target, reduction)?;
-        let keep = if soft_target {
-            None
-        } else {
-            Some(
-                self.classification_hard_targets(target, classes, Some(-100))?
-                    .1,
-            )
-        };
-        let input = self.maybe_autocast_fp32(input)?;
-        if soft_target {
+            self.classification_loss_layout(input, target, soft_target.is_some(), reduction)?;
+        if let Some(target) = soft_target {
+            let input = self.maybe_autocast_fp32(input)?;
             let target = self.maybe_autocast_fp32(target)?;
             let target = self.tensor_contiguous(target)?;
             let scaled = self.tensor_mul_scalar(target, 1.0 - label_smoothing)?;
@@ -18211,23 +18286,25 @@ impl FrankenTorchSession {
             let smoothed = self.tensor_add(scaled, uniform)?;
             return self.tensor_cross_entropy_soft(input, smoothed, reduction);
         }
+        let labels = self.classification_hard_targets(target, classes, Some(-100))?;
+        let input = self.maybe_autocast_fp32(input)?;
+        let input = self.classification_flatten_classes(input, positions, classes)?;
         if classes == 0 {
             // With hard targets, PyTorch's smoothing contribution contains
             // epsilon / C. It therefore makes reduced losses NaN even when
             // every target is ignored; the empty input adjoint remains empty.
-            let loss = self.tensor_nll_loss_full(input, target, None, Some(-100), reduction)?;
+            let loss = self.classification_nll_flat(input, None, classes, &labels, reduction)?;
+            let loss = self.classification_restore_loss(loss, reduction, loss_shape)?;
             let nan = self.const_tensor_like(loss, self.tensor_shape(loss)?, f64::NAN)?;
             return self.tensor_add(loss, nan);
         }
-        let input = self.classification_flatten_classes(input, positions, classes)?;
-        let target = self.classification_flatten_targets(target, positions)?;
         let log_probs = self.tensor_log_softmax(input, 1)?;
         // Per-sample negative log-likelihood at the target class.
-        let nll = self.tensor_nll_loss(log_probs, target, "none")?;
+        let nll = self.classification_nll_flat(log_probs, None, classes, &labels, "none")?;
         // Per-sample smoothing term: −mean over the class dimension of log_p.
         let mean_lp = self.tensor_mean_dim(log_probs, 1)?;
         let mut smooth = self.tensor_neg(mean_lp)?;
-        let keep = keep.expect("hard targets were validated before recording nodes");
+        let keep = labels.keep;
         let kept: f64 = keep.iter().sum();
         if kept != positions as f64 {
             let mask = self.tensor_variable(keep, vec![positions], false)?;
@@ -43476,10 +43553,10 @@ impl FrankenTorchSession {
     }
 
     /// Cross entropy loss. Alias for tensor_cross_entropy.
-    pub fn functional_cross_entropy(
+    pub fn functional_cross_entropy<'a>(
         &mut self,
         input: TensorNodeId,
-        target: TensorNodeId,
+        target: impl Into<ClassificationTarget<'a>>,
         reduction: &str,
     ) -> Result<TensorNodeId, AutogradError> {
         self.tensor_cross_entropy(input, target, reduction)
@@ -43526,10 +43603,10 @@ impl FrankenTorchSession {
     }
 
     /// NLL loss function. Alias for tensor_nll_loss.
-    pub fn functional_nll_loss(
+    pub fn functional_nll_loss<'a>(
         &mut self,
         input: TensorNodeId,
-        target: TensorNodeId,
+        target: impl Into<ClassificationTarget<'a>>,
         reduction: &str,
     ) -> Result<TensorNodeId, AutogradError> {
         self.tensor_nll_loss(input, target, reduction)
@@ -67840,10 +67917,10 @@ impl FrankenTorchSession {
     /// the default ignored target -100.
     ///
     /// NLL(x, y) = -mean(log_probs[i, targets[i]] for i in batch)
-    pub fn nll_loss(
+    pub fn nll_loss<'a>(
         &mut self,
         log_probs: TensorNodeId,
-        targets: TensorNodeId,
+        targets: impl Into<ClassificationTarget<'a>>,
     ) -> Result<TensorNodeId, AutogradError> {
         self.tensor_nll_loss(log_probs, targets, "mean")
     }
@@ -70731,10 +70808,10 @@ impl FrankenTorchSession {
     /// Targets may be class indices or probabilities with the input shape.
     ///
     /// Equivalent to PyTorch's `F.cross_entropy(logits, targets)`.
-    pub fn cross_entropy_loss(
+    pub fn cross_entropy_loss<'a>(
         &mut self,
         logits: TensorNodeId,
-        targets: TensorNodeId,
+        targets: impl Into<ClassificationTarget<'a>>,
     ) -> Result<TensorNodeId, AutogradError> {
         self.cross_entropy_loss_with_smoothing(logits, targets, 0.0)
     }
@@ -70747,10 +70824,10 @@ impl FrankenTorchSession {
     /// Mathematically: `loss = (1 - s) * nll_loss + s * (-mean(log_probs))`
     ///
     /// Equivalent to PyTorch's `F.cross_entropy(logits, targets, label_smoothing=s)`.
-    pub fn cross_entropy_loss_with_smoothing(
+    pub fn cross_entropy_loss_with_smoothing<'a>(
         &mut self,
         logits: TensorNodeId,
-        targets: TensorNodeId,
+        targets: impl Into<ClassificationTarget<'a>>,
         label_smoothing: f64,
     ) -> Result<TensorNodeId, AutogradError> {
         if label_smoothing == 0.0 {
@@ -99173,20 +99250,20 @@ impl FrankenTorchSession {
     }
 
     /// Cross entropy loss.
-    pub fn cross_entropy_tensor(
+    pub fn cross_entropy_tensor<'a>(
         &mut self,
         input: TensorNodeId,
-        target: TensorNodeId,
+        target: impl Into<ClassificationTarget<'a>>,
         reduction: &str,
     ) -> Result<TensorNodeId, AutogradError> {
         self.tensor_cross_entropy(input, target, reduction)
     }
 
     /// Negative log likelihood loss.
-    pub fn nll_loss_tensor(
+    pub fn nll_loss_tensor<'a>(
         &mut self,
         input: TensorNodeId,
-        target: TensorNodeId,
+        target: impl Into<ClassificationTarget<'a>>,
         reduction: &str,
     ) -> Result<TensorNodeId, AutogradError> {
         self.tensor_nll_loss(input, target, reduction)

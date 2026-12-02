@@ -7,7 +7,7 @@
 
 use ft_api::FrankenTorchSession;
 use ft_autograd::{BackwardOptions, TensorNodeId};
-use ft_core::{DType, DenseTensor, Device, ExecutionMode, TensorMeta};
+use ft_core::{DType, DenseI64Tensor, DenseTensor, Device, ExecutionMode, TensorMeta};
 
 const MODES: [ExecutionMode; 2] = [ExecutionMode::Strict, ExecutionMode::Hardened];
 const DTYPES: [DType; 2] = [DType::F64, DType::F32];
@@ -113,6 +113,84 @@ fn scaled(values: &[f64], reduction: &str, denominator: f64) -> Vec<f64> {
         1.
     };
     values.iter().map(|value| value * scale).collect()
+}
+
+#[test]
+fn int64_spatial_labels_preserve_weighted_loss_and_exact_ignore_index() {
+    let meta =
+        TensorMeta::from_shape(vec![1, 2, 2], DType::I64, Device::Cpu).with_storage_offset(1);
+    let labels = DenseI64Tensor::from_storage(meta, vec![9, 0, 2, 1, i64::MAX, 8]).unwrap();
+    for mode in MODES {
+        for nll in [false, true] {
+            let mut s = FrankenTorchSession::new(mode);
+            let dtype = DType::F32;
+            let x = tensor(
+                &mut s,
+                if nll { &LOG_PROBS } else { &LOGITS },
+                &SHAPE,
+                dtype,
+                true,
+            );
+            let w = tensor(&mut s, &[1., 2., 0.5], &[3], dtype, false);
+            // MAX and MAX-1 are identical after lossy conversion to f64.
+            let before = s.autograd_graph_node_count();
+            let invalid = if nll {
+                s.tensor_nll_loss_full(x, &labels, Some(w), Some(i64::MAX - 1), "mean")
+            } else {
+                s.tensor_cross_entropy_full(x, &labels, Some(w), Some(i64::MAX - 1), "mean")
+            };
+            assert!(invalid.is_err());
+            assert_eq!(s.autograd_graph_node_count(), before);
+            let loss = if nll {
+                s.tensor_nll_loss_full(x, &labels, Some(w), Some(i64::MAX), "mean")
+            } else {
+                s.tensor_cross_entropy_full(x, &labels, Some(w), Some(i64::MAX), "mean")
+            }
+            .unwrap();
+            check_reduction(&s, loss, &[1, 2, 2], &HARD_LOSS, 3.5, "mean", dtype);
+            let report = s.tensor_backward(loss).unwrap();
+            let expected = if nll {
+                [-1., 0., 0., 0., 0., 0., -2., 0., 0., -0.5, 0., 0.]
+            } else {
+                HARD_CE_GRAD
+            };
+            close(
+                report.gradient(x).unwrap(),
+                &scaled(&expected, "mean", 3.5),
+                dtype,
+            );
+        }
+    }
+}
+
+#[test]
+fn int64_scalar_labels_train_fused_and_smoothed_cross_entropy() {
+    let labels = DenseI64Tensor::from_contiguous_values(vec![1], vec![], Device::Cpu).unwrap();
+    for mode in MODES {
+        for smoothing in [0.0, 0.25] {
+            let mut s = FrankenTorchSession::new(mode);
+            let x = tensor(&mut s, &[0., 0.], &[2], DType::F64, true);
+            let loss = s
+                .tensor_cross_entropy_label_smoothing(x, &labels, smoothing, "mean")
+                .unwrap();
+            close(&s.tensor_values(loss).unwrap(), &[2.0_f64.ln()], DType::F64);
+            let report = s.tensor_backward(loss).unwrap();
+            let expected = (1.0 - smoothing) * 0.5;
+            close(
+                report.gradient(x).unwrap(),
+                &[expected, -expected],
+                DType::F64,
+            );
+        }
+        let mut s = FrankenTorchSession::new(mode);
+        let x = tensor(&mut s, &[0., 0.], &[2], DType::F32, true);
+        for (shape, device) in [(vec![1], Device::Cpu), (vec![], Device::Cuda)] {
+            let labels = DenseI64Tensor::from_contiguous_values(vec![0], shape, device).unwrap();
+            let before = s.autograd_graph_node_count();
+            assert!(s.functional_cross_entropy(x, &labels, "sum").is_err());
+            assert_eq!(s.autograd_graph_node_count(), before);
+        }
+    }
 }
 
 #[test]
