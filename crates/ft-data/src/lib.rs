@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod distributed_sampler;
+pub use distributed_sampler::{DistributedSampler, DistributedSamplerError};
+
 use ft_api::FrankenTorchSession;
 use ft_autograd::{AutogradError, TensorNodeId};
 use serde::{Deserialize, Serialize};
