@@ -1,4 +1,4 @@
-//! Mixed-precision LayerNorm and GroupNorm with F32 affine parameters.
+//! Mixed-precision normalization with trainable affine parameters.
 use ft_api::FrankenTorchSession;
 use ft_autograd::{AutogradError, TensorNodeId};
 use ft_core::{DType, DenseTensor, Device, ExecutionMode};
@@ -141,6 +141,63 @@ fn mixed_rms_norm_matches_weighted_row_derivatives() {
             let report = s.tensor_backward(loss).unwrap();
             close(report.gradient(x).unwrap(), &dx, 1e-7);
             close(report.gradient(module.weight()).unwrap(), &dw, 2e-5);
+        }
+    }
+}
+
+#[test]
+fn mixed_rms_norm_promotes_affine_weights_before_rounding_output() {
+    // For BF16, rounding this F64 weight to F32 before multiplication
+    // produces the midpoint 1.00390625, which rounds down to 1.0.
+    // Retaining the F64 weight pushes the result above the midpoint.
+    let weights = vec![1.1831149324, -0.75];
+    for dtype in [DType::F16, DType::BF16] {
+        let mut s = FrankenTorchSession::new(ExecutionMode::Strict);
+        let input = DenseTensor::from_contiguous_values(vec![3.0, 4.0], vec![2], Device::Cpu)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap();
+        let x = s.tensor_variable_from_storage(input, true);
+        let no_weight = s.tensor_rms_norm(x, vec![2], None, 0.0).unwrap();
+        assert_eq!(s.tensor_dtype(no_weight).unwrap(), dtype);
+        close(
+            &s.tensor_values_lossy_f64(no_weight).unwrap(),
+            &[3.0 / 12.5_f64.sqrt(), 4.0 / 12.5_f64.sqrt()],
+            0.004,
+        );
+        for weight_dtype in [DType::F16, DType::BF16, DType::F32, DType::F64] {
+            let weight = DenseTensor::from_contiguous_values(weights.clone(), vec![2], Device::Cpu)
+                .unwrap()
+                .to_dtype(weight_dtype)
+                .unwrap();
+            let w = s.tensor_variable_from_storage(weight, true);
+            let out = s.tensor_rms_norm(x, vec![2], Some(w), 0.0).unwrap();
+            let y = s.tensor_values_lossy_f64(out).unwrap();
+            assert_eq!(s.tensor_dtype(out).unwrap(), dtype);
+            let wv = s.tensor_values_lossy_f64(w).unwrap();
+            close(
+                &y,
+                &[3.0 * wv[0] / 12.5_f64.sqrt(), 4.0 * wv[1] / 12.5_f64.sqrt()],
+                0.004,
+            );
+            if dtype == DType::BF16 && weight_dtype == DType::F64 {
+                assert_eq!(y[0], 1.0078125);
+            }
+            if matches!(weight_dtype, DType::F32 | DType::F64) {
+                let model = RMSNorm::new_with_dtype(&mut s, vec![2], 0.0, weight_dtype).unwrap();
+                s.tensor_update_param_values(model.weight(), weights.clone())
+                    .unwrap();
+                let out = model.forward(&mut s, x).unwrap();
+                assert_eq!(s.tensor_values_lossy_f64(out).unwrap(), y);
+                let promoted = s.tensor_to_dtype(out, DType::F32).unwrap();
+                let loss = s.tensor_sum(promoted).unwrap();
+                s.tensor_update_param_values(model.weight(), vec![0.0; 2])
+                    .unwrap();
+                assert!(matches!(
+                    s.tensor_backward(loss),
+                    Err(AutogradError::BorrowedInputVersionMismatch { node, .. }) if node == model.weight()
+                ));
+            }
         }
     }
 }

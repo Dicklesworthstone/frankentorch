@@ -8212,8 +8212,8 @@ impl Module for GroupNorm {
 /// normalizes by the root mean square: `x * rsqrt(mean(x^2) + eps) * weight`.
 ///
 /// Standard in modern LLM architectures: LLaMA, Mistral, Qwen, DeepSeek.
-/// Half-precision activations use F32 weights and statistics, and return
-/// to the activation dtype after the affine transform.
+/// Half-precision activations use F32 statistics. F32 and F64 weights are
+/// applied before rounding the output back to the activation dtype.
 pub struct RMSNorm {
     normalized_shape: Vec<usize>,
     eps: f64,
@@ -8308,9 +8308,7 @@ impl Module for RMSNorm {
             )));
         }
 
-        let compute_dtype =
-            norm_computation_dtype(session, input, &self.normalized_shape, [self.weight])?;
-        if compute_dtype != session.tensor_dtype(input)? {
+        if matches!(session.tensor_dtype(input)?, DType::F16 | DType::BF16) {
             return session.functional_rms_norm(
                 input,
                 self.normalized_shape.clone(),
@@ -8318,6 +8316,7 @@ impl Module for RMSNorm {
                 self.eps,
             );
         }
+        norm_computation_dtype(session, input, &self.normalized_shape, [self.weight])?;
 
         let batch_dims = if ndim == norm_ndim {
             1
