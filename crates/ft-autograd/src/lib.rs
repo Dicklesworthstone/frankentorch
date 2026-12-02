@@ -5407,6 +5407,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Abs { input },
         });
+        self.save_activation_value(out, input);
 
         Ok((
             out,
@@ -5454,6 +5455,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Exp { input },
         });
+        self.save_activation_value(out, out);
 
         Ok((
             out,
@@ -5501,6 +5503,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Log { input },
         });
+        self.save_activation_value(out, input);
 
         Ok((
             out,
@@ -5690,6 +5693,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Sin { input },
         });
+        self.save_activation_value(out, input);
 
         Ok((
             out,
@@ -5736,6 +5740,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Cos { input },
         });
+        self.save_activation_value(out, input);
 
         Ok((
             out,
@@ -5782,6 +5787,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Tan { input },
         });
+        self.save_activation_value(out, out);
 
         Ok((
             out,
@@ -5965,6 +5971,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Log2 { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6009,6 +6016,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Log10 { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6053,6 +6061,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Log1p { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6097,6 +6106,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Expm1 { input },
         });
+        self.save_activation_value(out, out);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6273,6 +6283,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Asin { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6317,6 +6328,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Acos { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6361,6 +6373,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Atan { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6405,6 +6418,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Sinh { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6449,6 +6463,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Cosh { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6673,6 +6688,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Rsqrt { input },
         });
+        self.save_activation_value(out, out);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6717,6 +6733,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Erf { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -6761,6 +6778,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Erfc { input },
         });
+        self.save_activation_value(out, input);
         Ok((
             out,
             TensorUnaryOperationEvent {
@@ -7080,6 +7098,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Sqrt { input },
         });
+        self.save_activation_value(out, out);
 
         Ok((
             out,
@@ -7127,6 +7146,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Reciprocal { input },
         });
+        self.save_activation_value(out, out);
 
         Ok((
             out,
@@ -7835,6 +7855,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Pow { input, exponent },
         });
+        self.save_activation_value(out, input);
 
         Ok((
             out,
@@ -7929,6 +7950,7 @@ impl TensorTape {
                 max_val,
             },
         });
+        self.save_activation_value(out, input);
 
         Ok((
             out,
@@ -20049,6 +20071,7 @@ impl TensorTape {
                 requires_grad,
                 op: TensorNodeOp::Abs { input },
             });
+            self.save_activation_value(absolute, input);
             let power = self.cg_pow(absolute, p - 1.0)?;
             if p < 1.0 {
                 let mask = self.leaf_tensor(
@@ -20090,6 +20113,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Abs { input },
         });
+        self.save_activation_value(absolute, input);
         let power = self.cg_pow(absolute, p - 2.0)?;
         let scaled_input = self.cg_mul(input, power)?;
         let norm_power = self.cg_pow(norm_full, p - 1.0)?;
@@ -21210,6 +21234,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Sin { input },
         });
+        self.save_activation_value(out, input);
         Ok(out)
     }
 
@@ -21231,6 +21256,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Cos { input },
         });
+        self.save_activation_value(out, input);
         Ok(out)
     }
 
@@ -21252,6 +21278,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Sinh { input },
         });
+        self.save_activation_value(out, input);
         Ok(out)
     }
 
@@ -21273,6 +21300,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Cosh { input },
         });
+        self.save_activation_value(out, input);
         Ok(out)
     }
 
@@ -21294,6 +21322,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Exp { input },
         });
+        self.save_activation_value(out, out);
         Ok(out)
     }
 
@@ -21318,6 +21347,7 @@ impl TensorTape {
             requires_grad,
             op: TensorNodeOp::Erf { input },
         });
+        self.save_activation_value(out, input);
         Ok(out)
     }
 
@@ -21359,6 +21389,7 @@ impl TensorTape {
                 exponent,
             },
         });
+        self.save_activation_value(out, base);
         Ok(out)
     }
 
@@ -36218,6 +36249,126 @@ mod tests {
                 assert_eq!(report.gradient(b), Some(expected_b.as_slice()));
             } else {
                 assert!(report.gradient(b).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn unary_backward_validates_only_the_value_saved_by_its_derivative() {
+        // ATen derivatives.yaml specifies either self or result for these ops.
+        // Use x=0.5 so the expected slopes are finite in both dtypes.
+        type Unary = fn(
+            &mut TensorTape,
+            TensorNodeId,
+            ExecutionMode,
+        )
+            -> Result<(TensorNodeId, super::TensorUnaryOperationEvent), AutogradError>;
+        let x_val = 0.5_f64;
+        let cases: &[(&str, Unary, bool, f64)] = &[
+            ("exp", TensorTape::exp, true, x_val.exp()),
+            ("expm1", TensorTape::expm1, true, x_val.exp()),
+            ("sqrt", TensorTape::sqrt, true, 0.5 / x_val.sqrt()),
+            ("rsqrt", TensorTape::rsqrt, true, -0.5 / x_val.powf(1.5)),
+            ("reciprocal", TensorTape::reciprocal, true, -4.0),
+            ("tan", TensorTape::tan, true, 1.0 + x_val.tan().powi(2)),
+            ("abs", TensorTape::abs, false, 1.0),
+            ("log", TensorTape::log, false, 2.0),
+            ("log1p", TensorTape::log1p, false, 1.0 / 1.5),
+            (
+                "log2",
+                TensorTape::log2,
+                false,
+                2.0 / std::f64::consts::LN_2,
+            ),
+            (
+                "log10",
+                TensorTape::log10,
+                false,
+                2.0 / std::f64::consts::LN_10,
+            ),
+            ("sin", TensorTape::sin, false, x_val.cos()),
+            ("cos", TensorTape::cos, false, -x_val.sin()),
+            ("atan", TensorTape::atan, false, 0.8),
+            ("asin", TensorTape::asin, false, 1.0 / 0.75_f64.sqrt()),
+            ("acos", TensorTape::acos, false, -1.0 / 0.75_f64.sqrt()),
+            ("sinh", TensorTape::sinh, false, x_val.cosh()),
+            ("cosh", TensorTape::cosh, false, x_val.sinh()),
+            (
+                "erf",
+                TensorTape::erf,
+                false,
+                std::f64::consts::FRAC_2_SQRT_PI * (-0.25_f64).exp(),
+            ),
+            (
+                "erfc",
+                TensorTape::erfc,
+                false,
+                -std::f64::consts::FRAC_2_SQRT_PI * (-0.25_f64).exp(),
+            ),
+        ];
+        for &(name, op, saves_output, slope) in cases {
+            for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+                for f32_leaf in [false, true] {
+                    for create_graph in [false, true] {
+                        for edit_output in [false, true] {
+                            let mut tape = TensorTape::new();
+                            let x = routing_leaf(&mut tape, &[x_val], &[1], f32_leaf);
+                            let (out, _) = op(&mut tape, x, mode).unwrap();
+                            let changed = if edit_output { out } else { x };
+                            if f32_leaf {
+                                tape.update_tensor_values_f32(changed, vec![0.75]).unwrap();
+                            } else {
+                                tape.update_tensor_values(changed, vec![0.75]).unwrap();
+                            }
+                            let before = tape.node_count();
+                            let pass = tape
+                                .backward_with_options(out, routing_options(mode, create_graph));
+                            if edit_output == saves_output {
+                                assert!(
+                                    matches!(pass, Err(AutogradError::BorrowedInputVersionMismatch {node, ..}) if node == changed),
+                                    "{name} must reject changed saved value"
+                                );
+                                assert_eq!(tape.node_count(), before);
+                                assert!(tape.tensor_accumulated_gradient(x).unwrap().is_none());
+                            } else {
+                                let report = pass.unwrap();
+                                let actual = report.gradient(x).unwrap()[0];
+                                assert!(
+                                    (actual - slope).abs() < 1e-5,
+                                    "{name}: expected {slope}, got {actual}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unary_second_backward_rejects_mutation_after_derivative_graph_construction() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for f32_leaf in [false, true] {
+                let mut tape = TensorTape::new();
+                let x = routing_leaf(&mut tape, &[0.5], &[1], f32_leaf);
+                let (sin, _) = tape.sin(x, mode).unwrap();
+                let first = tape
+                    .backward_with_options(sin, routing_options(mode, true))
+                    .unwrap();
+                let cos = first.gradient_node(x).unwrap();
+                // The derivative graph contains cos(x) and has no path back to sin(x).
+                // Its own saved-input check must catch the edit before computing -sin(x).
+                if f32_leaf {
+                    tape.update_tensor_values_f32(x, vec![1.5]).unwrap();
+                } else {
+                    tape.update_tensor_values(x, vec![1.5]).unwrap();
+                }
+                for create_graph in [false, true] {
+                    assert!(matches!(
+                        tape.backward_with_options(cos, routing_options(mode, create_graph)),
+                        Err(AutogradError::BorrowedInputVersionMismatch { node, .. }) if node == x
+                    ));
+                }
             }
         }
     }
