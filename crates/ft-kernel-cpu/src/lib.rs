@@ -5560,19 +5560,13 @@ pub fn clamp_tensor_contiguous_f64(
     // order preserved by the indexed parallel collect). clamp is hot (clamp_min/max, logit-eps,
     // grad clipping, norms).
     let clamp_one = |value: &f64| -> f64 {
-        if value.is_nan() {
+        // ATen's two-bound clamp and dedicated clamp_min/clamp_max fill
+        // the result with NaN when a supplied scalar bound is NaN.
+        if value.is_nan() || min_val.is_nan() || max_val.is_nan() {
             f64::NAN
         } else {
-            let lo = if !min_val.is_nan() && *value < min_val {
-                min_val
-            } else {
-                *value
-            };
-            if !max_val.is_nan() && lo > max_val {
-                max_val
-            } else {
-                lo
-            }
+            let lo = if *value < min_val { min_val } else { *value };
+            if lo > max_val { max_val } else { lo }
         }
     };
     // Bandwidth-bound per-element clamp (NaN-check + 2 bound compares, no reduce): gate at the
@@ -30329,12 +30323,7 @@ pub fn probe_cholesky_panel_factor(
 }
 
 /// One panel of the blocked Cholesky: factor `l[jb..je, jb..je]` in place, lower triangle.
-fn cholesky_panel_factor_f64(
-    l: &mut [f64],
-    n: usize,
-    jb: usize,
-    je: usize,
-) -> Result<(), usize> {
+fn cholesky_panel_factor_f64(l: &mut [f64], n: usize, jb: usize, je: usize) -> Result<(), usize> {
     let census = CHOLESKY_PANEL_CENSUS_ENABLED.load(LuOrdering::Relaxed);
     let mode = CHOLESKY_PANEL_MODE.load(LuOrdering::Relaxed);
     for jj in jb..je {
@@ -47966,19 +47955,11 @@ pub fn clamp_tensor_contiguous_f32(
     let window = &input[start..start + numel];
     // Bit-identical to the serial map (f32 companion of clamp_tensor_contiguous_f64).
     let clamp_one = |value: &f32| -> f32 {
-        if value.is_nan() {
+        if value.is_nan() || min_val.is_nan() || max_val.is_nan() {
             f32::NAN
         } else {
-            let lo = if !min_val.is_nan() && *value < min_val {
-                min_val
-            } else {
-                *value
-            };
-            if !max_val.is_nan() && lo > max_val {
-                max_val
-            } else {
-                lo
-            }
+            let lo = if *value < min_val { min_val } else { *value };
+            if lo > max_val { max_val } else { lo }
         }
     };
     // Bandwidth-bound per-element clamp (NaN-check + 2 bound compares, no reduce): gate at the
@@ -70692,6 +70673,25 @@ mod tests {
         let out = clamp_tensor_contiguous_f64(&input, &meta, 0.0, 5.0)
             .expect("contiguous clamp should succeed");
         assert_eq!(out, vec![0.0, 0.0, 3.0, 5.0, 5.0]);
+    }
+
+    #[test]
+    fn clamp_tensor_nan_scalar_bounds_propagate() {
+        for (min, max) in [
+            (f64::NAN, f64::INFINITY),
+            (f64::NEG_INFINITY, f64::NAN),
+            (f64::NAN, f64::NAN),
+        ] {
+            let values = [f64::NEG_INFINITY, -1.0, -0.0, 1.0, f64::INFINITY, f64::NAN];
+            let meta = TensorMeta::from_shape(vec![2, 3], DType::F64, Device::Cpu);
+            let result = clamp_tensor_contiguous_f64(&values, &meta, min, max).unwrap();
+            assert!(result.iter().all(|value| value.is_nan()));
+            let values: Vec<f32> = values.iter().map(|&value| value as f32).collect();
+            let meta = TensorMeta::from_shape(vec![2, 3], DType::F32, Device::Cpu);
+            let result =
+                super::clamp_tensor_contiguous_f32(&values, &meta, min as f32, max as f32).unwrap();
+            assert!(result.iter().all(|value| value.is_nan()));
+        }
     }
 
     #[test]

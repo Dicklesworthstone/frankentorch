@@ -7934,6 +7934,18 @@ impl TensorTape {
         max_val: f64,
         mode: ExecutionMode,
     ) -> Result<(TensorNodeId, TensorClampOperationEvent), AutogradError> {
+        // Scalar bounds are converted to the input dtype before comparison.
+        // Keep those same values for backward, which otherwise compares a
+        // widened input with an unrounded bound and loses boundary gradients.
+        let dtype = self.node(input)?.tensor.meta().dtype();
+        let round_bound = |value: f64| match dtype {
+            DType::F32 => f64::from(value as f32),
+            DType::F16 => f64::from(Float16::from_f32(value as f32).to_f32()),
+            DType::BF16 => f64::from(BFloat16::from_f32(value as f32).to_f32()),
+            _ => value,
+        };
+        let min_val = round_bound(min_val);
+        let max_val = round_bound(max_val);
         let (requires_grad, output_shape, output_device, outcome) = {
             let input_node = self.node(input)?;
             let requires_grad = input_node.requires_grad && self.grad_enabled;
@@ -8998,14 +9010,24 @@ impl TensorTape {
             let input_node = self.node(input)?;
             let requires_grad = input_node.requires_grad && self.grad_enabled;
             let meta = input_node.tensor.meta().clone();
+            // Compact only the dispatch storage, retaining the original input
+            // node for the adjoint. A differentiable contiguous View here would
+            // move sparse row support off the actual embedding parameter.
+            let compact;
+            let tensor = if meta.is_contiguous() {
+                &input_node.tensor
+            } else {
+                compact = input_node.tensor.to_contiguous()?;
+                &compact
+            };
             // The contiguous accessors already slice away storage_offset.
             // Kernels must see that compact buffer at offset zero, including
             // when a packed input or initial hidden state is a narrow view.
-            let selection_meta = meta.clone().with_storage_offset(0);
+            let selection_meta = tensor.meta().clone().with_storage_offset(0);
             let storage = match meta.dtype() {
                 DType::F64 => {
                     let values = index_select_tensor_contiguous_f64(
-                        &input_node.tensor.contiguous_values_as_f64()?,
+                        &tensor.contiguous_values_as_f64()?,
                         &selection_meta,
                         dim,
                         indices,
@@ -9015,7 +9037,7 @@ impl TensorTape {
                 }
                 DType::F32 => {
                     let values = index_select_tensor_contiguous_f32(
-                        input_node.tensor.contiguous_values_f32()?,
+                        tensor.contiguous_values_f32()?,
                         &selection_meta,
                         dim,
                         indices,
@@ -9030,7 +9052,7 @@ impl TensorTape {
                     // back to the input's half dtype. The half -> f64 -> half
                     // round-trip is lossless because every gathered value
                     // originated as that half dtype. frankentorch-u78p.
-                    let f64_vals = input_node.tensor.contiguous_values_as_f64()?;
+                    let f64_vals = tensor.contiguous_values_as_f64()?;
                     let f64_meta = ft_core::TensorMeta::from_shape(
                         meta.shape().to_vec(),
                         DType::F64,
@@ -18408,8 +18430,11 @@ impl TensorTape {
                             }
                         })
                         .collect();
-                    let mask_node = self.leaf(mask, shape, false)?;
-                    let grad_in = self.cg_mul(incoming_id, mask_node)?;
+                    let mask_node = self.leaf(mask, shape.clone(), false)?;
+                    let zero = self.leaf(vec![0.0; input_values.len()], shape, false)?;
+                    // A masked NaN/Inf upstream must be selected away, not
+                    // multiplied by zero (which would still produce NaN).
+                    let grad_in = self.cg_where(mask_node, incoming_id, zero)?;
                     self.cg_accumulate(input, &mut grad_nodes, grad_in)?;
                     Self::complete_dependency(&mut pending, input, &mut queue)?;
                     steps.push(TensorBackwardStep {
@@ -28834,6 +28859,64 @@ mod tests {
     // ── cat/stack tensor tests ──────────────────────────
 
     #[test]
+    fn sparse_index_select_strided_offset_input_keeps_original_gradient_rows() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F64, DType::F32] {
+                let mut tape = TensorTape::new();
+                // Logical rows are [1,10], [2,20], [3,30], [4,40]. The
+                // sentinel and transposed storage must not enter the gather.
+                let meta = TensorMeta::from_shape_and_strides(
+                    vec![4, 2],
+                    vec![1, 4],
+                    1,
+                    dtype,
+                    Device::Cpu,
+                )
+                .unwrap();
+                let storage = TensorTape::reduction_values_storage(
+                    dtype,
+                    vec![99.0, 1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0],
+                );
+                let weight = tape.leaf_tensor(
+                    DenseTensor::from_typed_storage(meta, storage).unwrap(),
+                    true,
+                );
+                let selected = tape
+                    .index_select_sparse(weight, 0, &[3.0, 1.0, 3.0])
+                    .unwrap();
+                assert_eq!(tape.dtype(selected).unwrap(), dtype);
+                assert_eq!(tape.tensor_meta(selected).unwrap().shape(), &[3, 2]);
+                assert_eq!(
+                    tape.values_lossy_f64(selected).unwrap(),
+                    [4.0, 40.0, 2.0, 20.0, 4.0, 40.0]
+                );
+                let seed = tape
+                    .leaf(vec![0.5, -2.0, 3.0, 4.0, -1.0, 0.25], vec![3, 2], false)
+                    .unwrap();
+                let (weighted, _) = tape.mul(selected, seed, mode).unwrap();
+                let (loss, _) = tape.sum(weighted, mode).unwrap();
+                let report = tape
+                    .backward_with_options(loss, BackwardOptions::for_mode(mode))
+                    .unwrap();
+                let sparse = report
+                    .sparse_gradient(weight)
+                    .expect("original strided leaf keeps sparse support");
+                assert_eq!(sparse.dense_shape(), &[4, 2]);
+                assert_eq!(sparse.indices().storage(), &[1, 3]);
+                assert_eq!(
+                    sparse.values().contiguous_values_as_f64().unwrap(),
+                    [3.0, 4.0, -0.5, -1.75]
+                );
+                let expected = [0.0, 0.0, 3.0, 4.0, 0.0, 0.0, -0.5, -1.75];
+                assert_eq!(report.gradient(weight).unwrap(), expected);
+                let dense = sparse.to_dense().unwrap();
+                assert_eq!(dense.meta().shape(), &[4, 2]);
+                assert_eq!(dense.contiguous_values_as_f64().unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
     fn sparse_index_select_preserves_selected_zero_and_cancelled_rows() {
         for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
             for dtype in [DType::F64, DType::F32] {
@@ -35129,6 +35212,280 @@ mod tests {
         let grad = report.gradient(x).expect("gradient");
         // NaN -> 0, 2.0 in-range -> 1, 5.0 above max -> 0, 1.0 at min -> 1.
         assert_eq!(grad, &[0.0, 1.0, 0.0, 1.0], "got {grad:?}");
+    }
+
+    #[test]
+    fn clamp_rounds_bounds_for_typed_first_and_second_derivatives() {
+        // Bounds straddle exactly representable inputs in F64, but round to
+        // those inputs in the smaller dtypes. The expected boundary slopes
+        // retain this crate's inclusive scalar-clamp subgradient contract.
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for (dtype, delta) in [
+                (DType::F64, 1e-8),
+                (DType::F32, 1e-8),
+                (DType::F16, 1e-4),
+                (DType::BF16, 1e-3),
+            ] {
+                for create_graph in [false, true] {
+                    let mut tape = TensorTape::new();
+                    let tensor = DenseTensor::from_contiguous_values(
+                        vec![0.5, 1.0, 1.5, 2.0, 3.0],
+                        vec![5],
+                        Device::Cpu,
+                    )
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap();
+                    let x = tape.leaf_tensor(tensor, true);
+                    let (clamped, _) = tape
+                        .tensor_clamp(x, 1.0 + delta, 2.0 - delta, mode)
+                        .unwrap();
+                    assert_eq!(tape.dtype(clamped).unwrap(), dtype);
+                    let expected_values = if dtype == DType::F64 {
+                        [1.0 + delta, 1.0 + delta, 1.5, 2.0 - delta, 2.0 - delta]
+                    } else {
+                        [1.0, 1.0, 1.5, 2.0, 2.0]
+                    };
+                    assert_eq!(tape.values_lossy_f64(clamped).unwrap(), expected_values);
+                    let weights = tape
+                        .leaf(vec![1.0, 2.0, -3.0, 4.0, -5.0], vec![5], false)
+                        .unwrap();
+                    let (square, _) = tape.mul(clamped, clamped, mode).unwrap();
+                    let (weighted, _) = tape.mul(square, weights, mode).unwrap();
+                    let (loss, _) = tape.sum(weighted, mode).unwrap();
+                    let first = tape
+                        .grad_with_options(
+                            loss,
+                            BackwardOptions::for_mode(mode)
+                                .with_retain_graph(true)
+                                .with_create_graph(create_graph),
+                        )
+                        .unwrap();
+                    let expected_first = if dtype == DType::F64 {
+                        [0.0, 0.0, -9.0, 0.0, 0.0]
+                    } else {
+                        [0.0, 4.0, -9.0, 16.0, 0.0]
+                    };
+                    assert_eq!(
+                        first.gradient(x).unwrap(),
+                        expected_first,
+                        "{dtype:?}, {mode:?}"
+                    );
+                    if create_graph {
+                        let direction = tape
+                            .leaf(vec![2.0, -1.0, 0.5, -3.0, 4.0], vec![5], false)
+                            .unwrap();
+                        let (projected, _) = tape
+                            .mul(first.gradient_node(x).unwrap(), direction, mode)
+                            .unwrap();
+                        let (objective, _) = tape.sum(projected, mode).unwrap();
+                        let second = tape
+                            .grad_with_options(objective, BackwardOptions::for_mode(mode))
+                            .unwrap();
+                        let expected_second = if dtype == DType::F64 {
+                            [0.0, 0.0, -3.0, 0.0, 0.0]
+                        } else {
+                            [0.0, -4.0, -3.0, -24.0, 0.0]
+                        };
+                        assert_eq!(
+                            second.gradient(x).unwrap(),
+                            expected_second,
+                            "{dtype:?}, {mode:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clamp_rounded_norm_threshold_preserves_normalization_hessian() {
+        // L=(2*x[0]-x[1])/max(norm(x),eps). At [1,0], a bound rounded
+        // to one gives gradient [0,-1] and Hessian [[0,1],[1,-2]].
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for (dtype, delta) in [
+                (DType::F64, 1e-8),
+                (DType::F32, 1e-8),
+                (DType::F16, 1e-4),
+                (DType::BF16, 1e-3),
+            ] {
+                let mut tape = TensorTape::new();
+                let tensor =
+                    DenseTensor::from_contiguous_values(vec![1.0, 0.0], vec![2], Device::Cpu)
+                        .unwrap()
+                        .to_dtype(dtype)
+                        .unwrap();
+                let x = tape.leaf_tensor(tensor, true);
+                let (norm, _) = tape.norm_dim(x, 2.0, 0, mode).unwrap();
+                let (denominator, _) = tape
+                    .tensor_clamp(norm, 1.0 + delta, f64::INFINITY, mode)
+                    .unwrap();
+                let (normalized, _) = tape.div(x, denominator, mode).unwrap();
+                let weights = tape.leaf(vec![2.0, -1.0], vec![2], false).unwrap();
+                let (weighted, _) = tape.mul(normalized, weights, mode).unwrap();
+                let (loss, _) = tape.sum(weighted, mode).unwrap();
+                for create_graph in [false, true] {
+                    let first = tape
+                        .grad_with_options(
+                            loss,
+                            BackwardOptions::for_mode(mode)
+                                .with_retain_graph(true)
+                                .with_create_graph(create_graph),
+                        )
+                        .unwrap();
+                    let expected_first = if dtype == DType::F64 {
+                        [2.0 / (1.0 + delta), -1.0 / (1.0 + delta)]
+                    } else {
+                        [0.0, -1.0]
+                    };
+                    for (&actual, expected) in first.gradient(x).unwrap().iter().zip(expected_first)
+                    {
+                        assert!(
+                            (actual - expected).abs() < 1e-12,
+                            "{dtype:?}: {actual} != {expected}"
+                        );
+                    }
+                    if create_graph {
+                        let direction = tape.leaf(vec![0.5, -2.0], vec![2], false).unwrap();
+                        let (projected, _) = tape
+                            .mul(first.gradient_node(x).unwrap(), direction, mode)
+                            .unwrap();
+                        let (objective, _) = tape.sum(projected, mode).unwrap();
+                        let second = tape
+                            .grad_with_options(objective, BackwardOptions::for_mode(mode))
+                            .unwrap();
+                        let expected = if dtype == DType::F64 {
+                            [0.0, 0.0]
+                        } else {
+                            [-2.0, 4.5]
+                        };
+                        for (&actual, expected) in second.gradient(x).unwrap().iter().zip(expected)
+                        {
+                            assert!(
+                                (actual - expected).abs() < 1e-12,
+                                "{dtype:?}: {actual} != {expected}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clamp_nonfinite_upstreams_are_selected_in_graph_backward() {
+        // Explicit masks cover NaN bounds/input, reversed bounds and infinite
+        // endpoints. Masking must select zero even when the upstream is NaN/Inf.
+        let values = [
+            f64::NAN,
+            -2.0,
+            -1.0,
+            0.0,
+            1.0,
+            2.0,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+        ];
+        let seeds = [
+            f64::NAN,
+            f64::INFINITY,
+            2.0,
+            -3.0,
+            4.0,
+            f64::NEG_INFINITY,
+            5.0,
+            6.0,
+        ];
+        let cases = [
+            (
+                -1.0,
+                1.0,
+                [false, false, true, true, true, false, false, false],
+            ),
+            (f64::NAN, 1.0, [false; 8]),
+            (-1.0, f64::NAN, [false; 8]),
+            (1.0, -1.0, [false; 8]),
+            (
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                [false, true, true, true, true, true, true, true],
+            ),
+            (
+                f64::INFINITY,
+                f64::INFINITY,
+                [false, false, false, false, false, false, false, true],
+            ),
+            (
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+                [false, false, false, false, false, false, true, false],
+            ),
+        ];
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F64, DType::F32, DType::F16, DType::BF16] {
+                for (min, max, active) in cases {
+                    for create_graph in [false, true] {
+                        let mut tape = TensorTape::new();
+                        let tensor = DenseTensor::from_contiguous_values(
+                            values.to_vec(),
+                            vec![8],
+                            Device::Cpu,
+                        )
+                        .unwrap()
+                        .to_dtype(dtype)
+                        .unwrap();
+                        let x = tape.leaf_tensor(tensor, true);
+                        let upstream = tape.leaf(seeds.to_vec(), vec![8], true).unwrap();
+                        let (clamped, _) = tape.tensor_clamp(x, min, max, mode).unwrap();
+                        assert_eq!(tape.dtype(clamped).unwrap(), dtype);
+                        if min.is_nan() || max.is_nan() {
+                            assert!(
+                                tape.values_lossy_f64(clamped)
+                                    .unwrap()
+                                    .iter()
+                                    .all(|v| v.is_nan())
+                            );
+                        }
+                        let (weighted, _) = tape.mul(clamped, upstream, mode).unwrap();
+                        let (loss, _) = tape.sum(weighted, mode).unwrap();
+                        let first = tape
+                            .grad_with_options(
+                                loss,
+                                BackwardOptions::for_mode(mode)
+                                    .with_retain_graph(true)
+                                    .with_create_graph(create_graph),
+                            )
+                            .unwrap();
+                        let expected: Vec<f64> = active
+                            .iter()
+                            .zip(seeds)
+                            .map(|(&active, seed)| if active { seed } else { 0.0 })
+                            .collect();
+                        assert_eq!(
+                            first.gradient(x).unwrap(),
+                            expected,
+                            "{dtype:?}, {mode:?}, {min}, {max}"
+                        );
+                        if create_graph {
+                            let (objective, _) =
+                                tape.sum(first.gradient_node(x).unwrap(), mode).unwrap();
+                            let second = tape
+                                .grad_with_options(objective, BackwardOptions::for_mode(mode))
+                                .unwrap();
+                            let expected: Vec<f64> = active
+                                .iter()
+                                .map(|&active| if active { 1.0 } else { 0.0 })
+                                .collect();
+                            assert_eq!(
+                                second.gradient(upstream).unwrap(),
+                                expected,
+                                "{dtype:?}, {mode:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
