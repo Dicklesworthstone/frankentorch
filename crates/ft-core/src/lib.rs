@@ -2062,37 +2062,45 @@ impl DenseTensor {
         }
         let new_meta =
             TensorMeta::from_shape(self.meta.shape().to_vec(), dtype, self.meta.device());
-        let logical_f64 = if self.meta.dtype().is_quantized() {
-            self.dequantized_values_as_f64()?
+        let compact;
+        let source = if self.meta.is_contiguous() {
+            self
         } else {
-            self.contiguous_values_as_f64()?
+            compact = self.to_contiguous()?;
+            &compact
         };
-        let as_f64 = || -> Vec<f64> { logical_f64.clone() };
-        let as_f32 = || -> Vec<f32> {
+        let as_f64 = || {
+            if source.meta.dtype().is_quantized() {
+                source.dequantized_values_as_f64()
+            } else {
+                source.contiguous_values_as_f64()
+            }
+        };
+        let as_f32 = || -> Result<Vec<f32>, DenseTensorError> {
             #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
             {
-                as_f64().into_iter().map(|value| value as f32).collect()
+                Ok(as_f64()?.into_iter().map(|value| value as f32).collect())
             }
         };
         let as_complex128 = || -> Result<Vec<Complex128>, DenseTensorError> {
-            if self.meta.dtype().is_complex() {
-                self.contiguous_complex_values_as_complex128()
+            if source.meta.dtype().is_complex() {
+                source.contiguous_complex_values_as_complex128()
             } else {
-                Ok(as_f64()
+                Ok(as_f64()?
                     .into_iter()
                     .map(|r| Complex128::new(r, 0.0))
                     .collect())
             }
         };
         let new_storage = match dtype {
-            DType::F64 => TensorStorage::F64(Arc::new(as_f64())),
-            DType::F32 => TensorStorage::F32(Arc::new(as_f32())),
+            DType::F64 => TensorStorage::F64(Arc::new(as_f64()?)),
+            DType::F32 => TensorStorage::F32(Arc::new(as_f32()?)),
             DType::F16 => {
-                let vals: Vec<Float16> = as_f32().into_iter().map(Float16::from_f32).collect();
+                let vals: Vec<Float16> = as_f32()?.into_iter().map(Float16::from_f32).collect();
                 TensorStorage::F16(Arc::new(vals))
             }
             DType::BF16 => {
-                let vals: Vec<BFloat16> = as_f32().into_iter().map(BFloat16::from_f32).collect();
+                let vals: Vec<BFloat16> = as_f32()?.into_iter().map(BFloat16::from_f32).collect();
                 TensorStorage::BF16(Arc::new(vals))
             }
             DType::Complex64 => {
@@ -2105,7 +2113,7 @@ impl DenseTensor {
                             .collect()
                     }
                 } else {
-                    as_f32()
+                    as_f32()?
                         .into_iter()
                         .map(|r| Complex64::new(r, 0.0))
                         .collect()
@@ -5548,6 +5556,53 @@ mod tests {
             }
             other => panic!("expected Complex64 storage, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dense_tensor_casts_strided_complex_and_quantized_views_in_logical_order() {
+        let device = Device::Cpu;
+        let meta = TensorMeta::from_shape_and_strides(
+            vec![2, 2],
+            vec![1, 3],
+            1,
+            DType::Complex128,
+            device,
+        )
+        .unwrap();
+        let values = (0..6)
+            .map(|i| Complex128::new(f64::from(i), -f64::from(i)))
+            .collect();
+        let view = DenseTensor::from_storage_complex128(meta, values).unwrap();
+        let complex = view.to_dtype(DType::Complex64).unwrap();
+        assert_eq!(complex.meta().shape(), &[2, 2]);
+        assert_eq!(complex.meta().storage_offset(), 0);
+        assert_eq!(
+            complex.contiguous_values_complex64().unwrap(),
+            &[1.0, 4.0, 2.0, 5.0].map(|x| Complex64::new(x, -x))
+        );
+        let real = view.to_dtype(DType::F16).unwrap();
+        assert_eq!(
+            real.contiguous_values_as_f64().unwrap(),
+            [1.0, 4.0, 2.0, 5.0]
+        );
+
+        let meta = TensorMeta::quantized_per_channel_from_shape_and_strides(
+            vec![2, 2],
+            vec![1, 3],
+            1,
+            DType::QInt8,
+            device,
+            vec![0.5, 2.0],
+            vec![1, 2],
+            1,
+        )
+        .unwrap();
+        let quantized = DenseTensor::from_storage_qint8(meta, vec![99, 3, 5, 99, 6, 8]).unwrap();
+        let cast = quantized.to_dtype(DType::F32).unwrap();
+        assert_eq!(
+            cast.contiguous_values_f32().unwrap(),
+            &[1.0, 8.0, 2.0, 12.0]
+        );
     }
 
     #[test]
