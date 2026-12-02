@@ -9117,14 +9117,29 @@ impl GradScaler {
             return Ok(loss);
         }
         self.validate_config()?;
+        // AMP multiplies by a zero-dimensional floating scale. A half scalar
+        // loss promotes to F32, whereas a dimensioned half loss keeps its
+        // dtype. The default 65536 scale must not be stored in F16 first.
+        let dtype = session.tensor_dtype(loss)?;
+        let loss = if matches!(dtype, ft_core::DType::F16 | ft_core::DType::BF16)
+            && session.tensor_shape(loss)?.is_empty()
+        {
+            session.tensor_to_dtype(loss, ft_core::DType::F32)?
+        } else {
+            loss
+        };
         if self.scale == 1.0 {
             return Ok(loss);
         }
-        let loss_shape = session.tensor_shape(loss)?;
-        // Build a same-shape tensor filled with the scale factor
-        let numel = checked_shape_numel(&loss_shape, "loss scale shape overflow")?;
-        let scale_tensor = session.tensor_variable(vec![self.scale; numel], loss_shape, false)?;
-        session.tensor_mul(loss, scale_tensor)
+        session.tensor_mul_scalar(loss, self.scale)
+    }
+
+    // The tape keeps gradients in f64 even for F32 master parameters.
+    fn gradient_overflow(value: f64, dtype: ft_core::DType) -> bool {
+        match dtype {
+            ft_core::DType::F32 => !(value as f32).is_finite(),
+            _ => !value.is_finite(),
+        }
     }
 
     fn optimizer_state_index(&self, optimizer: &dyn Optimizer) -> Option<usize> {
@@ -9180,13 +9195,14 @@ impl GradScaler {
                     session.tensor_values_len(node)?,
                     gradient.len(),
                 )?;
-                found_overflow |= gradient.iter().any(|value| !value.is_finite());
+                let dtype = session.tensor_dtype(node)?;
                 for value in &mut gradient {
+                    found_overflow |= Self::gradient_overflow(*value, dtype);
                     // Division also handles a valid subnormal scale whose
                     // reciprocal would overflow before touching the gradient.
                     *value /= self.scale;
+                    found_overflow |= Self::gradient_overflow(*value, dtype);
                 }
-                found_overflow |= gradient.iter().any(|value| !value.is_finite());
                 gradients.push((node, gradient));
             }
         }
@@ -9253,7 +9269,10 @@ impl GradScaler {
         for &node in optimizer.parameters() {
             if let Some(gradient) = session.tensor_accumulated_gradient(node)? {
                 has_gradient = true;
-                found_overflow |= gradient.iter().any(|value| !value.is_finite());
+                let dtype = session.tensor_dtype(node)?;
+                found_overflow |= gradient
+                    .iter()
+                    .any(|&value| Self::gradient_overflow(value, dtype));
             }
         }
         if found_overflow {
@@ -21680,6 +21699,83 @@ mod tests {
             "2.0 * 8.0 should be 16.0, got {}",
             val[0]
         );
+    }
+
+    #[test]
+    fn grad_scaler_preserves_amp_loss_dtypes_and_trains_f32_master() {
+        use ft_core::DType;
+
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for dtype in [DType::F16, DType::BF16, DType::F32, DType::F64] {
+                for shape in [vec![], vec![1]] {
+                    let mut session = FrankenTorchSession::new(mode);
+                    let master = session
+                        .tensor_variable_f32(vec![0.25], shape.clone(), true)
+                        .unwrap();
+                    let loss = session.tensor_to_dtype(master, dtype).unwrap();
+                    let expected_dtype =
+                        if shape.is_empty() && matches!(dtype, DType::F16 | DType::BF16) {
+                            DType::F32
+                        } else {
+                            dtype
+                        };
+                    // 65536 is too large to store in F16 but this product is finite.
+                    let scaled = GradScaler::new().scale_loss(&mut session, loss).unwrap();
+                    assert_eq!(session.tensor_dtype(scaled).unwrap(), expected_dtype);
+                    assert_eq!(session.tensor_shape(scaled).unwrap(), shape);
+                    assert_eq!(
+                        session.tensor_values_lossy_f64(scaled).unwrap(),
+                        vec![16384.0]
+                    );
+
+                    let mut scaler = GradScaler::with_config(8.0, 2.0, 0.5, 1);
+                    let scaled = scaler.scale_loss(&mut session, loss).unwrap();
+                    let report = session.tensor_backward(scaled).unwrap();
+                    assert_eq!(report.gradient(master).unwrap(), &[8.0]);
+                    let mut optimizer = SGD::new(vec![master], 0.125);
+                    assert!(scaler.step(&mut session, &mut optimizer, &report).unwrap());
+                    assert_eq!(
+                        session.tensor_values_lossy_f64(master).unwrap(),
+                        vec![0.125]
+                    );
+                    scaler.update();
+                    assert_eq!(scaler.get_scale(), 16.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grad_scaler_detects_wide_tape_overflow_for_f32_master() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            let wide = f64::from(f32::MAX) * 2.0;
+            // Overflow before division, during division, and after explicit unscale.
+            for (scale, grad, after_unscale) in [
+                (8.0, wide, false),
+                (0.25, f64::from(f32::MAX), false),
+                (1.0, wide, true),
+            ] {
+                let mut session = FrankenTorchSession::new(mode);
+                let weight = session
+                    .tensor_variable_f32(vec![1.0], vec![], true)
+                    .unwrap();
+                let report = session.tensor_backward(weight).unwrap();
+                let mut optimizer = Adam::new(vec![weight], 0.125);
+                let before = optimizer.state_dict(&session).unwrap();
+                let mut scaler = GradScaler::with_config(scale, 2.0, 0.5, 1);
+                if after_unscale {
+                    scaler.unscale_(&mut session, &optimizer).unwrap();
+                }
+                session
+                    .tensor_set_accumulated_gradient(weight, vec![grad])
+                    .unwrap();
+                assert!(!scaler.step(&mut session, &mut optimizer, &report).unwrap());
+                assert_eq!(optimizer.state_dict(&session).unwrap(), before);
+                assert_eq!(session.tensor_values_lossy_f64(weight).unwrap(), vec![1.0]);
+                scaler.update();
+                assert_eq!(scaler.get_scale(), scale * 0.5);
+            }
+        }
     }
 
     #[test]
