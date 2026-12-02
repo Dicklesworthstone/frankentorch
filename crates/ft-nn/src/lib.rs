@@ -2,6 +2,9 @@
 // RNN utils, init functions, and module implementations
 use std::collections::BTreeMap;
 
+mod embedding_indices;
+pub use embedding_indices::EmbeddingIndices;
+
 use ft_api::{ClassificationTarget, FrankenTorchSession};
 use ft_autograd::{AutogradError, TensorNodeId};
 use ft_core::{DType, DenseTensor, DenseTensorError, Device};
@@ -3181,7 +3184,7 @@ impl Module for FeatureAlphaDropout {
 /// Embedding lookup table: maps integer indices to dense vectors.
 ///
 /// Weight has shape `[num_embeddings, embedding_dim]`, initialized from N(0,1).
-/// Input should contain integer indices (stored as f64).
+/// Use `forward_indices` for native I32 or I64 tokens, or `forward` for tape indices.
 ///
 /// When `sparse=true`, the backward pass produces sparse gradients (COO format)
 /// containing only the rows that were accessed during the forward pass. This is
@@ -3366,11 +3369,11 @@ impl Embedding {
     fn renorm_accessed_rows(
         &self,
         session: &mut FrankenTorchSession,
-        indices: &[f64],
+        indices: &[usize],
         max_norm: f64,
     ) -> Result<(), AutogradError> {
         let dim = self.embedding_dim;
-        let mut accessed: Vec<usize> = indices.iter().map(|&index| index as usize).collect();
+        let mut accessed = indices.to_vec();
         accessed.sort_unstable();
         accessed.dedup();
 
@@ -3440,29 +3443,20 @@ impl Embedding {
     pub fn is_sparse(&self) -> bool {
         self.sparse
     }
-}
 
-impl Module for Embedding {
-    fn forward(
+    /// Look up arbitrary-shaped I32 or I64 tokens, or legacy F64 tape indices.
+    pub fn forward_indices<'a>(
         &self,
         session: &mut FrankenTorchSession,
-        input: TensorNodeId,
+        input: impl Into<EmbeddingIndices<'a>>,
     ) -> Result<TensorNodeId, AutogradError> {
-        let input_shape = session.tensor_shape(input)?;
-        let total = checked_shape_numel(&input_shape, "Embedding input shape overflow")?;
+        let input = input.into();
+        let (input_shape, indices) = input.read(session, session.tensor_device(self.weight)?)?;
+        let total = indices.len();
         checked_mul(total, self.embedding_dim, "Embedding output size overflow")?;
-        let indices = session.tensor_values(input)?;
-        // Validate before max_norm can mutate the weight or a shape operation
-        // can add a graph node. Generic index_select permits negative indices;
-        // an embedding lookup, like PyTorch, does not.
-        if indices.iter().any(|&index| {
-            !index.is_finite()
-                || index < 0.0
-                || index.fract() != 0.0
-                || index >= self.num_embeddings as f64
-        }) {
+        if indices.iter().any(|&index| index >= self.num_embeddings) {
             return Err(incompatible_error(
-                "Embedding indices must be finite nonnegative integers below num_embeddings",
+                "Embedding index out of range for embedding table",
             ));
         }
 
@@ -3478,16 +3472,16 @@ impl Module for Embedding {
         // nonfinite values; it would also incorrectly include padding in the
         // support of a sparse gradient. Pure gathers preserve all row values.
         let selected = match self.padding_idx {
-            Some(p) if indices.contains(&(p as f64)) => {
-                let non_padding_count = indices.iter().filter(|&&index| index != p as f64).count();
+            Some(p) if indices.contains(&p) => {
+                let non_padding_count = indices.iter().filter(|&&index| index != p).count();
                 let mut non_padding = Vec::with_capacity(non_padding_count);
                 let mut positions = Vec::with_capacity(total);
                 for index in indices {
-                    if index == p as f64 {
+                    if index == p {
                         positions.push(non_padding_count as f64);
                     } else {
                         positions.push(non_padding.len() as f64);
-                        non_padding.push(index);
+                        non_padding.push(index as f64);
                     }
                 }
                 let live_indices =
@@ -3503,7 +3497,14 @@ impl Module for Embedding {
                 session.tensor_index_select(rows, 0, positions)?
             }
             _ => {
-                let flat_indices = session.tensor_reshape(input, vec![total])?;
+                let flat_indices = match input {
+                    EmbeddingIndices::Tensor(node) => session.tensor_reshape(node, vec![total])?,
+                    _ => session.tensor_variable(
+                        indices.into_iter().map(|index| index as f64).collect(),
+                        vec![total],
+                        false,
+                    )?,
+                };
                 self.select_rows(session, flat_indices)?
             }
         };
@@ -3512,6 +3513,16 @@ impl Module for Embedding {
         let mut out_shape = input_shape;
         out_shape.push(self.embedding_dim);
         session.tensor_reshape(selected, out_shape)
+    }
+}
+
+impl Module for Embedding {
+    fn forward(
+        &self,
+        session: &mut FrankenTorchSession,
+        input: TensorNodeId,
+    ) -> Result<TensorNodeId, AutogradError> {
+        self.forward_indices(session, input)
     }
 
     fn parameters(&self) -> Vec<TensorNodeId> {
@@ -3525,8 +3536,8 @@ impl Module for Embedding {
 
 /// Embedding bag module that computes sums/means/maxes of bags of embeddings.
 ///
-/// Unlike `Embedding`, this does not materialize intermediate per-element embeddings.
-/// Input is `(indices, offsets)` where offsets marks the boundaries of each bag.
+/// Use `forward` for fixed-length bags of shape `[batch, tokens]` or
+/// `forward_with_offsets` for flattened, variable-length bags.
 ///
 /// Modes: `"sum"`, `"mean"`, `"max"`.
 pub struct EmbeddingBag {
@@ -3647,40 +3658,62 @@ impl EmbeddingBag {
         self.mode
     }
 
-    /// Forward pass with indices, offsets, and optional per-sample weights.
-    ///
-    /// `indices`: 1D tensor of embedding indices.
-    /// `offsets`: 1D tensor marking the start of each bag.
-    /// `per_sample_weights`: optional 1D tensor of weights (same length as indices).
-    ///
-    /// Returns tensor of shape `[num_bags, embedding_dim]`.
-    pub fn forward_with_offsets(
+    /// Reduce each row of a two-dimensional, fixed-width token batch.
+    /// Per-sample weights (sum mode) must have the same shape as the tokens.
+    pub fn forward_indices<'a>(
         &self,
         session: &mut FrankenTorchSession,
-        indices: TensorNodeId,
-        offsets: TensorNodeId,
+        indices: impl Into<EmbeddingIndices<'a>>,
         per_sample_weights: Option<TensorNodeId>,
     ) -> Result<TensorNodeId, AutogradError> {
-        let indices_shape = session.tensor_shape(indices)?;
-        if indices_shape.len() != 1 {
-            return Err(AutogradError::Dispatch(DispatchError::Key(
-                DispatchKeyError::IncompatibleSet {
-                    reason: "EmbeddingBag: indices must be 1D",
-                },
-            )));
+        let (shape, values) = indices
+            .into()
+            .read(session, session.tensor_device(self.weight)?)?;
+        let &[bags, width] = shape.as_slice() else {
+            return Err(incompatible_error(
+                "EmbeddingBag: input without offsets must be 2D",
+            ));
+        };
+        // PyTorch constructs arange(0, numel, width); a zero step is invalid.
+        if width == 0 {
+            return Err(incompatible_error(
+                "EmbeddingBag: fixed bag width must be positive",
+            ));
         }
-        let offsets_shape = session.tensor_shape(offsets)?;
-        if offsets_shape.len() != 1 {
-            return Err(AutogradError::Dispatch(DispatchError::Key(
-                DispatchKeyError::IncompatibleSet {
-                    reason: "EmbeddingBag: offsets must be 1D",
-                },
-            )));
-        }
-        let indices_vals = session.tensor_values(indices)?;
-        let offsets_vals = session.tensor_values(offsets)?;
+        let offsets = (0..bags).map(|row| row * width).collect();
+        self.reduce_bags(session, values, &shape, offsets, per_sample_weights)
+    }
 
-        let num_bags = offsets_vals.len();
+    /// Reduce variable-length bags given one-dimensional token IDs and starting
+    /// offsets. Both arguments accept native I32, I64, or legacy F64 tape indices.
+    pub fn forward_with_offsets<'a, 'b>(
+        &self,
+        session: &mut FrankenTorchSession,
+        indices: impl Into<EmbeddingIndices<'a>>,
+        offsets: impl Into<EmbeddingIndices<'b>>,
+        per_sample_weights: Option<TensorNodeId>,
+    ) -> Result<TensorNodeId, AutogradError> {
+        let device = session.tensor_device(self.weight)?;
+        let (shape, values) = indices.into().read(session, device)?;
+        if shape.len() != 1 {
+            return Err(incompatible_error("EmbeddingBag: indices must be 1D"));
+        }
+        let (offsets_shape, offsets) = offsets.into().read(session, device)?;
+        if offsets_shape.len() != 1 {
+            return Err(incompatible_error("EmbeddingBag: offsets must be 1D"));
+        }
+        self.reduce_bags(session, values, &shape, offsets, per_sample_weights)
+    }
+
+    fn reduce_bags(
+        &self,
+        session: &mut FrankenTorchSession,
+        indices_vals: Vec<usize>,
+        indices_shape: &[usize],
+        offsets: Vec<usize>,
+        per_sample_weights: Option<TensorNodeId>,
+    ) -> Result<TensorNodeId, AutogradError> {
+        let num_bags = offsets.len();
         let dim = self.embedding_dim;
         let n_indices = indices_vals.len();
         let num_emb = self.num_embeddings;
@@ -3712,20 +3745,15 @@ impl EmbeddingBag {
 
         if let Some(w) = per_sample_weights {
             let psw_shape = session.tensor_shape(w)?;
-            if psw_shape.len() != 1 {
-                return Err(AutogradError::Dispatch(DispatchError::Key(
-                    DispatchKeyError::IncompatibleSet {
-                        reason: "EmbeddingBag: per_sample_weights must be 1D",
-                    },
-                )));
+            if indices_shape.len() == 1 && psw_shape.len() != 1 {
+                return Err(incompatible_error(
+                    "EmbeddingBag: per_sample_weights must be 1D",
+                ));
             }
-            let psw_numel = checked_shape_numel(&psw_shape, "EmbeddingBag: psw shape overflow")?;
-            if psw_numel != n_indices {
-                return Err(AutogradError::Dispatch(DispatchError::Key(
-                    DispatchKeyError::IncompatibleSet {
-                        reason: "EmbeddingBag: per_sample_weights length must match indices length",
-                    },
-                )));
+            if psw_shape != indices_shape {
+                return Err(incompatible_error(
+                    "EmbeddingBag: per_sample_weights shape must match indices",
+                ));
             }
             if session.tensor_dtype(w)? != dtype || session.tensor_device(w)? != device {
                 return Err(incompatible_error(
@@ -3734,85 +3762,25 @@ impl EmbeddingBag {
             }
         }
 
-        // Pre-compute (start, end) per bag and validate offsets.
-        let mut bag_ranges = Vec::with_capacity(num_bags);
-        for bag in 0..num_bags {
-            let start_f = offsets_vals[bag];
-            if !start_f.is_finite() || start_f < 0.0 || start_f != start_f.trunc() {
-                return Err(AutogradError::Dispatch(DispatchError::Key(
-                    DispatchKeyError::IncompatibleSet {
-                        reason: "EmbeddingBag: offset value must be a non-negative integer",
-                    },
-                )));
-            }
-            let start = start_f as usize;
-            if start > n_indices {
-                return Err(AutogradError::Dispatch(DispatchError::Key(
-                    DispatchKeyError::IncompatibleSet {
-                        reason: "EmbeddingBag: offset value out of range for indices",
-                    },
-                )));
-            }
-            if bag == 0 && start != 0 {
-                return Err(AutogradError::Dispatch(DispatchError::Key(
-                    DispatchKeyError::IncompatibleSet {
-                        reason: "EmbeddingBag: first offset must be zero",
-                    },
-                )));
-            }
-            let end = if bag + 1 < num_bags {
-                let end_f = offsets_vals[bag + 1];
-                if !end_f.is_finite() || end_f < 0.0 || end_f != end_f.trunc() {
-                    return Err(AutogradError::Dispatch(DispatchError::Key(
-                        DispatchKeyError::IncompatibleSet {
-                            reason: "EmbeddingBag: offset value must be a non-negative integer",
-                        },
-                    )));
-                }
-                let end = end_f as usize;
-                if end > n_indices {
-                    return Err(AutogradError::Dispatch(DispatchError::Key(
-                        DispatchKeyError::IncompatibleSet {
-                            reason: "EmbeddingBag: offset value out of range for indices",
-                        },
-                    )));
-                }
-                if end < start {
-                    return Err(AutogradError::Dispatch(DispatchError::Key(
-                        DispatchKeyError::IncompatibleSet {
-                            reason: "EmbeddingBag: offsets must be non-decreasing",
-                        },
-                    )));
-                }
-                end
-            } else {
-                n_indices
-            };
-            bag_ranges.push((start, end));
+        if offsets.iter().any(|&offset| offset > n_indices) {
+            return Err(incompatible_error(
+                "EmbeddingBag: offset value out of range for indices",
+            ));
         }
-
-        // Validate every index points into the embedding table (no
-        // out-of-range — even silently — because index_select would
-        // catch it later but we want the same error message).
-        for &iv in &indices_vals {
-            if !iv.is_finite() || iv < 0.0 || iv != iv.trunc() {
-                return Err(AutogradError::Dispatch(DispatchError::Key(
-                    DispatchKeyError::IncompatibleSet {
-                        reason: "EmbeddingBag: index value must be a non-negative integer",
-                    },
-                )));
-            }
-            let idx = iv as usize;
-            if Some(idx) == self.padding_idx {
-                continue;
-            }
-            if idx >= num_emb {
-                return Err(AutogradError::Dispatch(DispatchError::Key(
-                    DispatchKeyError::IncompatibleSet {
-                        reason: "EmbeddingBag: index out of range for embedding table",
-                    },
-                )));
-            }
+        if offsets.first().is_some_and(|&first| first != 0) {
+            return Err(incompatible_error(
+                "EmbeddingBag: first offset must be zero",
+            ));
+        }
+        if !offsets.is_sorted() {
+            return Err(incompatible_error(
+                "EmbeddingBag: offsets must be non-decreasing",
+            ));
+        }
+        if indices_vals.iter().any(|&index| index >= num_emb) {
+            return Err(incompatible_error(
+                "EmbeddingBag: index out of range for embedding table",
+            ));
         }
 
         // Exclude padding from the lookup and from per-sample weighting. A
@@ -3824,11 +3792,12 @@ impl EmbeddingBag {
         let mut live_positions = Vec::with_capacity(n_indices);
         let mut live_bags = Vec::with_capacity(n_indices);
         let mut live_ranges = Vec::with_capacity(num_bags);
-        for (bag, &(start, end)) in bag_ranges.iter().enumerate() {
+        for (bag, &start) in offsets.iter().enumerate() {
+            let end = offsets.get(bag + 1).copied().unwrap_or(n_indices);
             let live_start = live_indices.len();
             for (position, &index) in indices_vals.iter().enumerate().take(end).skip(start) {
-                if Some(index as usize) != self.padding_idx {
-                    live_indices.push(index);
+                if Some(index) != self.padding_idx {
+                    live_indices.push(index as f64);
                     live_positions.push(position as f64);
                     live_bags.push(bag as f64);
                 }
@@ -3842,7 +3811,12 @@ impl EmbeddingBag {
 
         let weighted_rows = if let Some(psw) = per_sample_weights {
             let positions = session.tensor_variable(live_positions, vec![live_count], false)?;
-            let selected = session.tensor_index_select(psw, 0, positions)?;
+            let flat = if indices_shape.len() == 1 {
+                psw
+            } else {
+                session.tensor_reshape(psw, vec![n_indices])?
+            };
+            let selected = session.tensor_index_select(flat, 0, positions)?;
             let selected = session.tensor_unsqueeze(selected, 1)?;
             let selected = session.tensor_expand(selected, vec![live_count, dim])?;
             session.tensor_mul(emb_rows, selected)?
@@ -3926,14 +3900,10 @@ impl EmbeddingBag {
 impl Module for EmbeddingBag {
     fn forward(
         &self,
-        _session: &mut FrankenTorchSession,
-        _input: TensorNodeId,
+        session: &mut FrankenTorchSession,
+        input: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
-        Err(AutogradError::Dispatch(DispatchError::Key(
-            DispatchKeyError::IncompatibleSet {
-                reason: "EmbeddingBag requires forward_with_offsets, not forward",
-            },
-        )))
+        self.forward_indices(session, input, None)
     }
 
     fn parameters(&self) -> Vec<TensorNodeId> {
