@@ -8205,11 +8205,6 @@ impl Module for GroupNorm {
     }
 }
 
-/// Instance normalization for 1D inputs (Ulyanov et al., 2016).
-///
-/// Normalizes each channel of each sample independently, equivalent to
-/// `GroupNorm` with `num_groups = num_channels`.
-///
 /// Root Mean Square Layer Normalization.
 ///
 /// Equivalent to `torch.nn.RMSNorm(normalized_shape, eps=1e-5)`.
@@ -8217,6 +8212,8 @@ impl Module for GroupNorm {
 /// normalizes by the root mean square: `x * rsqrt(mean(x^2) + eps) * weight`.
 ///
 /// Standard in modern LLM architectures: LLaMA, Mistral, Qwen, DeepSeek.
+/// Half-precision activations use F32 weights and statistics, and return
+/// to the activation dtype after the affine transform.
 pub struct RMSNorm {
     normalized_shape: Vec<usize>,
     eps: f64,
@@ -8311,15 +8308,15 @@ impl Module for RMSNorm {
             )));
         }
 
-        let dtype = session.tensor_dtype(input)?;
-        validate_parameter_dtype(dtype)?;
-        if session.tensor_shape(self.weight)? != self.normalized_shape
-            || session.tensor_dtype(self.weight)? != dtype
-            || session.tensor_device(self.weight)? != session.tensor_device(input)?
-        {
-            return Err(incompatible_error(
-                "RMSNorm weight must match normalized_shape and the input dtype and device",
-            ));
+        let compute_dtype =
+            norm_computation_dtype(session, input, &self.normalized_shape, [self.weight])?;
+        if compute_dtype != session.tensor_dtype(input)? {
+            return session.functional_rms_norm(
+                input,
+                self.normalized_shape.clone(),
+                Some(self.weight),
+                self.eps,
+            );
         }
 
         let batch_dims = if ndim == norm_ndim {

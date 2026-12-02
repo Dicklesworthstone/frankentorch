@@ -40489,6 +40489,57 @@ impl FrankenTorchSession {
             )?
         };
 
+        let input_dtype = self.tensor_dtype(input)?;
+        if matches!(input_dtype, DType::F16 | DType::BF16) {
+            if let Some(w) = weight {
+                if self.tensor_device(w)? != self.tensor_device(input)? {
+                    return Err(Self::incompatible_tensor_args(
+                        "rms_norm: weight and input must use the same device",
+                    ));
+                }
+                if !matches!(
+                    self.tensor_dtype(w)?,
+                    DType::F16 | DType::BF16 | DType::F32 | DType::F64
+                ) {
+                    return Err(Self::incompatible_tensor_args(
+                        "rms_norm: half activations require floating point weights",
+                    ));
+                }
+            }
+            // Reduce in F32, where squares of ordinary F16 activations do not
+            // overflow. The unweighted kernel also supplies the differentiable
+            // backward. Apply the affine weight at promoted precision before
+            // rounding the final result once to the activation dtype.
+            let promoted = self.tensor_to_dtype(input, DType::F32)?;
+            let normalized = self.functional_rms_norm(promoted, normalized_shape, None, eps)?;
+            let output = if let Some(w) = weight {
+                let arithmetic = if self.tensor_dtype(w)? == DType::F64 {
+                    DType::F64
+                } else {
+                    DType::F32
+                };
+                let normalized = self.tensor_to_dtype(normalized, arithmetic)?;
+                let w = self.tensor_to_dtype(w, arithmetic)?;
+                let w = self.tensor_contiguous(w)?;
+                self.tensor_mul(normalized, w)?
+            } else {
+                normalized
+            };
+            let output = self.tensor_to_dtype(output, input_dtype)?;
+            // Broadcasting can materialize the affine weight. Its original
+            // value is needed by the input derivative when multiplication
+            // used it at its native precision.
+            if let Some(w) = weight
+                && self.is_grad_enabled()
+                && batch_numel != 0
+                && self.tensor_requires_grad(input)?
+                && matches!(self.tensor_dtype(w)?, DType::F32 | DType::F64)
+            {
+                self.tensor_save_input_versions(output, &[w])?;
+            }
+            return Ok(output);
+        }
+
         // Fused fast paths (f64): one streaming kernel instead of the op-graph
         // square/mean/expand/full/sqrt/div intermediates. No-grad returns a leaf;
         // grad routes a custom autograd op (rms_norm_backward_f64). Non-f64 falls
