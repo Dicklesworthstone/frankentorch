@@ -4379,6 +4379,10 @@ pub struct TensorTape {
     custom_function_input_versions: BTreeMap<usize, Vec<(TensorNodeId, u64)>>,
     /// Versions of values needed by native derivatives, keyed by output node.
     native_input_versions: BTreeMap<usize, Vec<(TensorNodeId, u64)>>,
+    /// Original operands hidden by a composed operation's materialized copies.
+    /// Unlike a native derivative's saves, these explicit guards must follow
+    /// the operation's differentiable gradient contributions across orders.
+    composed_input_versions: BTreeMap<usize, Vec<(TensorNodeId, u64)>>,
     /// Source and materialized-result versions when a transpose was created.
     /// These authorize reading the source directly in the MatMul backward
     /// shortcut; a mismatch uses the saved transposed operand instead.
@@ -4393,6 +4397,13 @@ pub struct TensorTape {
 struct TensorGradientSlot {
     values: Vec<f64>,
     expected_len: usize,
+}
+
+struct TensorGradientNodes {
+    nodes: Vec<Option<TensorNodeId>>,
+    /// The composed operation currently building its input adjoints. Keeping
+    /// this context local to the backward pass also supports nested backwards.
+    saved_input_versions: Vec<(TensorNodeId, u64)>,
 }
 
 impl TensorGradientSlot {
@@ -4440,6 +4451,7 @@ impl Default for TensorTape {
             custom_functions: BTreeMap::new(),
             custom_function_input_versions: BTreeMap::new(),
             native_input_versions: BTreeMap::new(),
+            composed_input_versions: BTreeMap::new(),
             transpose_input_versions: BTreeMap::new(),
             next_custom_function_id: 0,
             retains_grad: BTreeSet::new(),
@@ -4535,6 +4547,7 @@ impl TensorTape {
         self.custom_function_input_versions
             .retain(|id, _| live_functions.contains(id));
         self.native_input_versions.retain(|&id, _| id < boundary);
+        self.composed_input_versions.retain(|&id, _| id < boundary);
         self.transpose_input_versions.retain(|&id, _| id < boundary);
         self.persistent_grads.retain(|&id, _| id < boundary);
         self.persistent_sparse_rows.retain(|&id, _| id < boundary);
@@ -4658,6 +4671,7 @@ impl TensorTape {
         self.persistent_grads.remove(&id.0);
         self.persistent_sparse_rows.remove(&id.0);
         self.native_input_versions.remove(&id.0);
+        self.composed_input_versions.remove(&id.0);
         self.transpose_input_versions.remove(&id.0);
         if let Some(consumed) = self.consumed_nodes.get_mut(id.0) {
             *consumed = false;
@@ -9724,7 +9738,9 @@ impl TensorTape {
 
     /// Register original operands whose saved values a composed operation needs
     /// during backward. Call immediately after recording the output. Validate
-    /// every input before extending any existing version guards.
+    /// every input before extending any existing version guards. These explicit
+    /// guards retain their original snapshots on differentiable adjoints, even
+    /// when those adjoints no longer traverse the composed forward output.
     pub fn save_tensor_input_versions(
         &mut self,
         output: TensorNodeId,
@@ -9733,7 +9749,7 @@ impl TensorTape {
         let requires_grad = self.node(output)?.requires_grad;
         let versions = self.borrowed_input_versions(saved_inputs)?;
         if requires_grad && !versions.is_empty() {
-            self.native_input_versions
+            self.composed_input_versions
                 .entry(output.0)
                 .or_default()
                 .extend(versions);
@@ -12597,7 +12613,11 @@ impl TensorTape {
     }
 
     fn assert_native_input_versions(&self, reachable: &[bool]) -> Result<(), AutogradError> {
-        for (&output, versions) in &self.native_input_versions {
+        for (&output, versions) in self
+            .native_input_versions
+            .iter()
+            .chain(&self.composed_input_versions)
+        {
             if reachable.get(output).copied().unwrap_or(false) {
                 Self::assert_borrowed_versions(&self.nodes, Some(versions))?;
             }
@@ -17271,14 +17291,17 @@ impl TensorTape {
         let mut pending = self.compute_dependencies(&reachable)?;
 
         // Gradient node IDs: each entry is a TensorNodeId representing the gradient
-        let mut grad_nodes: Vec<Option<TensorNodeId>> = vec![None; orig_node_count];
+        let mut grad_nodes = TensorGradientNodes {
+            nodes: vec![None; orig_node_count],
+            saved_input_versions: Vec::new(),
+        };
 
         // Initial gradient: ones_like(root) with requires_grad=true
         let root_shape = self.nodes[root.0].tensor.meta().shape().to_vec();
         let root_numel =
             Self::checked_shape_numel(&root_shape, "create_graph root shape overflow")?;
         let root_grad = self.leaf(vec![1.0; root_numel], root_shape, true)?;
-        grad_nodes[root.0] = Some(root_grad);
+        grad_nodes.nodes[root.0] = Some(root_grad);
 
         let mut queue = TensorReadyQueue::with_capacity(orig_node_count.max(1));
         queue.push(root);
@@ -17294,10 +17317,16 @@ impl TensorTape {
             if !self.nodes[node_id.0].requires_grad {
                 continue;
             }
-            let incoming_id = match grad_nodes[node_id.0] {
+            let incoming_id = match grad_nodes.nodes[node_id.0] {
                 Some(id) => self.cg_to_f64(id)?,
                 None => continue,
             };
+
+            grad_nodes.saved_input_versions = self
+                .composed_input_versions
+                .get(&node_id.0)
+                .cloned()
+                .unwrap_or_default();
 
             // Clone the op to avoid borrowing self.nodes during the match
             let op = self.nodes[node_id.0].op.clone();
@@ -19718,7 +19747,7 @@ impl TensorTape {
         let mut gradients: Vec<Option<Arc<Vec<f64>>>> = Vec::with_capacity(num_original);
         for idx in 0..num_original {
             if self.nodes[idx].requires_grad && reachable[idx] {
-                if let Some(gid) = grad_nodes[idx] {
+                if let Some(gid) = grad_nodes.nodes[idx] {
                     let vals = self.nodes[gid.0]
                         .tensor
                         .contiguous_values_as_f64()
@@ -19733,7 +19762,7 @@ impl TensorTape {
         }
 
         let mut gradient_node_results = vec![None; num_original];
-        for (idx, gn) in grad_nodes.into_iter().enumerate() {
+        for (idx, gn) in grad_nodes.nodes.into_iter().enumerate() {
             if idx < num_original && self.nodes[idx].requires_grad && reachable[idx] {
                 gradient_node_results[idx] = gn;
             }
@@ -20319,19 +20348,46 @@ impl TensorTape {
     fn cg_accumulate(
         &mut self,
         target: TensorNodeId,
-        grad_nodes: &mut [Option<TensorNodeId>],
+        grad_nodes: &mut TensorGradientNodes,
         contribution: TensorNodeId,
     ) -> Result<(), AutogradError> {
         let contribution = self.cg_to_f64(contribution)?;
-        match grad_nodes.get(target.0).copied().flatten() {
+        let contribution = if !grad_nodes.saved_input_versions.is_empty()
+            && self.node(target)?.requires_grad
+            && self.node(contribution)?.requires_grad
+        {
+            // An identity edge gives this contribution its own guard. Attaching
+            // to `contribution` itself would poison siblings when an adjoint
+            // returns a shared incoming gradient or a pre-existing input node.
+            // Sharing storage avoids arithmetic that changes signed zeros or
+            // nonfinite values, and the Reshape adjoint keeps further orders live.
+            let node = self.node(contribution)?;
+            let tensor = node.tensor.clone();
+            let original_shape = tensor.meta().shape().to_vec();
+            let guarded = TensorNodeId(self.nodes.len());
+            self.nodes.push(TensorNode {
+                tensor,
+                requires_grad: true,
+                op: TensorNodeOp::Reshape {
+                    input: contribution,
+                    original_shape,
+                },
+            });
+            self.composed_input_versions
+                .insert(guarded.0, grad_nodes.saved_input_versions.clone());
+            guarded
+        } else {
+            contribution
+        };
+        match grad_nodes.nodes.get(target.0).copied().flatten() {
             None => {
-                if target.0 < grad_nodes.len() {
-                    grad_nodes[target.0] = Some(contribution);
+                if target.0 < grad_nodes.nodes.len() {
+                    grad_nodes.nodes[target.0] = Some(contribution);
                 }
             }
             Some(existing) => {
                 let sum = self.cg_add(existing, contribution)?;
-                grad_nodes[target.0] = Some(sum);
+                grad_nodes.nodes[target.0] = Some(sum);
             }
         }
         Ok(())
@@ -25196,8 +25252,10 @@ mod tests {
                 TensorMeta::from_shape_and_strides(vec![3, 2], vec![0, 1], 1, dtype, Device::Cpu)
                     .unwrap();
             let storage = TensorTape::reduction_values_storage(dtype, vec![99., 2., 3.]);
-            let view =
-                tape.leaf_tensor(DenseTensor::from_typed_storage(meta, storage).unwrap(), false);
+            let view = tape.leaf_tensor(
+                DenseTensor::from_typed_storage(meta, storage).unwrap(),
+                false,
+            );
             assert_eq!(tape.values_len(view).unwrap(), 6);
         }
         let scalar = tape.leaf(vec![1.0], vec![], false).unwrap();
@@ -30679,6 +30737,216 @@ mod tests {
                     assert!(tape.tensor_accumulated_gradient(x).unwrap().is_none());
                 }
             }
+        }
+    }
+
+    fn guarded_materialized_cubic(
+        tape: &mut TensorTape,
+        mode: ExecutionMode,
+        f32_leaf: bool,
+    ) -> (TensorNodeId, TensorNodeId) {
+        let input = routing_leaf(tape, &[2.0, 3.0], &[2], f32_leaf);
+        // Reshaping keeps the graph edge but uses copy-on-write storage with
+        // its own version counter, like a normalization's materialized input.
+        let materialized = tape.reshape(input, vec![2]).unwrap();
+        let square = tape.mul(materialized, materialized, mode).unwrap().0;
+        let cube = tape.mul(square, materialized, mode).unwrap().0;
+        tape.save_tensor_input_versions(cube, &[input]).unwrap();
+        (input, cube)
+    }
+
+    #[test]
+    fn composed_saved_versions_survive_mutation_between_derivative_orders() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for f32_leaf in [false, true] {
+                for completed_orders in [1, 2] {
+                    for create_graph in [false, true] {
+                        let mut tape = TensorTape::new();
+                        let (input, mut derivative) =
+                            guarded_materialized_cubic(&mut tape, mode, f32_leaf);
+                        let options = BackwardOptions::for_mode(mode).with_create_graph(true);
+                        for expected in [[12.0, 27.0], [12.0, 18.0]].iter().take(completed_orders) {
+                            let report = tape.grad_with_options(derivative, options).unwrap();
+                            assert_eq!(report.gradient(input).unwrap(), expected);
+                            derivative = report.gradient_node(input).unwrap();
+                        }
+                        if f32_leaf {
+                            tape.update_tensor_values_f32(input, vec![7.0, 11.0])
+                                .unwrap();
+                        } else {
+                            tape.update_tensor_values(input, vec![7.0, 11.0]).unwrap();
+                        }
+                        tape.register_tensor_hook(derivative, |_| {
+                            panic!("composed version guard ran after a backward hook")
+                        })
+                        .unwrap();
+                        let count = tape.node_count();
+                        tape.set_grad_enabled(false);
+                        assert!(matches!(
+                            tape.backward_with_options(
+                                derivative,
+                                BackwardOptions::for_mode(mode).with_create_graph(create_graph),
+                            ),
+                            Err(AutogradError::BorrowedInputVersionMismatch {
+                                node,
+                                recorded: 0,
+                                observed: 1,
+                            }) if node == input
+                        ));
+                        assert_eq!(tape.node_count(), count);
+                        assert!(!tape.is_grad_enabled());
+                        assert!(tape.tensor_accumulated_gradient(input).unwrap().is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn composed_saved_versions_preserve_cubic_first_second_and_third_derivatives() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for f32_leaf in [false, true] {
+                let mut tape = TensorTape::new();
+                let (input, mut derivative) = guarded_materialized_cubic(&mut tape, mode, f32_leaf);
+                let options = BackwardOptions::for_mode(mode).with_create_graph(true);
+                // Analytic derivatives of x^3 at [2, 3], with the implicit
+                // all-ones output cotangent at each differentiation order.
+                for expected in [[12.0, 27.0], [12.0, 18.0], [6.0, 6.0]] {
+                    let report = tape.grad_with_options(derivative, options).unwrap();
+                    assert_eq!(report.gradient(input).unwrap(), &expected);
+                    derivative = report.gradient_node(input).unwrap();
+                }
+                assert!(tape.tensor_accumulated_gradient(input).unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn composed_saved_versions_do_not_contaminate_shared_gradient_siblings() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            let mut tape = TensorTape::new();
+            let x = tape.leaf(vec![2.0], vec![1], true).unwrap();
+            let y = tape.leaf(vec![3.0], vec![1], true).unwrap();
+            let watched = tape.leaf(vec![5.0], vec![1], false).unwrap();
+            let xx = tape.mul(x, x, mode).unwrap().0;
+            let xxx = tape.mul(xx, x, mode).unwrap().0;
+            let yy = tape.mul(y, y, mode).unwrap().0;
+            let yyy = tape.mul(yy, y, mode).unwrap().0;
+            let left = tape.to_f32(xxx).unwrap();
+            let right = tape.to_f32(yyy).unwrap();
+            tape.save_tensor_input_versions(left, &[watched]).unwrap();
+            let root = tape.add(left, right, mode).unwrap().0;
+            let first = tape
+                .grad_with_options(
+                    root,
+                    BackwardOptions::for_mode(mode).with_create_graph(true),
+                )
+                .unwrap();
+            assert_eq!(first.gradient(x).unwrap(), &[12.0]);
+            assert_eq!(first.gradient(y).unwrap(), &[27.0]);
+
+            tape.update_tensor_values(watched, vec![7.0]).unwrap();
+            // Both casts receive the same upstream node. Guarding that shared
+            // node in place would incorrectly invalidate the right derivative.
+            let right_second = tape
+                .grad_with_options(
+                    first.gradient_node(y).unwrap(),
+                    BackwardOptions::for_mode(mode).with_retain_graph(true),
+                )
+                .unwrap();
+            assert_eq!(right_second.gradient(y).unwrap(), &[18.0]);
+            assert!(right_second.gradient(x).is_none());
+            assert!(matches!(
+                tape.grad_with_options(
+                    first.gradient_node(x).unwrap(),
+                    BackwardOptions::for_mode(mode),
+                ),
+                Err(AutogradError::BorrowedInputVersionMismatch { node, .. }) if node == watched
+            ));
+        }
+    }
+
+    #[test]
+    fn native_selection_saves_do_not_become_permanent_composed_guards() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            for f32_leaf in [false, true] {
+                let mut tape = TensorTape::new();
+                let x = routing_leaf(&mut tape, &[1.0, 3.0], &[2], f32_leaf);
+                let y = routing_leaf(&mut tape, &[2.0, 2.0], &[2], f32_leaf);
+                let output = tape.tensor_min(x, y, mode).unwrap().0;
+                let first = tape
+                    .grad_with_options(
+                        output,
+                        BackwardOptions::for_mode(mode).with_create_graph(true),
+                    )
+                    .unwrap();
+                assert_eq!(first.gradient(x).unwrap(), &[1.0, 0.0]);
+                if f32_leaf {
+                    tape.update_tensor_values_f32(x, vec![7.0, 11.0]).unwrap();
+                } else {
+                    tape.update_tensor_values(x, vec![7.0, 11.0]).unwrap();
+                }
+                // Minimum needs the original values to choose its first
+                // derivative. Its derivative graph saves the resulting masks,
+                // so it no longer needs those original operand values.
+                let second = tape
+                    .grad_with_options(
+                        first.gradient_node(x).unwrap(),
+                        BackwardOptions::for_mode(mode),
+                    )
+                    .unwrap();
+                assert!(second.gradient(x).is_none());
+                assert!(second.gradient(y).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn composed_saved_versions_keep_old_snapshots_and_clear_on_detach_or_truncate() {
+        for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+            let mut tape = TensorTape::new();
+            let (input, output) = guarded_materialized_cubic(&mut tape, mode, false);
+            let first = tape
+                .grad_with_options(
+                    output,
+                    BackwardOptions::for_mode(mode).with_create_graph(true),
+                )
+                .unwrap();
+            let derivative = first.gradient_node(input).unwrap();
+            tape.update_tensor_values(input, vec![7.0, 11.0]).unwrap();
+            tape.save_tensor_input_versions(derivative, &[input])
+                .unwrap();
+            assert!(matches!(
+                tape.grad_with_options(derivative, BackwardOptions::for_mode(mode)),
+                Err(AutogradError::BorrowedInputVersionMismatch {
+                    node,
+                    recorded: 0,
+                    observed: 1,
+                }) if node == input
+            ));
+
+            tape.detach_tensor_in_place(derivative).unwrap();
+            tape.set_tensor_requires_grad(derivative, true).unwrap();
+            let fresh = tape
+                .grad_with_options(derivative, BackwardOptions::for_mode(mode))
+                .unwrap();
+            assert_eq!(fresh.gradient(derivative).unwrap(), &[1.0, 1.0]);
+            assert!(fresh.gradient(input).is_none());
+
+            tape.clear_graph();
+            let x = tape.leaf(vec![2.0], vec![1], true).unwrap();
+            let watched = tape.leaf(vec![5.0], vec![1], false).unwrap();
+            let boundary = tape.node_count();
+            let old = tape.neg(x, mode).unwrap().0;
+            tape.save_tensor_input_versions(old, &[watched]).unwrap();
+            tape.truncate_graph_to(boundary);
+            tape.update_tensor_values(watched, vec![7.0]).unwrap();
+            let replacement = tape.neg(x, mode).unwrap().0;
+            assert_eq!(replacement, old);
+            let fresh = tape
+                .grad_with_options(replacement, BackwardOptions::for_mode(mode))
+                .unwrap();
+            assert_eq!(fresh.gradient(x).unwrap(), &[-1.0]);
         }
     }
 

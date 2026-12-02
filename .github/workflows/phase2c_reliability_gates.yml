@@ -171,6 +171,7 @@ jobs:
           -p frankentorch-core -p ft-data -p frankentorch-autograd -p ft-nn -p ft-serialize --lib --
           dataloader_stacks_ dataloader_checkpoint_ transforms_normalize_and_scale_strided_
           custom_collator_ failed_custom_collation_ activation_saved_
+          composed_saved_versions_ native_selection_saves_ saved_tensor_input_versions_
           strided_matmul_preserves_ strided_dot_and_outer_ tensor_values_len_
           dense_view_ tensor_mul_scalar_ mha_distinct_kdim_vdim_ onnx_ safetensors_
 
