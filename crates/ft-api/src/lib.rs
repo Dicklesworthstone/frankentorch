@@ -39141,7 +39141,12 @@ impl FrankenTorchSession {
         input: TensorNodeId,
         output_size: usize,
     ) -> Result<TensorNodeId, AutogradError> {
-        self.require_f64_tensor_storage(input)?;
+        let dtype = self.tensor_dtype(input)?;
+        if !dtype.is_floating_point() {
+            return Err(AutogradError::DenseTensor(
+                ft_core::DenseTensorError::UnsupportedDType(dtype),
+            ));
+        }
         let shape = self.tensor_shape(input)?;
         // torch F.adaptive_avg_pool1d accepts an unbatched [C, L] input — unsqueeze
         // -> pool -> squeeze(0).
@@ -39158,8 +39163,21 @@ impl FrankenTorchSession {
         let (n, c, l_in) = (shape[0], shape[1], shape[2]);
         let l_out = output_size;
         if l_out == 0 {
-            return self.empty(vec![n, c, 0], false);
+            return self.tensor_new_zeros(input, vec![n, c, 0], false);
         }
+        if l_in == 0 {
+            return Err(Self::incompatible_tensor_args(
+                "adaptive_avg_pool1d: input spatial dimensions must be > 0",
+            ));
+        }
+        if matches!(dtype, DType::F16 | DType::BF16) {
+            let promoted = self.tensor_to_dtype(input, DType::F32)?;
+            let output = self.functional_adaptive_avg_pool1d(promoted, output_size)?;
+            return self.tensor_to_dtype(output, dtype);
+        }
+        // Narrow operates on contiguous logical storage; keep an identity
+        // gradient edge back to noncontiguous and offset inputs.
+        let input = self.tensor_contiguous(input)?;
 
         let mut patches = Vec::with_capacity(l_out);
         for ol in 0..l_out {
@@ -39188,7 +39206,12 @@ impl FrankenTorchSession {
         input: TensorNodeId,
         output_size: (usize, usize),
     ) -> Result<TensorNodeId, AutogradError> {
-        self.require_f64_tensor_storage(input)?;
+        let dtype = self.tensor_dtype(input)?;
+        if !dtype.is_floating_point() {
+            return Err(AutogradError::DenseTensor(
+                ft_core::DenseTensorError::UnsupportedDType(dtype),
+            ));
+        }
         let shape = self.tensor_shape(input)?;
         // Unbatched [C, H, W] input (torch parity): unsqueeze -> pool -> squeeze.
         if shape.len() == 3 {
@@ -39204,8 +39227,21 @@ impl FrankenTorchSession {
         let (n, c, h_in, w_in) = (shape[0], shape[1], shape[2], shape[3]);
         let (h_out, w_out) = output_size;
         if h_out == 0 || w_out == 0 {
-            return self.empty(vec![n, c, h_out, w_out], false);
+            return self.tensor_new_zeros(input, vec![n, c, h_out, w_out], false);
         }
+        if h_in == 0 || w_in == 0 {
+            return Err(Self::incompatible_tensor_args(
+                "adaptive_avg_pool2d: input spatial dimensions must be > 0",
+            ));
+        }
+        if matches!(dtype, DType::F16 | DType::BF16) {
+            let promoted = self.tensor_to_dtype(input, DType::F32)?;
+            let output = self.functional_adaptive_avg_pool2d(promoted, output_size)?;
+            return self.tensor_to_dtype(output, dtype);
+        }
+        // Narrow operates on contiguous logical storage; keep an identity
+        // gradient edge back to noncontiguous and offset inputs.
+        let input = self.tensor_contiguous(input)?;
         let patch_count =
             Self::checked_mul(h_out, w_out, "adaptive_avg_pool2d patch count overflow")?;
         let mut patches = Vec::with_capacity(patch_count);
@@ -39249,7 +39285,12 @@ impl FrankenTorchSession {
         input: TensorNodeId,
         output_size: (usize, usize, usize),
     ) -> Result<TensorNodeId, AutogradError> {
-        self.require_f64_tensor_storage(input)?;
+        let dtype = self.tensor_dtype(input)?;
+        if !dtype.is_floating_point() {
+            return Err(AutogradError::DenseTensor(
+                ft_core::DenseTensorError::UnsupportedDType(dtype),
+            ));
+        }
         let shape = self.tensor_shape(input)?;
         // Unbatched [C, D, H, W] input (torch parity): unsqueeze -> pool -> squeeze.
         if shape.len() == 4 {
@@ -39265,8 +39306,21 @@ impl FrankenTorchSession {
         let (n, c, d_in, h_in, w_in) = (shape[0], shape[1], shape[2], shape[3], shape[4]);
         let (d_out, h_out, w_out) = output_size;
         if d_out == 0 || h_out == 0 || w_out == 0 {
-            return self.empty(vec![n, c, d_out, h_out, w_out], false);
+            return self.tensor_new_zeros(input, vec![n, c, d_out, h_out, w_out], false);
         }
+        if d_in == 0 || h_in == 0 || w_in == 0 {
+            return Err(Self::incompatible_tensor_args(
+                "adaptive_avg_pool3d: input spatial dimensions must be > 0",
+            ));
+        }
+        if matches!(dtype, DType::F16 | DType::BF16) {
+            let promoted = self.tensor_to_dtype(input, DType::F32)?;
+            let output = self.functional_adaptive_avg_pool3d(promoted, output_size)?;
+            return self.tensor_to_dtype(output, dtype);
+        }
+        // Narrow operates on contiguous logical storage; keep an identity
+        // gradient edge back to noncontiguous and offset inputs.
+        let input = self.tensor_contiguous(input)?;
         let patch_count = Self::checked_shape_numel(
             &[d_out, h_out, w_out],
             "adaptive_avg_pool3d patch count overflow",
@@ -83764,119 +83818,149 @@ impl FrankenTorchSession {
         mode: &str,
         align_corners: Option<bool>,
     ) -> Result<TensorNodeId, AutogradError> {
-        // Autograd-aware path for `mode="nearest"` (frankentorch-ov0v):
-        // nearest interpolation is just a structured index_select per
-        // spatial axis, so we can flatten the input to [N*C, Hin*Win*...],
-        // compute the source-position index for each output position,
-        // and tensor_index_select. Other modes (linear/bilinear/etc.)
-        // need bespoke backwards via index_select + weighted sums; for
-        // now, fail loud on requires_grad input to surface the silent
-        // severance that the legacy plain-f64 path produced.
-        let requires_grad = self.tensor_requires_grad(input)?;
-
-        // Native f32 fast path. The legacy plain-f64 path below reads
-        // `tensor.storage()` (F64-only), so F32 input previously ERRORED with
-        // `UnsupportedStorageAccess { dtype: F32 }`. torch returns F32 for F32
-        // input; here we sample natively in f32 (half the read+write traffic, no
-        // f32->f64 widening) and return an F32 tensor. Interpolation is a
-        // tolerance op (the parity goldens assert `< 1e-5`); coordinates/weights
-        // are still computed in f64 for robust flooring, only the per-output
-        // accumulation and storage are f32, which matches torch within ~1e-6.
-        // Inference-only — requires_grad keeps the existing f64 autograd helpers.
-        if !requires_grad && self.tensor_dtype(input)? == DType::F32 {
-            return self.interpolate_f32(input, size, scale_factor, mode, align_corners);
-        }
-
-        let meta = self.tensor_tape.tensor(input)?.meta().clone();
+        let meta = self.tensor_tape.tensor_meta(input)?.clone();
         let shape = meta.shape();
-        let ndim = shape.len();
-
-        if !(3..=5).contains(&ndim) {
-            return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                ft_dispatch::DispatchKeyError::IncompatibleSet {
-                    reason: "interpolate: input must be 3-D, 4-D, or 5-D",
-                },
-            )));
-        }
-
-        if size.is_some() && scale_factor.is_some() {
-            return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                ft_dispatch::DispatchKeyError::IncompatibleSet {
-                    reason: "interpolate: only one of size or scale_factor should be defined",
-                },
-            )));
-        }
-
-        let spatial_dims = ndim - 2;
-        let in_spatial: Vec<usize> = shape[2..].to_vec();
-        if in_spatial.contains(&0) {
+        if !(3..=5).contains(&shape.len()) {
             return Err(Self::incompatible_tensor_args(
-                "interpolate: input spatial dimensions must be > 0",
+                "interpolate: input must be 3-D, 4-D, or 5-D",
+            ));
+        }
+        let dtype = meta.dtype();
+        if !dtype.is_floating_point() {
+            return Err(AutogradError::DenseTensor(
+                ft_core::DenseTensorError::UnsupportedDType(dtype),
+            ));
+        }
+        let spatial_dims = shape.len() - 2;
+        match (mode, spatial_dims) {
+            ("nearest" | "nearest-exact" | "area", _)
+            | ("linear", 1)
+            | ("bilinear" | "bicubic", 2)
+            | ("trilinear", 3) => {}
+            _ => {
+                return Err(Self::incompatible_tensor_args(
+                    "interpolate: unsupported mode for given input dimensionality",
+                ));
+            }
+        }
+        if align_corners.is_some() && matches!(mode, "nearest" | "nearest-exact" | "area") {
+            return Err(Self::incompatible_tensor_args(
+                "interpolate: align_corners is only valid for linear interpolation modes",
+            ));
+        }
+        if size.is_some() && scale_factor.is_some() {
+            return Err(Self::incompatible_tensor_args(
+                "interpolate: only one of size or scale_factor should be defined",
             ));
         }
 
-        let out_spatial: Vec<usize> = if let Some(ref s) = size {
-            if s.len() != spatial_dims {
-                return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                    ft_dispatch::DispatchKeyError::IncompatibleSet {
-                        reason: "interpolate: size length must match spatial dimensions",
-                    },
-                )));
+        let in_spatial = &shape[2..];
+        if shape[1] == 0 || in_spatial.contains(&0) {
+            return Err(Self::incompatible_tensor_args(
+                "interpolate: channels and input spatial dimensions must be > 0",
+            ));
+        }
+        let out_spatial = if let Some(ref dimensions) = size {
+            if dimensions.len() != spatial_dims {
+                return Err(Self::incompatible_tensor_args(
+                    "interpolate: size length must match spatial dimensions",
+                ));
             }
-            if s.contains(&0) {
+            if dimensions.contains(&0) {
                 return Err(Self::incompatible_tensor_args(
                     "interpolate: output spatial dimensions must be > 0",
                 ));
             }
-            s.clone()
-        } else if let Some(ref sf) = scale_factor {
-            if sf.len() != spatial_dims {
-                return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                    ft_dispatch::DispatchKeyError::IncompatibleSet {
-                        reason: "interpolate: scale_factor length must match spatial dimensions",
-                    },
-                )));
+            dimensions.clone()
+        } else if let Some(ref scales) = scale_factor {
+            if scales.len() != spatial_dims {
+                return Err(Self::incompatible_tensor_args(
+                    "interpolate: scale_factor length must match spatial dimensions",
+                ));
             }
             in_spatial
                 .iter()
-                .zip(sf.iter())
-                .map(|(&d, &s)| Self::checked_interpolate_scale_dim(d, s))
+                .zip(scales)
+                .map(|(&dimension, &scale)| Self::checked_interpolate_scale_dim(dimension, scale))
                 .collect::<Result<Vec<_>, _>>()?
         } else {
-            return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                ft_dispatch::DispatchKeyError::IncompatibleSet {
-                    reason: "interpolate: either size or scale_factor must be provided",
-                },
-            )));
+            return Err(Self::incompatible_tensor_args(
+                "interpolate: either size or scale_factor must be provided",
+            ));
         };
 
-        let batch = shape[0];
-        let channels = shape[1];
-        let mut checked_out_shape = vec![batch, channels];
-        checked_out_shape.extend_from_slice(&out_spatial);
-        let out_numel =
-            Self::checked_shape_numel(&checked_out_shape, "interpolate: output size overflow")?;
-        let _ = Self::checked_mul(
-            out_numel,
-            std::mem::size_of::<f64>(),
-            "interpolate: output size overflow",
-        )?;
-        let align = align_corners.unwrap_or(false);
+        let (batch, channels) = (shape[0], shape[1]);
+        let mut out_shape = vec![batch, channels];
+        out_shape.extend_from_slice(&out_spatial);
+        // Check spatial products independently: an empty batch must not hide
+        // overflow in the coordinate/index buffers.
+        let spatial_numel =
+            Self::checked_shape_numel(&out_spatial, "interpolate: output size overflow")?;
+        let out_numel = Self::checked_shape_numel(&out_shape, "interpolate: output size overflow")?;
+        for count in [spatial_numel, out_numel] {
+            Self::checked_mul(
+                count,
+                std::mem::size_of::<f64>(),
+                "interpolate: output size overflow",
+            )?;
+        }
+        if batch == 0 {
+            if !self.is_grad_enabled() {
+                return self.tensor_new_zeros(input, out_shape, false);
+            }
+            return self.tensor_reshape(input, out_shape);
+        }
 
+        // Interpolation accumulates half-precision values in F32 and rounds
+        // only the completed output. Casts retain the input's gradient edge.
+        // Nearest is a pure gather and preserves the original storage bits.
+        if matches!(dtype, DType::F16 | DType::BF16) && !matches!(mode, "nearest" | "nearest-exact")
+        {
+            let promoted = self.tensor_to_dtype(input, DType::F32)?;
+            let output =
+                self.tensor_interpolate(promoted, size, scale_factor, mode, align_corners)?;
+            return self.tensor_to_dtype(output, dtype);
+        }
+
+        if mode == "area" {
+            return match spatial_dims {
+                1 => self.functional_adaptive_avg_pool1d(input, out_spatial[0]),
+                2 => self.functional_adaptive_avg_pool2d(input, (out_spatial[0], out_spatial[1])),
+                3 => self.functional_adaptive_avg_pool3d(
+                    input,
+                    (out_spatial[0], out_spatial[1], out_spatial[2]),
+                ),
+                _ => unreachable!("interpolate rank was validated"),
+            };
+        }
+
+        let align = align_corners.unwrap_or(false);
+        let use_composed = self.tensor_requires_grad(input)?
+            || scale_factor.is_some()
+            || !meta.is_contiguous()
+            || meta.storage_offset() != 0
+            || meta.device() != Device::Cpu
+            || matches!(dtype, DType::F16 | DType::BF16)
+            || (align && out_spatial.contains(&1));
+
+        // Retain the native, size-based inference kernels. The composed path
+        // handles typed training, logical views and explicit source scales.
+        if !use_composed && dtype == DType::F32 {
+            return self.interpolate_f32(input, size, scale_factor, mode, align_corners);
+        }
+        let scales = scale_factor.as_deref();
         match mode {
             "nearest" | "nearest-exact" => {
-                // 'nearest-exact' samples the pixel center (torch's corrected
-                // off-by-one); 'nearest' uses the legacy floor formula. Both share
-                // the same index machinery, parameterized by `exact`.
                 let exact = mode == "nearest-exact";
-                if requires_grad {
+                if use_composed {
                     self.interpolate_nearest_autograd(
                         input,
                         batch,
                         channels,
-                        &in_spatial,
+                        in_spatial,
                         &out_spatial,
                         exact,
+                        scales,
                     )
                 } else {
                     let storage = self.tensor_tape.tensor(input)?.storage()?.to_vec();
@@ -83884,14 +83968,14 @@ impl FrankenTorchSession {
                         &storage,
                         batch,
                         channels,
-                        &in_spatial,
+                        in_spatial,
                         &out_spatial,
                         exact,
                     )
                 }
             }
-            "linear" if spatial_dims == 1 => {
-                if requires_grad {
+            "linear" => {
+                if use_composed {
                     self.interpolate_linear_1d_autograd(
                         input,
                         batch,
@@ -83899,6 +83983,7 @@ impl FrankenTorchSession {
                         in_spatial[0],
                         out_spatial[0],
                         align,
+                        scales.map(|values| values[0]),
                     )
                 } else {
                     let storage = self.tensor_tape.tensor(input)?.storage()?.to_vec();
@@ -83912,15 +83997,16 @@ impl FrankenTorchSession {
                     )
                 }
             }
-            "bilinear" if spatial_dims == 2 => {
-                if requires_grad {
+            "bilinear" => {
+                if use_composed {
                     self.interpolate_bilinear_autograd(
                         input,
                         batch,
                         channels,
-                        &in_spatial,
+                        in_spatial,
                         &out_spatial,
                         align,
+                        scales,
                     )
                 } else {
                     let storage = self.tensor_tape.tensor(input)?.storage()?.to_vec();
@@ -83928,67 +84014,44 @@ impl FrankenTorchSession {
                         &storage,
                         batch,
                         channels,
-                        &in_spatial,
+                        in_spatial,
                         &out_spatial,
                         align,
                     )
                 }
             }
-            "bicubic" if spatial_dims == 2 => {
-                if requires_grad {
+            "bicubic" => {
+                if use_composed {
                     self.interpolate_bicubic_autograd(
                         input,
                         batch,
                         channels,
-                        &in_spatial,
+                        in_spatial,
+                        &out_spatial,
+                        align,
+                        scales,
+                    )
+                } else {
+                    self.interpolate_bicubic(
+                        input,
+                        batch,
+                        channels,
+                        in_spatial,
                         &out_spatial,
                         align,
                     )
-                } else {
-                    let borrowed_values = {
-                        let tensor = self.tensor_tape.tensor(input)?;
-                        if tensor.meta().is_contiguous() && tensor.meta().dtype() == DType::F64 {
-                            let storage = tensor.contiguous_values()?;
-                            Some(Self::interpolate_bicubic_values(
-                                storage,
-                                batch,
-                                channels,
-                                &in_spatial,
-                                &out_spatial,
-                                align,
-                            ))
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(values) = borrowed_values {
-                        self.tensor_variable(
-                            values,
-                            vec![batch, channels, out_spatial[0], out_spatial[1]],
-                            false,
-                        )
-                    } else {
-                        let storage = self.tensor_tape.tensor(input)?.storage()?.to_vec();
-                        self.interpolate_bicubic(
-                            &storage,
-                            batch,
-                            channels,
-                            &in_spatial,
-                            &out_spatial,
-                            align,
-                        )
-                    }
                 }
             }
-            "trilinear" if spatial_dims == 3 => {
-                if requires_grad {
+            "trilinear" => {
+                if use_composed {
                     self.interpolate_trilinear_autograd(
                         input,
                         batch,
                         channels,
-                        &in_spatial,
+                        in_spatial,
                         &out_spatial,
                         align,
+                        scales,
                     )
                 } else {
                     let storage = self.tensor_tape.tensor(input)?.storage()?.to_vec();
@@ -83996,36 +84059,13 @@ impl FrankenTorchSession {
                         &storage,
                         batch,
                         channels,
-                        &in_spatial,
+                        in_spatial,
                         &out_spatial,
                         align,
                     )
                 }
             }
-            "area" => {
-                // torch's `mode='area'` is defined as adaptive average pooling to
-                // the output size (each output cell averages its input footprint),
-                // which ft already provides — autograd-aware, so this path handles
-                // both grad and non-grad inputs. align_corners does not apply.
-                match spatial_dims {
-                    1 => self.functional_adaptive_avg_pool1d(input, out_spatial[0]),
-                    2 => {
-                        self.functional_adaptive_avg_pool2d(input, (out_spatial[0], out_spatial[1]))
-                    }
-                    3 => self.functional_adaptive_avg_pool3d(
-                        input,
-                        (out_spatial[0], out_spatial[1], out_spatial[2]),
-                    ),
-                    _ => Err(Self::incompatible_tensor_args(
-                        "interpolate: area mode requires 1-D, 2-D, or 3-D spatial dims",
-                    )),
-                }
-            }
-            _ => Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                ft_dispatch::DispatchKeyError::IncompatibleSet {
-                    reason: "interpolate: unsupported mode for given input dimensionality",
-                },
-            ))),
+            _ => unreachable!("interpolate mode was validated"),
         }
     }
 
@@ -84037,99 +84077,133 @@ impl FrankenTorchSession {
         in_spatial: &[usize],
         out_spatial: &[usize],
         exact: bool,
+        scales: Option<&[f64]>,
     ) -> Result<TensorNodeId, AutogradError> {
-        // Autograd-aware nearest interpolation via tensor_index_select
-        // along the flattened spatial axis. Tracked under
-        // frankentorch-ov0v.
-        //
-        // Build a flat source-index array of length out_numel: each
-        // output position is mapped to a source spatial position
-        // computed as floor(out_pos * in_dim / out_dim) per axis.
-        // Then reshape input to [N*C, in_numel], gather the source
-        // positions along dim 1, and reshape back to
-        // [N, C, *out_spatial].
         let bc = Self::checked_mul(batch, channels, "interpolate: bc overflow")?;
         let in_numel =
             Self::checked_shape_numel(in_spatial, "interpolate: input spatial shape overflow")?;
         let out_numel =
             Self::checked_shape_numel(out_spatial, "interpolate: output spatial shape overflow")?;
-        let mut idx_vals: Vec<f64> = Vec::with_capacity(out_numel);
-        match in_spatial.len() {
-            1 => {
-                let (i_l, o_l) = (in_spatial[0], out_spatial[0]);
-                for oi in 0..o_l {
-                    let ii = Self::nearest_src_index(oi, i_l, o_l, exact);
-                    #[allow(clippy::cast_precision_loss)]
-                    idx_vals.push(ii as f64);
-                }
+        let mut indices = Vec::with_capacity(out_numel);
+        for output_index in 0..out_numel {
+            let mut remaining = output_index;
+            let mut source = 0;
+            let mut stride = 1;
+            for axis in (0..in_spatial.len()).rev() {
+                let position = remaining % out_spatial[axis];
+                remaining /= out_spatial[axis];
+                let index = Self::nearest_src_index_scaled(
+                    position,
+                    in_spatial[axis],
+                    out_spatial[axis],
+                    exact,
+                    scales.map(|values| values[axis]),
+                );
+                source += index * stride;
+                stride *= in_spatial[axis];
             }
-            2 => {
-                let (i_h, i_w) = (in_spatial[0], in_spatial[1]);
-                let (o_h, o_w) = (out_spatial[0], out_spatial[1]);
-                for oy in 0..o_h {
-                    let iy = Self::nearest_src_index(oy, i_h, o_h, exact);
-                    for ox in 0..o_w {
-                        let ix = Self::nearest_src_index(ox, i_w, o_w, exact);
-                        #[allow(clippy::cast_precision_loss)]
-                        idx_vals.push((iy * i_w + ix) as f64);
-                    }
-                }
-            }
-            3 => {
-                let (i_d, i_h, i_w) = (in_spatial[0], in_spatial[1], in_spatial[2]);
-                let (o_d, o_h, o_w) = (out_spatial[0], out_spatial[1], out_spatial[2]);
-                for oz in 0..o_d {
-                    let iz = Self::nearest_src_index(oz, i_d, o_d, exact);
-                    for oy in 0..o_h {
-                        let iy = Self::nearest_src_index(oy, i_h, o_h, exact);
-                        for ox in 0..o_w {
-                            let ix = Self::nearest_src_index(ox, i_w, o_w, exact);
-                            #[allow(clippy::cast_precision_loss)]
-                            idx_vals.push((iz * i_h * i_w + iy * i_w + ix) as f64);
-                        }
-                    }
-                }
-            }
-            _ => {
-                return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                    ft_dispatch::DispatchKeyError::IncompatibleSet {
-                        reason: "interpolate: nearest supports only 1-D, 2-D, or 3-D inputs",
-                    },
-                )));
-            }
+            indices.push(source as f64);
         }
-
-        let idx_node = self.tensor_variable(idx_vals, vec![out_numel], false)?;
-        let flat_input = self.tensor_reshape(input, vec![bc, in_numel])?;
-        let gathered = self.tensor_index_select(flat_input, 1, idx_node)?;
+        let indices = self.tensor_variable(indices, vec![out_numel], false)?;
+        let flat = self.tensor_reshape(input, vec![bc, in_numel])?;
+        let gathered = self.tensor_index_select(flat, 1, indices)?;
         let mut out_shape = vec![batch, channels];
         out_shape.extend_from_slice(out_spatial);
         self.tensor_reshape(gathered, out_shape)
     }
 
-    /// Compute the per-output-position source coordinate for linear /
-    /// bilinear / trilinear interpolation. Returns a (low, high, frac)
-    /// tuple where `low` is floor(src) clamped to [0, in-1], `high` is
-    /// (low+1) clamped, and `frac = src - low`. Matches the alignment
-    /// formulas in interpolate_linear_1d / interpolate_bilinear /
-    /// interpolate_trilinear so the autograd path is bit-exact with
-    /// the legacy plain-f64 path.
+    /// Source coordinate before boundary clamping. Cubic interpolation keeps
+    /// negative coordinates and clamps only its tap indices.
+    fn interpolate_source_coord(
+        in_dim: usize,
+        out_dim: usize,
+        out_idx: usize,
+        align_corners: bool,
+        scale: Option<f64>,
+    ) -> f64 {
+        if align_corners {
+            if out_dim == 1 {
+                0.0
+            } else {
+                out_idx as f64 * (in_dim - 1) as f64 / (out_dim - 1) as f64
+            }
+        } else if let Some(scale) = scale {
+            (out_idx as f64 + 0.5) * scale.recip() - 0.5
+        } else {
+            (out_idx as f64 + 0.5) * in_dim as f64 / out_dim as f64 - 0.5
+        }
+    }
+
     fn interp_axis_coord(
         in_dim: usize,
         out_dim: usize,
         out_idx: usize,
         align_corners: bool,
     ) -> (usize, usize, f64) {
-        let src = if align_corners && out_dim > 1 {
-            out_idx as f64 * (in_dim - 1) as f64 / (out_dim - 1) as f64
-        } else {
-            (out_idx as f64 + 0.5) * in_dim as f64 / out_dim as f64 - 0.5
-        };
-        let src = src.max(0.0);
+        Self::interp_axis_coord_scaled(in_dim, out_dim, out_idx, align_corners, None)
+    }
+
+    fn interp_axis_coord_scaled(
+        in_dim: usize,
+        out_dim: usize,
+        out_idx: usize,
+        align_corners: bool,
+        scale: Option<f64>,
+    ) -> (usize, usize, f64) {
+        // PyTorch's linear samplers copy equal-sized axes even when an
+        // explicitly supplied scale would otherwise shift their coordinates.
+        if in_dim == out_dim {
+            return (out_idx, out_idx, 0.0);
+        }
+        let src =
+            Self::interpolate_source_coord(in_dim, out_dim, out_idx, align_corners, scale).max(0.0);
         let lo = (src.floor() as usize).min(in_dim - 1);
         let hi = (lo + 1).min(in_dim - 1);
-        let t = src - lo as f64;
-        (lo, hi, t)
+        let fraction = (src - lo as f64).clamp(0.0, 1.0);
+        (lo, hi, fraction)
+    }
+
+    fn nearest_src_index_scaled(
+        dst: usize,
+        in_size: usize,
+        out_size: usize,
+        exact: bool,
+        scale: Option<f64>,
+    ) -> usize {
+        // An explicit scale describes source coordinates, independently of
+        // the rounded output size. Nearest-exact samples pixel centers.
+        if let Some(scale) = scale {
+            let offset = if exact { 0.5 } else { 0.0 };
+            let source = ((dst as f64 + offset) * scale.recip()).floor() as usize;
+            source.min(in_size - 1)
+        } else {
+            Self::nearest_src_index(dst, in_size, out_size, exact)
+        }
+    }
+
+    /// Constants for a weighted gather must share its arithmetic dtype and
+    /// device. Half inputs are promoted before reaching a weighted sampler.
+    fn interpolate_weights(
+        &mut self,
+        input: TensorNodeId,
+        values: Vec<f64>,
+        shape: Vec<usize>,
+    ) -> Result<TensorNodeId, AutogradError> {
+        let meta = self.tensor_tape.tensor_meta(input)?;
+        let tensor = match meta.dtype() {
+            DType::F64 => DenseTensor::from_contiguous_values(values, shape, meta.device())?,
+            DType::F32 => DenseTensor::from_contiguous_values_f32(
+                values.into_iter().map(|value| value as f32).collect(),
+                shape,
+                meta.device(),
+            )?,
+            dtype => {
+                return Err(AutogradError::DenseTensor(
+                    ft_core::DenseTensorError::UnsupportedDType(dtype),
+                ));
+            }
+        };
+        Ok(self.tensor_variable_from_storage(tensor, false))
     }
 
     fn interpolate_linear_1d_autograd(
@@ -84140,6 +84214,7 @@ impl FrankenTorchSession {
         in_len: usize,
         out_len: usize,
         align_corners: bool,
+        scale: Option<f64>,
     ) -> Result<TensorNodeId, AutogradError> {
         // Autograd-aware 1-D linear interpolation via two
         // index_selects + a weighted blend. Tracked under
@@ -84156,7 +84231,8 @@ impl FrankenTorchSession {
         let mut w_lo: Vec<f64> = Vec::with_capacity(out_len);
         let mut w_hi: Vec<f64> = Vec::with_capacity(out_len);
         for oi in 0..out_len {
-            let (lo, hi, t) = Self::interp_axis_coord(in_len, out_len, oi, align_corners);
+            let (lo, hi, t) =
+                Self::interp_axis_coord_scaled(in_len, out_len, oi, align_corners, scale);
             #[allow(clippy::cast_precision_loss)]
             {
                 idx_lo.push(lo as f64);
@@ -84170,8 +84246,8 @@ impl FrankenTorchSession {
         let hi_idx = self.tensor_variable(idx_hi, vec![out_len], false)?;
         let lo_g = self.tensor_index_select(flat, 1, lo_idx)?;
         let hi_g = self.tensor_index_select(flat, 1, hi_idx)?;
-        let lo_w = self.tensor_variable(w_lo, vec![1, out_len], false)?;
-        let hi_w = self.tensor_variable(w_hi, vec![1, out_len], false)?;
+        let lo_w = self.interpolate_weights(input, w_lo, vec![1, out_len])?;
+        let hi_w = self.interpolate_weights(input, w_hi, vec![1, out_len])?;
         let lo_w_b = self.tensor_expand(lo_w, vec![bc, out_len])?;
         let hi_w_b = self.tensor_expand(hi_w, vec![bc, out_len])?;
         let lo_term = self.tensor_mul(lo_g, lo_w_b)?;
@@ -84188,6 +84264,7 @@ impl FrankenTorchSession {
         in_spatial: &[usize],
         out_spatial: &[usize],
         align_corners: bool,
+        scales: Option<&[f64]>,
     ) -> Result<TensorNodeId, AutogradError> {
         // Autograd-aware 2-D bilinear interpolation via four
         // index_selects of the four corner pixels per output position,
@@ -84214,9 +84291,21 @@ impl FrankenTorchSession {
         let mut w_10: Vec<f64> = Vec::with_capacity(out_numel);
         let mut w_11: Vec<f64> = Vec::with_capacity(out_numel);
         for oy in 0..oh {
-            let (y0, y1, ty) = Self::interp_axis_coord(ih, oh, oy, align_corners);
+            let (y0, y1, ty) = Self::interp_axis_coord_scaled(
+                ih,
+                oh,
+                oy,
+                align_corners,
+                scales.map(|values| values[0]),
+            );
             for ox in 0..ow {
-                let (x0, x1, tx) = Self::interp_axis_coord(iw, ow, ox, align_corners);
+                let (x0, x1, tx) = Self::interp_axis_coord_scaled(
+                    iw,
+                    ow,
+                    ox,
+                    align_corners,
+                    scales.map(|values| values[1]),
+                );
                 #[allow(clippy::cast_precision_loss)]
                 {
                     idx_00.push((y0 * iw + x0) as f64);
@@ -84240,7 +84329,7 @@ impl FrankenTorchSession {
         ] {
             let idx_n = self.tensor_variable(idx_vec, vec![out_numel], false)?;
             let g = self.tensor_index_select(flat, 1, idx_n)?;
-            let w_n = self.tensor_variable(w_vec, vec![1, out_numel], false)?;
+            let w_n = self.interpolate_weights(input, w_vec, vec![1, out_numel])?;
             let w_b = self.tensor_expand(w_n, vec![bc, out_numel])?;
             let term = self.tensor_mul(g, w_b)?;
             acc = Some(match acc {
@@ -84260,6 +84349,7 @@ impl FrankenTorchSession {
         in_spatial: &[usize],
         out_spatial: &[usize],
         align_corners: bool,
+        scales: Option<&[f64]>,
     ) -> Result<TensorNodeId, AutogradError> {
         // Autograd-aware 3-D trilinear interpolation: 8 corner
         // index_selects and a 3-axis weighted blend. Tracked under
@@ -84289,11 +84379,29 @@ impl FrankenTorchSession {
             .map(|_| (Vec::with_capacity(out_numel), Vec::with_capacity(out_numel)))
             .collect();
         for oz in 0..od {
-            let (z0, z1, tz) = Self::interp_axis_coord(id, od, oz, align_corners);
+            let (z0, z1, tz) = Self::interp_axis_coord_scaled(
+                id,
+                od,
+                oz,
+                align_corners,
+                scales.map(|values| values[0]),
+            );
             for oy in 0..oh {
-                let (y0, y1, ty) = Self::interp_axis_coord(ih, oh, oy, align_corners);
+                let (y0, y1, ty) = Self::interp_axis_coord_scaled(
+                    ih,
+                    oh,
+                    oy,
+                    align_corners,
+                    scales.map(|values| values[1]),
+                );
                 for ox in 0..ow {
-                    let (x0, x1, tx) = Self::interp_axis_coord(iw, ow, ox, align_corners);
+                    let (x0, x1, tx) = Self::interp_axis_coord_scaled(
+                        iw,
+                        ow,
+                        ox,
+                        align_corners,
+                        scales.map(|values| values[2]),
+                    );
                     let zs = [z0, z1];
                     let ys = [y0, y1];
                     let xs = [x0, x1];
@@ -84317,7 +84425,7 @@ impl FrankenTorchSession {
         for (idx_vec, w_vec) in corners {
             let idx_n = self.tensor_variable(idx_vec, vec![out_numel], false)?;
             let g = self.tensor_index_select(flat, 1, idx_n)?;
-            let w_n = self.tensor_variable(w_vec, vec![1, out_numel], false)?;
+            let w_n = self.interpolate_weights(input, w_vec, vec![1, out_numel])?;
             let w_b = self.tensor_expand(w_n, vec![bc, out_numel])?;
             let term = self.tensor_mul(g, w_b)?;
             acc = Some(match acc {
@@ -84337,12 +84445,12 @@ impl FrankenTorchSession {
         in_spatial: &[usize],
         out_spatial: &[usize],
         align_corners: bool,
+        scales: Option<&[f64]>,
     ) -> Result<TensorNodeId, AutogradError> {
         // Autograd-aware 2-D bicubic interpolation: 16 corner
         // index_selects (4 per axis) with cubic-Hermite weights.
-        // Tracked under frankentorch-tm8j. Forward result agrees
-        // bit-exactly with the legacy plain-f64 path because the
-        // weights and source-position formulas mirror it.
+        // Keep cubic source coordinates unclamped, and retain explicit scale
+        // factors rather than recomputing them from rounded output sizes.
         let (ih, iw) = (in_spatial[0], in_spatial[1]);
         let (oh, ow) = (out_spatial[0], out_spatial[1]);
         let bc = Self::checked_mul(batch, channels, "interpolate_bicubic_autograd: bc overflow")?;
@@ -84355,21 +84463,25 @@ impl FrankenTorchSession {
             .map(|_| (Vec::with_capacity(out_numel), Vec::with_capacity(out_numel)))
             .collect();
         for oy in 0..oh {
-            let src_y = if align_corners && oh > 1 {
-                oy as f64 * (ih - 1) as f64 / (oh - 1) as f64
-            } else {
-                (oy as f64 + 0.5) * ih as f64 / oh as f64 - 0.5
-            };
+            let src_y = Self::interpolate_source_coord(
+                ih,
+                oh,
+                oy,
+                align_corners,
+                scales.map(|values| values[0]),
+            );
             // Cubic keeps the unclamped source coordinate (PyTorch semantics); only the
             // tap indices below are clamped, matching the forward path.
             let iy = src_y.floor() as i64;
             let ty = src_y - iy as f64;
             for ox in 0..ow {
-                let src_x = if align_corners && ow > 1 {
-                    ox as f64 * (iw - 1) as f64 / (ow - 1) as f64
-                } else {
-                    (ox as f64 + 0.5) * iw as f64 / ow as f64 - 0.5
-                };
+                let src_x = Self::interpolate_source_coord(
+                    iw,
+                    ow,
+                    ox,
+                    align_corners,
+                    scales.map(|values| values[1]),
+                );
                 // Cubic keeps the unclamped source coordinate (see src_y above).
                 let ix = src_x.floor() as i64;
                 let tx = src_x - ix as f64;
@@ -84393,7 +84505,7 @@ impl FrankenTorchSession {
         for (idx_vec, w_vec) in corners {
             let idx_n = self.tensor_variable(idx_vec, vec![out_numel], false)?;
             let g = self.tensor_index_select(flat, 1, idx_n)?;
-            let w_n = self.tensor_variable(w_vec, vec![1, out_numel], false)?;
+            let w_n = self.interpolate_weights(input, w_vec, vec![1, out_numel])?;
             let w_b = self.tensor_expand(w_n, vec![bc, out_numel])?;
             let term = self.tensor_mul(g, w_b)?;
             acc = Some(match acc {
@@ -84682,7 +84794,7 @@ impl FrankenTorchSession {
 
     fn interpolate_bicubic(
         &mut self,
-        storage: &[f64],
+        input: TensorNodeId,
         batch: usize,
         channels: usize,
         in_spatial: &[usize],
@@ -84691,7 +84803,7 @@ impl FrankenTorchSession {
     ) -> Result<TensorNodeId, AutogradError> {
         let (oh, ow) = (out_spatial[0], out_spatial[1]);
         let values = Self::interpolate_bicubic_values(
-            storage,
+            self.tensor_tape.tensor(input)?.contiguous_values()?,
             batch,
             channels,
             in_spatial,

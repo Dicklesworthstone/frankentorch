@@ -172,7 +172,7 @@ fn math_attention(
     let scores = s.tensor_mul(scores, factor)?;
     let mask_values = expanded_mask(kind, batch);
     let mut blocked = vec![0.0; batch * 6];
-    for (row, mask) in mask_values.chunks_exact(3).enumerate() {
+    for (row, mask) in mask_values.as_chunks::<3>().0.iter().enumerate() {
         if mask.iter().all(|&value| value == f64::NEG_INFINITY) {
             blocked[row * 3..(row + 1) * 3].fill(1.0);
         }

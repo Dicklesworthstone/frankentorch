@@ -185,6 +185,11 @@ jobs:
       - name: Metric-learning losses and gradients
         run: cargo test --locked -j 1 -p frankentorch-api -p ft-nn --test metric_learning_contracts
 
+      - name: Typed embeddings, activations, and higher-order attention
+        run: |
+          cargo test --locked -j 1 -p ft-nn --test embedding_token_inputs --test session_embedding_training --test typed_activation_training
+          cargo test --locked -j 1 -p frankentorch-api --test attention_higher_order_training
+
       - name: Complex, contraction, and typed training regressions
         run: >-
           cargo test -j 1 -p frankentorch-api
