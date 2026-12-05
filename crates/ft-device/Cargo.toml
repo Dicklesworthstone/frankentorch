@@ -1,8 +1,15 @@
 [package]
-name = "ft-device"
+name = "frankentorch-device"
 version = "0.1.0"
 edition = "2024"
 license-file = "../../LICENSE"
+description = "Device identity and device guards for FrankenTorch tensors"
+repository.workspace = true
+readme = "../../README.md"
+include = ["src/**", "benches/**", "tests/fixtures/**", "Cargo.toml"]
+
+[lib]
+name = "ft_device"
 
 [dependencies]
 ft-core = { workspace = true }

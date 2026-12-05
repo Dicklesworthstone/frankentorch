@@ -820,10 +820,10 @@ dependencies = [
  "criterion",
  "frankentorch-autograd",
  "frankentorch-core",
+ "frankentorch-device",
  "frankentorch-dispatch",
  "frankentorch-kernel-cpu",
  "frankentorch-runtime",
- "ft-device",
  "libm",
  "mimalloc",
  "rayon",
@@ -855,13 +855,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "frankentorch-device"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "frankentorch-core",
+]
+
+[[package]]
 name = "frankentorch-dispatch"
 version = "0.1.0"
 dependencies = [
  "criterion",
  "frankentorch-core",
+ "frankentorch-device",
  "frankentorch-kernel-cpu",
- "ft-device",
  "insta",
  "proptest",
 ]
@@ -923,14 +931,6 @@ dependencies = [
  "frankentorch-dispatch",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "ft-device"
-version = "0.1.0"
-dependencies = [
- "criterion",
- "frankentorch-core",
 ]
 
 [[package]]

@@ -28,7 +28,7 @@ ft-core = { package = "frankentorch-core", version = "=0.1.1", path = "crates/ft
 ft-dispatch = { package = "frankentorch-dispatch", version = "0.1.0", path = "crates/ft-dispatch" }
 ft-kernel-cpu = { package = "frankentorch-kernel-cpu", version = "=0.1.2", path = "crates/ft-kernel-cpu" }
 ft-autograd = { package = "frankentorch-autograd", version = "0.1.0", path = "crates/ft-autograd" }
-ft-device = { path = "crates/ft-device" }
+ft-device = { package = "frankentorch-device", version = "0.1.0", path = "crates/ft-device" }
 ft-serialize = { path = "crates/ft-serialize" }
 ft-api = { package = "frankentorch-api", version = "0.1.0", path = "crates/ft-api" }
 ft-conformance = { path = "crates/ft-conformance" }

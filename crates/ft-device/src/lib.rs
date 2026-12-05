@@ -219,7 +219,10 @@ mod tests {
         );
         log.insert(
             "replay_command".to_string(),
-            format!("cargo test -p ft-device {test_id} -- --nocapture"),
+            format!(
+                "cargo test -p {} {test_id} -- --nocapture",
+                env!("CARGO_PKG_NAME")
+            ),
         );
         log.insert("duration_ms".to_string(), "0".to_string());
         log.insert("outcome".to_string(), "pass".to_string());
@@ -523,9 +526,7 @@ mod tests {
         );
         assert_eq!(
             summary,
-            include_str!(
-                "../../../artifacts/optimization/golden_outputs/ft_device_guard_pass23.txt"
-            )
+            include_str!("../tests/fixtures/ft_device_guard_pass23.txt")
         );
     }
 
