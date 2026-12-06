@@ -5,7 +5,7 @@
  */
 import { call } from "../client/engine";
 import { SCHEDULES, SCHEDULE_FIRST, scheduleCall, schedulePeak, schedulePaths, scheduleRange, scheduleTicks, schedulesRequest, type ScheduleRun } from "../labs";
-import { $, $$, problem, slider } from "./lib";
+import { $, $$, problem, setText, slider } from "./lib";
 
 export default function schedules(root: HTMLElement) {
   const out = (name: string) => $(root, `[data-out="${name}"]`);
@@ -17,9 +17,9 @@ export default function schedules(root: HTMLElement) {
     // Until the engine first answers, the calls as the page was built.
     const card = cards.find((c) => c.dataset.name === selected)!;
     const { code, note } = s ? scheduleCall(s) : { code: card.dataset.call ?? "", note: card.dataset.note ?? "" };
-    out("call").textContent = code;
-    out("note").textContent = note;
-    out("peak").textContent = s ? schedulePeak(s) : (card.dataset.peak ?? "");
+    setText(out("call"), code);
+    setText(out("note"), note);
+    setText(out("peak"), s ? schedulePeak(s) : (card.dataset.peak ?? ""));
   }
   function draw(r: ScheduleRun) {
     run = r;

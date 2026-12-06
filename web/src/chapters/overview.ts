@@ -88,18 +88,18 @@ function drawLab(lab: LabInput) {
 function cards(lab: LabInput) {
   const conf = facts.crateFacts.find((c) => c.dir === "ft-conformance")!;
   const best = Math.max(...ROWS.map((r) => r.ratio));
-  const items: { to: string; colour: string; draw: string; head: string; text: string; stat: string }[] = [
-    { to: "api", colour: "#ff8a2b", draw: drawApi, head: "Your PyTorch, in Rust", text: "PyTorch's names and argument order, so a training loop ports line by line.", stat: `${facts.fmt(facts.apiMethods.length)} session methods` },
-    { to: "lab", colour: "#a78bfa", draw: drawLab(lab), head: "Real training, in your tab", text: "Train on real handwriting, learn a filter back, race fifteen optimizers.", stat: `${pct(lab.digits.curve.at(-1)!.test)} on unseen digits` },
-    { to: "replay", colour: "#2fd3b0", draw: drawReplay, head: "Gradients with a receipt", text: "The backward pass runs in a fixed order and reports every step it took.", stat: "Same bits on every run" },
-    { to: "parity", colour: "#ffd166", draw: drawParity, head: "Checked against PyTorch", text: "A harness hands real PyTorch the same case and compares the answers.", stat: `${facts.fmt(conf.tests)} conformance tests` },
-    { to: "guards", colour: "#fb7185", draw: drawGuards, head: "Mistakes stop the run", text: "Change a saved tensor in place and the backward pass refuses, by name.", stat: "No unsafe outside the kernels" },
-    { to: "speed", colour: "#a6e34a", draw: drawSpeed, head: "Faster than PyTorch", text: "Head to head on the same machine and thread count, replicated before it's quoted.", stat: `Up to ${best}× faster` },
+  const items: { to: string; label: string; colour: string; draw: string; head: string; text: string; stat: string }[] = [
+    { to: "api", label: "The API", colour: "#ff8a2b", draw: drawApi, head: "Your PyTorch, in Rust", text: "PyTorch's names and argument order, so a training loop ports line by line.", stat: `${facts.fmt(facts.apiMethods.length)} session methods` },
+    { to: "lab", label: "The lab", colour: "#a78bfa", draw: drawLab(lab), head: "Real training, in your tab", text: "Train on real handwriting, learn a filter back, race fifteen optimizers.", stat: `${pct(lab.digits.curve.at(-1)!.test)} on unseen digits` },
+    { to: "replay", label: "Replay", colour: "#2fd3b0", draw: drawReplay, head: "Gradients with a receipt", text: "The backward pass runs in a fixed order and reports every step it took.", stat: "Same bits on every run" },
+    { to: "parity", label: "Parity", colour: "#ffd166", draw: drawParity, head: "Checked against PyTorch", text: "A harness hands real PyTorch the same case and compares the answers.", stat: `${facts.fmt(conf.tests)} conformance tests` },
+    { to: "guards", label: "Guards", colour: "#fb7185", draw: drawGuards, head: "Mistakes stop the run", text: "Change a saved tensor in place and the backward pass refuses, by name.", stat: "No unsafe outside the kernels" },
+    { to: "speed", label: "Speed", colour: "#a6e34a", draw: drawSpeed, head: "Faster than PyTorch", text: "Head to head on the same machine and thread count, replicated before it's quoted.", stat: `Up to ${best}× faster` },
   ];
   return `<ul class="glance">${items
     .map(
       (c, i) =>
-        `<li class="reveal" style="--chapter:${c.colour};--i:${i}"><a href="#${c.to}"><div class="glance-art">${c.draw}</div><div class="glance-text"><p class="glance-n">${String(i + 1).padStart(2, "0")}</p><h3>${escape(c.head)}</h3><p>${escape(c.text)}</p><p class="glance-stat">${escape(c.stat)}${icon("right")}</p></div></a></li>`,
+        `<li class="reveal" style="--chapter:${c.colour};--i:${i}"><a href="#${c.to}"><div class="glance-art">${c.draw}</div><div class="glance-text"><p class="glance-n"><span>${String(i + 1).padStart(2, "0")}</span>${escape(c.label)}</p><h3>${escape(c.head)}</h3><p>${escape(c.text)}</p><p class="glance-stat">${escape(c.stat)}${icon("right")}</p></div></a></li>`,
     )
     .join("")}</ul>`;
 }

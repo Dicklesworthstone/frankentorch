@@ -10,7 +10,7 @@ const chapter: Chapter = {
   colour: "#ffd166",
   title: "Checked against *PyTorch itself*.",
   thesis:
-    "The reference is PyTorch itself. FrankenTorch's conformance harness hands each case to a real PyTorch process and compares the answers bit for bit, down to NaNs, signed zeros and the order of a rounding.",
+    "FrankenTorch's conformance harness hands each case to a real PyTorch process and compares the answers bit for bit, down to NaNs and signed zeros.",
   sections: [
     ["casebook", "Bit for bit at the edges"],
     ["oracle", "How the check runs"],
@@ -148,7 +148,7 @@ function render(o: CasebookInput) {
       id: "oracle",
       eyebrow: "The oracle",
       title: "Every case, *against live PyTorch*.",
-      kicker: "The conformance crate hands each case to FrankenTorch and to a real PyTorch, then compares what comes back. A mismatch fails the test and names the case.",
+      kicker: "The conformance crate runs each case through FrankenTorch and through a real PyTorch, and compares the two answers.",
       more: ["Read the conformance crate", `${repo}/tree/main/crates/ft-conformance`],
       body: oracle(),
     }),

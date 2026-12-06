@@ -4,7 +4,7 @@
  */
 import { config, call, warm } from "../client/engine";
 import { DEFAULT, EXTENT, OPTIMIZERS, RATES, START_RATE, STEPS, percent, request, unpack, type Config, type Dataset, type OptimizerName, type Points, type Run } from "../datasets";
-import { $, blocked, getJson, hold, problem, reduced, seen, segmented, slider } from "./lib";
+import { $, blocked, getJson, hold, problem, reduced, seen, segmented, setText, slider } from "./lib";
 
 const BG = [5, 8, 6];
 const FLAME = [255, 138, 43];
@@ -128,16 +128,15 @@ export default function trainer(root: HTMLElement) {
     const snap = run.snaps[i]!;
     draw(frames[i]);
     const step = snap.step;
-    out("step").textContent = String(step);
+    setText(out("step"), String(step));
     const loss = Number(run.losses[Math.min(step, run.losses.length - 1)]);
-    out("loss").textContent = Number.isFinite(loss) ? loss.toFixed(4) : "NaN";
-    out("acc").textContent = percent(run.accuracy[step] ?? 0);
+    setText(out("loss"), Number.isFinite(loss) ? loss.toFixed(4) : "NaN");
+    setText(out("acc"), percent(run.accuracy[step] ?? 0));
     const x = (step / STEPS) * 300;
     at.setAttribute("x1", String(x));
     at.setAttribute("x2", String(x));
     root.toggleAttribute("data-done", i === run.snaps.length - 1);
-    if (i === run.snaps.length - 1) out("fp").textContent = run.fingerprint;
-    else out("fp").textContent = "…";
+    setText(out("fp"), i === run.snaps.length - 1 ? run.fingerprint : "…");
   }
 
   function play(r: Run) {

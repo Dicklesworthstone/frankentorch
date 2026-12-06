@@ -61,8 +61,8 @@ ${codebox({ label: "Pick one per session", source: "let strict = FrankenTorchSes
 const KERNELS: Record<string, { where: string; what: (c: facts.Crate) => string; can: (c: facts.Crate) => string[] }> = {
   "ft-kernel-cpu": {
     where: "CPU · SIMD",
-    what: (c) => `The CPU kernels, vectorized and run across threads. Unsafe code is denied crate-wide; ${c.allows} marked exceptions cover SIMD intrinsics, output buffers filled without zeroing them first, and parallel writes to disjoint slots.`,
-    can: (c) => ["SIMD", "AVX-512 paths", "rayon threads", `${c.allows} marked exceptions`],
+    what: (c) => `The CPU kernels, vectorized and threaded. Unsafe code is denied crate-wide, with ${c.allows} marked exceptions: SIMD intrinsics, output buffers filled without zeroing first, and parallel writes to disjoint slots.`,
+    can: () => ["SIMD", "AVX-512 paths", "rayon threads"],
   },
   "ft-kernel-metal": {
     where: "Apple GPU · Metal",

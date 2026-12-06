@@ -4,7 +4,7 @@
  */
 import { call, config } from "../client/engine";
 import { DIGITS, UNREAD, accuracyCurve, confusionGrid, digitsRequest, fmt, pct, unpackDigits, type Digits, type DigitsRun, type Prediction } from "../labs";
-import { $, $$, blocked, getJson, hold, problem, whenIdle } from "./lib";
+import { $, $$, blocked, getJson, hold, problem, setText, whenIdle } from "./lib";
 
 /** The newest network, for the downloads figure, which may mount before or after this one. */
 export const latest: { run?: DigitsRun } = {};
@@ -42,8 +42,8 @@ export default function digits(root: HTMLElement) {
     if (update) {
       paintSmall(seen, null);
       paintSmall(grad, null);
-      out("top").textContent = UNREAD.top;
-      out("conf").textContent = UNREAD.conf;
+      setText(out("top"), UNREAD.top);
+      setText(out("conf"), UNREAD.conf);
       for (const li of $$(root, '[data-out="probs"] li')) li.querySelector("i")!.style.setProperty("--p", "0");
     }
   }

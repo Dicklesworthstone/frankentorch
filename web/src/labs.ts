@@ -281,7 +281,9 @@ export function raceRows(run: RaceRun) {
       const f0 = n(r.path[2]!);
       const p = progress(f0, n(r.best), run.target);
       const lr = `lr ${r.lr}`;
-      return `<li style="--c:${racerOf(r.name).colour}" data-name="${r.name}"${r.reached !== null ? " data-in" : ""}><button type="button" aria-pressed="false" aria-label="${r.name}, ${i + 1}${["st", "nd", "rd"][i] ?? "th"}: ${r.reached !== null ? `under the line in ${fmt(r.reached)} steps` : `ended at f = ${sci(r.last)}`}. Show its path alone."><span class="rk">${i + 1}</span><span class="nm"><b>${r.name}</b><small>${lr}</small></span><span class="tr" aria-hidden="true"><i style="transform:scaleX(${p.toFixed(4)})"></i></span><span class="rs">${raceResult(r)}</span></button></li>`;
+      // The button is named by what it shows, so speech input can say it; the rest is screen-reader text.
+      const detail = `${["st", "nd", "rd"][i] ?? "th"} place, ${r.reached !== null ? `under the line in ${fmt(r.reached)} steps` : `ended at f = ${sci(r.last)}`}. Show its path alone.`;
+      return `<li style="--c:${racerOf(r.name).colour}" data-name="${r.name}"${r.reached !== null ? " data-in" : ""}><button type="button" aria-pressed="false"><span class="rk">${i + 1}</span><span class="nm"><b>${r.name}</b><small>${lr}</small></span><span class="tr" aria-hidden="true"><i style="transform:scaleX(${p.toFixed(4)})"></i></span><span class="rs">${raceResult(r)}</span><span class="sr">: ${i + 1}${detail}</span></button></li>`;
     })
     .join("");
 }

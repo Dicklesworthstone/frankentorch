@@ -10,7 +10,7 @@
 import { call, config } from "../client/engine";
 import { SURFACES, newtonReadouts, newtonRequest, type NewtonRun, type Surface } from "../labs";
 import { contours } from "./contours";
-import { $, getJson, problem, reduced, segmented } from "./lib";
+import { $, getJson, problem, reduced, segmented, setHTML, setText } from "./lib";
 
 const num = (v: number | string) => (typeof v === "number" ? v : Number(v));
 
@@ -241,9 +241,9 @@ export default function newton(root: HTMLElement) {
 
   function report(run: NewtonRun) {
     const r = newtonReadouts(run);
-    for (const name of ["n-steps", "n-f", "g-steps", "g-f"] as const) out(name).textContent = r[name];
-    out("hessian").innerHTML = r.hessian;
-    out("formula").textContent = SURFACES[surface].formula;
+    for (const name of ["n-steps", "n-f", "g-steps", "g-f"] as const) setText(out(name), r[name]);
+    setHTML(out("hessian"), r.hessian);
+    setText(out("formula"), SURFACES[surface].formula);
     root.toggleAttribute("data-stopped", Boolean(run.stopped));
   }
 

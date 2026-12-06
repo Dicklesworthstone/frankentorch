@@ -3,7 +3,7 @@ import { config } from "../client/engine";
 import { fmt } from "../labs";
 import { KIND, idle, listOf, norm, type Names } from "../lookup";
 import { familyOf } from "../treemap";
-import { $, getJson, whenIdle } from "./lib";
+import { $, getJson, setAttr, setText, whenIdle } from "./lib";
 
 const escape = (s: string) => s.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
 const SHOWN = 60;
@@ -24,7 +24,7 @@ export default function lookup(root: HTMLElement) {
       .map((n) => `<li><code>${mark(n.name)}</code><span>${n.kind}</span></li>`)
       .join(""));
   const litTiles = () => {
-    for (const t of tiles) t.setAttribute("aria-pressed", String(t.dataset.family === family));
+    for (const t of tiles) setAttr(t, "aria-pressed", String(t.dataset.family === family));
   };
 
   const run = () => {
@@ -47,8 +47,8 @@ export default function lookup(root: HTMLElement) {
       return;
     }
     if (!q) {
-      count.textContent = idle(all.length);
-      hits.innerHTML = "";
+      setText(count, idle(all.length));
+      setText(hits, "");
       return;
     }
     const found = all.filter((n) => n.key.includes(q));

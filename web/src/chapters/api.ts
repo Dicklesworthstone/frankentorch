@@ -240,14 +240,14 @@ function grouped(names: string[], rules: [string, RegExp, ...unknown[]][]) {
 function moduleSpectrum(layers: string[]) {
   const fams = grouped(layers, MODULE_FAMILIES).sort((a, b) => b.names.length - a.names.length);
   const examples = (label: string) => MODULE_FAMILIES.find(([f]) => f === label)?.[2] ?? [];
-  const max = Math.max(...fams.map((f) => f.names.length));
   const rows = fams
     .map((f) => {
       const shown = examples(f.label).filter((e) => f.names.includes(e)).slice(0, 3);
       const picks = shown.length ? shown : f.names.slice(0, 3);
       const more = f.names.length - picks.length;
       const cells = f.names.map((n) => `<i title="${escape(n)}"></i>`).join("");
-      return `<li style="--n:${f.names.length};--max:${max}"><p class="fam-head"><b>${f.names.length}</b><span>${escape(f.label)}</span></p><span class="cells" aria-hidden="true">${cells}</span><p class="fam-ex">${picks.map((p) => `<code>${escape(p)}</code>`).join("")}${more > 0 ? `<span>+${more}</span>` : ""}<span class="sr">: ${escape(f.names.join(", "))}</span></p></li>`;
+      // Screen readers get every name with the family; the squares and the examples are for the eye.
+      return `<li><p class="fam-head"><b>${f.names.length}</b><span>${escape(f.label)}</span><span class="sr">: ${escape(f.names.join(", "))}</span></p><span class="cells" aria-hidden="true">${cells}</span><p class="fam-ex" aria-hidden="true">${picks.map((p) => `<code>${escape(p)}</code>`).join("")}${more > 0 ? `<span>+${more}</span>` : ""}</p></li>`;
     })
     .join("");
   return `<li class="inv-card inv-layers reveal"><header class="inv-head"><h4>Layers</h4><p><b>${layers.length}</b> modules in ${fams.length} families · one square each</p></header><ol class="fams" style="--rows:${Math.ceil(fams.length / 2)}">${rows}</ol></li>`;
@@ -268,7 +268,7 @@ const LOSS_KINDS: [string, RegExp][] = [
   ["Distributions and sequences", /^(KLDiv|CTC)Loss$/],
 ];
 
-/** The data pipeline as three stages, left to right: what holds the samples, what orders them, what batches them. */
+/** The data pipeline as three stages, top to bottom: what holds the samples, what orders them, what batches them. */
 function dataCard() {
   const stage = (n: string, label: string, names: string[], tail?: string) =>
     `<li><p class="micro"><span>${n}</span>${escape(label)}</p><p class="chips">${names.map((x) => `<code>${tail && x.endsWith(tail) && x !== tail ? `${escape(x.slice(0, -tail.length))}<span class="sfx">${tail}</span>` : escape(x)}</code>`).join("")}</p></li>`;
@@ -298,9 +298,11 @@ function inventory(run: ScheduleRun) {
   if (unraced.length) optimizerGroups.push({ label: "More", names: unraced });
   const optChip = (n: string) => `<code class="dot" style="--c:${RACERS.find((r) => r.name === n)?.colour ?? "var(--faint)"}">${escape(n)}</code>`;
   // Each scheduler with a sparkline of the rate it set, from the same run the live figure below opens on.
+  // Drawn about 30 px wide, so every third epoch (and the last) is plenty.
   const schedChip = (n: string) => {
     const s = run.schedules.find((x) => x.name === n);
-    const line = s ? `<svg viewBox="0 0 120 40" preserveAspectRatio="none" aria-hidden="true"><path d="${schedulePaths(s, run.lr).line}"/></svg>` : "";
+    const thin = s && { ...s, lrs: s.lrs.filter((_, i) => i % 3 === 0 || i === s.lrs.length - 1), watched: [] };
+    const line = thin ? `<svg viewBox="0 0 120 40" preserveAspectRatio="none" aria-hidden="true"><path d="${schedulePaths(thin, run.lr).line}"/></svg>` : "";
     return `<code class="spark">${line}<span>${escape(n.replace(/LR$/, ""))}${n.endsWith("LR") ? '<span class="sfx">LR</span>' : ""}</span></code>`;
   };
   const autograd = [
@@ -312,7 +314,7 @@ function inventory(run: ScheduleRun) {
     moduleSpectrum(layers),
     groupCard({ name: "Losses", count: `<b>${facts.losses.length}</b> losses`, groups: grouped(facts.losses, LOSS_KINDS), tail: "Loss", className: "inv-wide" }),
     groupCard({ name: "Optimizers", count: `<b>${facts.optimizers.length}</b> optimizers`, groups: optimizerGroups.filter((g) => g.names.length), chip: optChip, after: "Watch all of them [race on real gradients](#race) in the lab." }),
-    groupCard({ name: "Schedulers", count: `<b>${facts.schedulers.length}</b> schedulers`, groups: [{ label: "The rate each one sets, over 120 epochs", names: facts.schedulers }], chip: schedChip, after: "Every one [stepped live below](#schedules), with the call that makes it.", className: "inv-sched" }),
+    groupCard({ name: "Schedulers", count: `<b>${facts.schedulers.length}</b> schedulers`, groups: [{ label: `The rate each one sets, over ${run.epochs} epochs`, names: facts.schedulers }], chip: schedChip, after: "Every one [stepped live below](#schedules), with the call that makes it.", className: "inv-sched" }),
     dataCard(),
     groupCard({ name: "Autograd", count: "first and higher order", groups: autograd, after: "Custom functions can define their own double backward." }),
     numericsCard(),

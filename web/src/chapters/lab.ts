@@ -45,7 +45,7 @@ import {
   type ScheduleRun,
   type Surface,
 } from "../labs";
-import { chapterClose, chapterOpen, figure, icon, section, seg, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, copy, figure, icon, section, seg, type Chapter } from "../parts";
 
 export interface LabInput {
   digits: DigitsRun;
@@ -194,7 +194,11 @@ function digitsFigure(o: LabInput) {
 </div>
 </div>
 </div>`,
-    note: `Data: “${SOURCE.title}”, ${SOURCE.authors}, ${SOURCE.where}, [${SOURCE.license}](${SOURCE.url}). The network is PyTorch's \`nn.Sequential(nn.Linear(64, ${run.hidden}), nn.ReLU(), nn.Linear(${run.hidden}, 10))\`, ${fmt(run.parameters)} parameters, trained with \`cross_entropy_loss\` and \`Adam\`; the gradient view is one \`tensor_backward\` from the winning logit to the pixels.`,
+    foot: `<div class="spec"><p class="micro">The network, as PyTorch's <code>nn.Sequential</code></p>
+<ol class="net" aria-label="64 pixel counts in, Linear(64, ${run.hidden}), ReLU, Linear(${run.hidden}, 10), 10 digit scores out">
+<li class="io"><b>64</b><span>pixel counts</span></li><li><code>Linear(64, ${run.hidden})</code></li><li><code>ReLU</code></li><li><code>Linear(${run.hidden}, 10)</code></li><li class="io"><b>10</b><span>digit scores</span></li></ol>
+<ul class="spec-tags"><li><b>${fmt(run.parameters)}</b> parameters</li><li>${copy("`cross_entropy_loss` and `Adam`")}</li><li>${copy("Gradient view: one `tensor_backward` from the winning logit to the pixels")}</li></ul></div>
+<p class="credit">${copy(`Data: “${SOURCE.title}”, ${SOURCE.authors}, ${SOURCE.where}, [${SOURCE.license}](${SOURCE.url}).`)}</p>`,
   });
 }
 

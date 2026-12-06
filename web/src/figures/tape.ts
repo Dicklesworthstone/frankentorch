@@ -1,7 +1,7 @@
 /** The tape: the engine's own backward report, walked one step at a time over the graph it ran. */
 import { call } from "../client/engine";
 import { escape, ledgerCount, orderItems, queueText } from "../tape";
-import { $, $$, blocked, hold, problem, reduced, segmented, sleep } from "./lib";
+import { $, $$, blocked, hold, problem, reduced, segmented, setHTML, setText, sleep } from "./lib";
 
 interface Tape {
   nodes: { id: number; name: string; op: string; inputs: number[] }[];
@@ -44,12 +44,12 @@ export default function tape(root: HTMLElement) {
     }
     // Once a node is visited, its gradient flows back along each edge into an input that wants one.
     for (const e of edges) e.classList.toggle("flow", visited.has(Number(e.dataset.to)) && String(e.dataset.from) in data.grads);
-    out("k").textContent = String(k);
-    out("n").textContent = String(data.steps.length);
+    setText(out("k"), String(k));
+    setText(out("n"), String(data.steps.length));
     if (!k) {
-      out("node").innerHTML = "Press <b>Step</b> to start at the loss.";
-      out("rule").textContent = "The report names a rule for every step.";
-      out("grad").textContent = "";
+      setHTML(out("node"), "Press <b>Step</b> to start at the loss.");
+      setText(out("rule"), "The report names a rule for every step.");
+      setText(out("grad"), "");
     } else {
       const s = data.steps[k - 1]!;
       const node = data.nodes.find((n) => n.id === s.node)!;
@@ -75,11 +75,11 @@ export default function tape(root: HTMLElement) {
       const { result } = await call<Tape>({ op: "tape", mode });
       if (mine !== ticket) return;
       data = result;
-      out("order").innerHTML = orderItems(data.nodes, data.order);
-      out("queue").textContent = queueText(data.queue);
-      out("fp").textContent = data.fingerprint;
+      setHTML(out("order"), orderItems(data.nodes, data.order));
+      setText(out("queue"), queueText(data.queue));
+      setText(out("fp"), data.fingerprint);
       out("ledger").innerHTML = data.evidence.map((e) => `<li><b>${escape(e.kind)}</b> ${escape(e.summary)}</li>`).join("");
-      out("ledger-count").textContent = ledgerCount(data.evidence);
+      setText(out("ledger-count"), ledgerCount(data.evidence));
       paint();
     } catch (error) {
       if (mine === ticket) out("node").textContent = problem(error);

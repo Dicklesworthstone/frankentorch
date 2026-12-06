@@ -13,6 +13,25 @@ export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export const problem = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /**
+ * Sets an element's text, unless it already holds exactly that as its one text node. Assigning the same words
+ * again still swaps in a new text node, and the page is laid out and painted again for nothing; a figure
+ * mounting while the page scrolls finds most of its read-outs already saying what the build wrote.
+ */
+export function setText(el: Node, text: string) {
+  const t = el.firstChild;
+  if (t ? t === el.lastChild && t.nodeType === Node.TEXT_NODE && t.nodeValue === text : text === "") return;
+  el.textContent = text;
+}
+/** The same for markup: left alone when the element already reads back as exactly this. For read-outs set now and then, not every frame. */
+export function setHTML(el: Element, html: string) {
+  if (el.innerHTML !== html) el.innerHTML = html;
+}
+/** And for an attribute: setting the value it already has still makes the browser look the change over. */
+export function setAttr(el: Element, name: string, value: string) {
+  if (el.getAttribute(name) !== value) el.setAttribute(name, value);
+}
+
+/**
  * Runs `fn` in a frame of its own: jobs wait in one queue shared by the page, and one runs just after each
  * frame is drawn. Work that would otherwise pile into one frame (figures mounting together, data files
  * arriving together) is spread over several, so no single frame grows long on a slow phone.

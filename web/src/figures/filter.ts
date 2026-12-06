@@ -5,7 +5,7 @@
  */
 import { call, config } from "../client/engine";
 import { FILTER, FILTER_FIRST, KERNELS, filterReadouts, filterRequest, filterSummary, kernelCells, lossPath, signedKernel, type FilterData, type FilterImage, type FilterRun, type KernelName, type Picture } from "../labs";
-import { $, $$, blocked, getJson, hold, problem, reduced, segmented } from "./lib";
+import { $, $$, blocked, getJson, hold, problem, reduced, segmented, setText } from "./lib";
 
 const PLAY_MS = 6000;
 const DARK = [11, 9, 24] as const;
@@ -79,9 +79,9 @@ export default function filter(root: HTMLElement) {
     if (step !== stepShown) {
       stepShown = step;
       const now = filterReadouts(r, step);
-      out("step").textContent = now.step;
-      out("loss").textContent = now.loss;
-      out("gap").textContent = now.gap;
+      setText(out("step"), now.step);
+      setText(out("loss"), now.loss);
+      setText(out("gap"), now.gap);
       const cells = $$(out("learned"), "span");
       const scale = Math.max(...r.kernel.map(Math.abs));
       now.learned.forEach((v, i) => {
@@ -103,7 +103,7 @@ export default function filter(root: HTMLElement) {
     }
     if (final) {
       const ms = took.get(r);
-      status.textContent = filterSummary(r, kernel) + (ms === undefined ? "" : ` Trained in this tab in ${Math.round(ms)} ms.`);
+      setText(status, filterSummary(r, kernel) + (ms === undefined ? "" : ` Trained in this tab in ${Math.round(ms)} ms.`));
     }
   }
 

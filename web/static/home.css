@@ -1004,9 +1004,18 @@
   padding: 1rem 1.15rem 1.1rem;
 }
 .glance-n {
-  font: 500 0.7rem/1 var(--mono);
-  letter-spacing: 0.12em;
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  font: 600 0.7rem/1 var(--mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
   color: var(--chapter);
+}
+.glance-n span {
+  padding-right: 0.55rem;
+  border-right: 1px solid color-mix(in srgb, var(--chapter) 35%, transparent);
+  color: color-mix(in srgb, var(--chapter) 70%, var(--faint));
 }
 .glance h3 {
   font-size: 1.14rem;
@@ -3073,12 +3082,25 @@ code.spark path {
   font-size: 0.72rem;
   color: var(--muted);
 }
+/* On a phone the families read as a bar chart: count and name, then the squares. The example names
+   stay in the accessible text and in the lookup above. */
 @media (max-width: 599px) {
   .fams li {
     grid-template-columns: minmax(0, 1fr);
+    gap: 0.3rem;
+    padding: 0.5rem 0;
   }
   .fam-head {
     grid-row: auto;
+  }
+  .fam-head b {
+    font-size: 1rem;
+  }
+  .fam-head span {
+    font-size: 0.84rem;
+  }
+  .fam-ex {
+    display: none;
   }
   .cells {
     gap: 2px;
@@ -3086,6 +3108,16 @@ code.spark path {
   .cells i {
     width: 0.5rem;
     height: 0.5rem;
+  }
+  .inv-card {
+    padding: 1rem 1rem 1.05rem;
+  }
+  .groups {
+    gap: 0.6rem;
+  }
+  .groups code,
+  .chips code {
+    font-size: 0.72rem;
   }
 }
 /* Data: dataset, sampler, loader, joined top to bottom. */
@@ -3987,13 +4019,13 @@ code.spark path {
 }
 .forks {
   display: grid;
-  gap: 0.8rem;
 }
 .forks > li {
-  padding: 0.9rem 1rem 1rem;
-  border: 1px solid var(--line-2);
-  border-radius: 1rem;
-  background: var(--raise);
+  padding: 0.85rem 0 0.95rem;
+  border-top: 1px solid var(--line);
+}
+.forks > li:last-child {
+  padding-bottom: 0.2rem;
 }
 .fork-when {
   display: flex;
@@ -4013,7 +4045,7 @@ code.spark path {
   position: relative;
   display: grid;
   gap: 0.5rem;
-  margin-top: 0.75rem;
+  margin-top: 0.6rem;
 }
 @media (min-width: 640px) {
   .fork-ways {
@@ -4066,6 +4098,22 @@ code.spark path {
   font-size: 0.84rem;
   line-height: 1.5;
   color: var(--muted);
+}
+/* On a phone the two outcomes stack, each with its mode and verdict on one line. */
+@media (max-width: 639px) {
+  .way {
+    display: grid;
+    grid-template-columns: 5.6rem minmax(0, 1fr);
+    align-items: baseline;
+    column-gap: 0.4rem;
+    padding: 0.55rem 0.7rem 0.6rem;
+  }
+  .way-head {
+    margin-top: 0;
+  }
+  .way-rest {
+    grid-column: 2;
+  }
 }
 
 /* ---------- Where unsafe code lives: a meter, the crates that forbid it, and the three that don't ---------- */
@@ -4133,6 +4181,21 @@ code.spark path {
 }
 .zone .safe-list {
   align-content: start;
+}
+@media (max-width: 599px) {
+  .zone {
+    padding: 0.95rem;
+  }
+  .zone .safe-list {
+    gap: 0.35rem;
+  }
+  .zone .safe-list a {
+    padding: 0.25rem 0.55rem 0.25rem 0.4rem;
+    font-size: 0.74rem;
+  }
+  .zone .unsafe-list a {
+    padding: 0.85rem 0.9rem 0.9rem;
+  }
 }
 .segs {
   display: flex;
@@ -4538,6 +4601,7 @@ code.spark path {
   margin: 0.9rem auto 0;
   font-size: clamp(1rem, 1.3vw, 1.15rem);
   color: var(--soft);
+  text-wrap: balance;
 }
 .closing .cta {
   justify-content: center;
@@ -4592,4 +4656,35 @@ code.spark path {
 .path-links a:hover {
   border-color: color-mix(in srgb, var(--chapter) 55%, transparent);
   color: #fff;
+}
+/* On a phone: the projects a little tighter, and the four ways in two up, each a title and its links. */
+@media (max-width: 599px) {
+  .users a {
+    padding: 0.95rem 1rem 1rem;
+  }
+  .users .micro {
+    margin-bottom: 0.3rem;
+  }
+  .paths {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.6rem;
+  }
+  .paths li {
+    padding: 0.85rem 0.8rem 0.9rem;
+  }
+  .paths h4 {
+    font-size: 0.92rem;
+  }
+  .paths li > p:not([class]) {
+    display: none;
+  }
+  .path-links {
+    flex-direction: column;
+    align-items: stretch;
+    padding-top: 0.6rem;
+  }
+  .path-links a {
+    min-height: 2.25rem;
+    font-size: 0.7rem;
+  }
 }

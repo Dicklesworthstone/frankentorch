@@ -9,7 +9,7 @@
 import { call, config } from "../client/engine";
 import { RACE, RACE_FIRST, RACE_SURFACES, fmt, progress, raceResult, raceRows, raceRequest, raceSummary, racerOf, standings, startText, type RaceRun, type RaceSurface, type Racer } from "../labs";
 import { contours } from "./contours";
-import { $, $$, getJson, problem, reduced, segmented, slot } from "./lib";
+import { $, $$, getJson, problem, reduced, segmented, setAttr, setText, slot } from "./lib";
 
 const num = (v: number | string) => (typeof v === "number" ? v : Number(v));
 /** How long a race takes to play: early steps go by slowly, where the fast ones finish. */
@@ -38,6 +38,16 @@ const lanes = (run: RaceRun): Lane[] =>
     }
     return { r, colour: racerOf(r.name).colour, a, b, best, f0: num(r.path[2]!) };
   });
+/**
+ * Each run's lanes, worked out once: a run shown again (the recorded one starting to play as it comes into
+ * view, a surface picked again) takes them from here. Nothing changes a lane once it is made.
+ */
+const made = new WeakMap<RaceRun, Lane[]>();
+const lanesOf = (run: RaceRun) => {
+  let l = made.get(run);
+  if (!l) made.set(run, (l = lanes(run)));
+  return l;
+};
 
 export default function race(root: HTMLElement) {
   const bg = $<HTMLCanvasElement>(root, "canvas.rc-bg");
@@ -221,7 +231,7 @@ export default function race(root: HTMLElement) {
   function show(r: RaceRun, play: boolean) {
     cancelAnimationFrame(anim);
     run = r;
-    lanesNow = lanes(r);
+    lanesNow = lanesOf(r);
     // The board the build wrote is this run's already.
     if (board.dataset.run !== r.fingerprint || !rows.length) {
       if (board.dataset.run !== r.fingerprint) board.innerHTML = raceRows(r);
@@ -229,14 +239,14 @@ export default function race(root: HTMLElement) {
       rows = $$<HTMLElement>(board, "li");
     }
     if (solo && !rows.some((row) => row.dataset.name === solo)) solo = null;
-    for (const row of rows) row.querySelector("button")!.setAttribute("aria-pressed", String(row.dataset.name === solo));
-    out("start").textContent = startText(r.start);
+    for (const row of rows) setAttr(row.querySelector("button")!, "aria-pressed", String(row.dataset.name === solo));
+    setText(out("start"), startText(r.start));
     root.dataset.fp = r.fingerprint;
     if (!play || reduced) {
       playing = false;
       step = r.steps;
       paintBoard(true);
-      out("summary").textContent = raceSummary(r);
+      setText(out("summary"), raceSummary(r));
       // The paths in a frame of their own, apart from the work of taking the run in.
       slot(draw);
       return;
