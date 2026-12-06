@@ -1,0 +1,26 @@
+{
+  "name": "frankentorch-website",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "engine": "bash engine/build.sh",
+    "examples": "bun src/examples.ts",
+    "build": "bun src/build.ts && bun src/check.ts",
+    "dev": "bun run build && wrangler dev",
+    "test": "tsc && bun test src",
+    "stills": "bun src/stills.ts",
+    "smoke": "bun src/smoke.ts",
+    "perf": "bun src/perf.ts",
+    "deploy": "bun run build && wrangler deploy"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "5.2.8",
+    "@fontsource-variable/jetbrains-mono": "5.2.8"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "playwright-core": "1.65.1",
+    "typescript": "5.9.3",
+    "wrangler": "4.166.0"
+  }
+}

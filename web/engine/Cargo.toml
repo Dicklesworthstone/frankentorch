@@ -1,0 +1,43 @@
+[package]
+name = "ft-web"
+version = "0.0.0"
+edition = "2024"
+license-file = "../../LICENSE"
+repository = "https://github.com/Dicklesworthstone/frankentorch"
+description = "The website's in-browser engine: FrankenTorch crates compiled to a WASI command that reads one JSON request on stdin and writes one JSON response on stdout. It exists to show the real code running in a browser."
+publish = false
+
+# A workspace of its own: the site's engine is not a member of the product
+# workspace, its gates or its release, and builds only for wasm32-wasip1.
+[workspace]
+
+[[bin]]
+name = "ft-web"
+path = "src/main.rs"
+
+[dependencies]
+ft-api = { package = "frankentorch-api", path = "../../crates/ft-api" }
+ft-autograd = { package = "frankentorch-autograd", path = "../../crates/ft-autograd" }
+ft-core = { package = "frankentorch-core", path = "../../crates/ft-core" }
+ft-nn = { path = "../../crates/ft-nn" }
+ft-optim = { path = "../../crates/ft-optim" }
+ft-serialize = { path = "../../crates/ft-serialize" }
+rayon = "1.12"
+# float_roundtrip: inputs must reach the engine bit for bit, or a parity check compares different numbers.
+serde_json = { version = "1.0.151", features = ["float_roundtrip"] }
+
+# ft-serialize brings in asupersync, which asks a wasm32 build to name one profile; the minimal one adds
+# nothing the engine doesn't already have.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+asupersync = { version = "0.7", default-features = false, features = ["wasm-browser-minimal"] }
+
+# Only the examples use this: the code the site shows, compiled and run by `bun run examples`.
+[dev-dependencies]
+ft-data = { path = "../../crates/ft-data" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

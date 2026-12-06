@@ -1,0 +1,280 @@
+/**
+ * The digits lab: a network trained on real handwriting, a pad to draw on, and the network's answer
+ * with the gradient of that answer at each pixel. Training and every prediction run in the engine.
+ */
+import { call, config } from "../client/engine";
+import { DIGITS, UNREAD, accuracyCurve, confusionGrid, digitsRequest, fmt, pct, unpackDigits, type Digits, type DigitsRun, type Prediction } from "../labs";
+import { $, $$, blocked, getJson, hold, problem, whenIdle } from "./lib";
+
+/** The newest network, for the downloads figure, which may mount before or after this one. */
+export const latest: { run?: DigitsRun } = {};
+const num = (v: number | string) => (typeof v === "number" ? v : Number(v));
+
+export default function digits(root: HTMLElement) {
+  const out = (name: string) => $(root, `[data-out="${name}"]`);
+  const pad = $<HTMLCanvasElement>(root, ".pad canvas");
+  const ctx = pad.getContext("2d")!;
+  const seen = $<HTMLCanvasElement>(root, '[data-view="seen"]');
+  const grad = $<HTMLCanvasElement>(root, '[data-view="grad"]');
+  const trainBtn = $<HTMLButtonElement>(root, '[data-act="train"]');
+  let run: Pick<DigitsRun, "weights" | "predicted" | "fingerprint" | "confusion" | "curve"> | undefined;
+  let data: { train: Digits; test: Digits } | undefined;
+  let runs = 0;
+  let recordedFp = "";
+
+  // The pad: strokes in white on the dark, scaled to the canvas's pixels.
+  let drawing = false;
+  let inked = false;
+  let last: [number, number] | null = null;
+  let shownTest: number | null = null;
+  const resize = () => {
+    const px = Math.round(pad.clientWidth * Math.min(2, devicePixelRatio || 1));
+    if (px && pad.width !== px) {
+      pad.width = pad.height = px;
+      clear(false);
+    }
+  };
+  function clear(update = true) {
+    ctx.fillStyle = "#050806";
+    ctx.fillRect(0, 0, pad.width, pad.height);
+    inked = false;
+    shownTest = null;
+    if (update) {
+      paintSmall(seen, null);
+      paintSmall(grad, null);
+      out("top").textContent = UNREAD.top;
+      out("conf").textContent = UNREAD.conf;
+      for (const li of $$(root, '[data-out="probs"] li')) li.querySelector("i")!.style.setProperty("--p", "0");
+    }
+  }
+  const at = (e: PointerEvent): [number, number] => {
+    const r = pad.getBoundingClientRect();
+    return [((e.clientX - r.left) / r.width) * pad.width, ((e.clientY - r.top) / r.height) * pad.height];
+  };
+  pad.addEventListener("pointerdown", (e) => {
+    if (shownTest !== null) clear();
+    drawing = true;
+    last = at(e);
+    pad.setPointerCapture(e.pointerId);
+    stroke(last, last);
+  });
+  pad.addEventListener("pointermove", (e) => {
+    if (!drawing || !last) return;
+    const p = at(e);
+    stroke(last, p);
+    last = p;
+    soon();
+  });
+  const end = () => {
+    if (!drawing) return;
+    drawing = false;
+    last = null;
+    void predict(counts());
+  };
+  pad.addEventListener("pointerup", end);
+  pad.addEventListener("pointercancel", end);
+  function stroke(a: [number, number], b: [number, number]) {
+    ctx.strokeStyle = "#f4f7f5";
+    ctx.lineCap = ctx.lineJoin = "round";
+    ctx.lineWidth = pad.width * 0.075;
+    ctx.beginPath();
+    ctx.moveTo(...a);
+    ctx.lineTo(...b);
+    ctx.stroke();
+    inked = true;
+  }
+
+  /**
+   * The drawing as the dataset's 64 counts: fit the ink's bounding box into 32 × 32 (as the scans were
+   * normalized), threshold to a bitmap, and count the inked pixels in each 4 × 4 block.
+   */
+  function counts(): number[] | null {
+    if (!inked) return null;
+    const W = pad.width;
+    const img = ctx.getImageData(0, 0, W, W).data;
+    let x0 = W, y0 = W, x1 = -1, y1 = -1;
+    for (let y = 0; y < W; y++)
+      for (let x = 0; x < W; x++)
+        if (img[(y * W + x) * 4]! > 128) {
+          if (x < x0) x0 = x;
+          if (x > x1) x1 = x;
+          if (y < y0) y0 = y;
+          if (y > y1) y1 = y;
+        }
+    if (x1 < 0) return null;
+    const side = Math.max(x1 - x0, y1 - y0) + 1;
+    const small = document.createElement("canvas");
+    small.width = small.height = 32;
+    const s = small.getContext("2d", { willReadFrequently: true })!;
+    s.fillStyle = "#000";
+    s.fillRect(0, 0, 32, 32);
+    s.imageSmoothingQuality = "high";
+    const k = 32 / side;
+    s.drawImage(pad, x0, y0, x1 - x0 + 1, y1 - y0 + 1, ((side - (x1 - x0 + 1)) / 2) * k, ((side - (y1 - y0 + 1)) / 2) * k, (x1 - x0 + 1) * k, (y1 - y0 + 1) * k);
+    const bits = s.getImageData(0, 0, 32, 32).data;
+    const c = new Array<number>(64).fill(0);
+    for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) if (bits[(y * 32 + x) * 4]! > 90) c[(y >> 2) * 8 + (x >> 2)]!++;
+    return c;
+  }
+
+  // While a stroke goes on, the answer follows it a few times a second.
+  let timer = 0;
+  const soon = () => {
+    if (timer) return;
+    timer = window.setTimeout(() => {
+      timer = 0;
+      void predict(counts());
+    }, 140);
+  };
+
+  /** An 8 × 8 view: the counts in grey, or the gradient in two colours. */
+  function paintSmall(c: HTMLCanvasElement, values: number[] | null, diverging = false) {
+    const g = c.getContext("2d")!;
+    const img = g.createImageData(8, 8);
+    const max = values ? Math.max(1e-12, ...values.map(Math.abs)) : 1;
+    for (let i = 0; i < 64; i++) {
+      const v = values ? values[i]! / (diverging ? max : 16) : 0;
+      const [r, gr, b] = !diverging ? [v * 240 + 6, v * 244 + 8, v * 240 + 6] : v >= 0 ? [6 + v * 41, 8 + v * 203, 6 + v * 170] : [6 - v * 249, 8 - v * 105, 6 - v * 37];
+      img.data.set([r, gr, b, 255], i * 4);
+    }
+    g.putImageData(img, 0, 0);
+  }
+
+  let asking = 0;
+  async function predict(image: number[] | null, truth?: number) {
+    if (!image || !run) return;
+    const mine = ++asking;
+    paintSmall(seen, image);
+    try {
+      const { result } = await call<Prediction>({ op: "digits_predict", weights: run.weights, image });
+      if (mine !== asking) return;
+      const probs = result.probs.map(num);
+      out("top").textContent = String(result.top);
+      const p = probs[result.top]!;
+      out("conf").textContent = `${p > 0.999 ? ">99.9%" : pct(p)} sure${truth === undefined ? "" : truth === result.top ? `, and it is a ${truth}` : `; it is a ${truth}`}`;
+      $$(root, '[data-out="probs"] li').forEach((li, i) => {
+        li.querySelector("i")!.style.setProperty("--p", probs[i]!.toFixed(4));
+        li.classList.toggle("on", i === result.top);
+      });
+      paintSmall(grad, result.saliency.map(num), true);
+    } catch (error) {
+      if (mine === asking) out("conf").textContent = problem(error);
+    }
+  }
+
+  /** A test digit on the pad, drawn as its 8 × 8 counts. */
+  function showTest(i: number) {
+    if (!data) return;
+    const px = data.test.x.slice(i * 64, i * 64 + 64);
+    const W = pad.width;
+    ctx.fillStyle = "#050806";
+    ctx.fillRect(0, 0, W, W);
+    const cell = W / 10;
+    for (let k = 0; k < 64; k++) {
+      const v = px[k]! / 16;
+      ctx.fillStyle = `rgba(244,247,245,${v.toFixed(3)})`;
+      ctx.fillRect(cell + (k % 8) * cell, cell + Math.floor(k / 8) * cell, cell, cell);
+    }
+    inked = false;
+    shownTest = i;
+    void predict(px, data.test.y[i]);
+  }
+
+  // The confusion matrix: a square lists the test digits in it; a thumbnail puts one on the pad.
+  function wireMatrix() {
+    for (const b of $$<HTMLButtonElement>(root, ".cm-cell[data-t]"))
+      b.addEventListener("click", () => {
+        if (!data || !run) return;
+        const t = Number(b.dataset.t), p = Number(b.dataset.p);
+        const hits: number[] = [];
+        run.predicted.forEach((q, i) => q === p && data!.test.y[i] === t && hits.push(i));
+        const box = out("examples");
+        box.replaceChildren();
+        const head = document.createElement("p");
+        head.className = "micro";
+        head.textContent = `Written ${t}, read ${p}: ${fmt(hits.length)} test digit${hits.length === 1 ? "" : "s"}${hits.length > 24 ? ", the first 24 here" : ""}. Press one to put it on the pad.`;
+        box.append(head);
+        const row = document.createElement("div");
+        row.className = "thumbs";
+        for (const i of hits.slice(0, 24)) {
+          const tb = document.createElement("button");
+          tb.type = "button";
+          tb.className = "thumb";
+          tb.setAttribute("aria-label", `Test digit ${i + 1}, a ${t}: put it on the pad`);
+          const c = document.createElement("canvas");
+          c.width = c.height = 8;
+          paintSmall(c, data.test.x.slice(i * 64, i * 64 + 64));
+          tb.append(c);
+          tb.addEventListener("click", () => showTest(i));
+          row.append(tb);
+        }
+        box.append(row);
+        for (const o of $$(root, ".cm-cell")) o.classList.toggle("picked", o === b);
+      });
+  }
+
+  function showRun(r: Pick<DigitsRun, "weights" | "predicted" | "fingerprint" | "confusion" | "curve">) {
+    run = r;
+    const lastPoint = r.curve.at(-1)!;
+    out("test").textContent = pct(lastPoint.test);
+    out("train").textContent = pct(lastPoint.train);
+    out("right").textContent = fmt(r.confusion.reduce((n, row, i) => n + row[i]!, 0));
+    out("curve").innerHTML = accuracyCurve(r);
+    $(root, ".cm").outerHTML = confusionGrid(r);
+    out("examples").replaceChildren();
+    wireMatrix();
+    for (const fp of $$(root, '[data-out="fp"]')) fp.textContent = r.fingerprint;
+  }
+
+  trainBtn.addEventListener("click", async () => {
+    if (blocked(trainBtn) || !data) return;
+    hold(trainBtn, true);
+    root.setAttribute("data-busy", "");
+    out("status").textContent = `Training on ${fmt(data.train.y.length)} digits in this tab…`;
+    try {
+      const { result, ms } = await call<DigitsRun>(digitsRequest(data.train, data.test));
+      runs++;
+      showRun(result);
+      out("ms").textContent = `${(ms / 1000).toFixed(2)} s`;
+      out("ms-what").textContent = `${DIGITS.steps} steps of Adam, in this tab`;
+      const same = result.fingerprint === recordedFp;
+      out("status").innerHTML = `<b>Run ${runs}</b>: ${fmt(Math.round(ms))} ms in this tab. ${same ? `<span class="same">Weights identical to the ones the build trained, bit for bit.</span>` : `<span class="diff">The weights differ from the build's.</span>`}`;
+      latest.run = result;
+      document.dispatchEvent(new CustomEvent("ft:digits", { detail: result }));
+      if (shownTest !== null) showTest(shownTest);
+      else void predict(counts());
+    } catch (error) {
+      out("status").textContent = `${problem(error)} Press the button to try again.`;
+    } finally {
+      hold(trainBtn, false);
+      root.removeAttribute("data-busy");
+    }
+  });
+  $(root, '[data-act="clear"]').addEventListener("click", () => clear());
+  $(root, '[data-act="sample"]').addEventListener("click", () => data && showTest(Math.floor(Math.random() * data.test.y.length)));
+
+  new ResizeObserver(resize).observe(pad);
+  resize();
+  clear();
+  wireMatrix();
+  Promise.all([getJson<DigitsRun>(config.lab), getJson<{ train: { x: string; y: string }; test: { x: string; y: string } }>(config.digits)]).then(
+    ([recorded, packed]) => {
+      // The training set, two thirds of the digits, is wanted only to train: it is unpacked the first time
+      // it is, or before that in idle time, rather than as the figure opens mid-scroll.
+      let train: Digits | undefined;
+      data = {
+        test: unpackDigits(packed.test),
+        get train() {
+          return (train ??= unpackDigits(packed.train));
+        },
+      };
+      whenIdle(() => data!.train);
+      recordedFp = recorded.fingerprint;
+      if (!run) run = recorded;
+      showTest(0);
+    },
+    (error) => {
+      out("status").textContent = `${problem(error)} Reloading the page usually brings it back.`;
+    },
+  );
+}

@@ -1,0 +1,21 @@
+{
+  // The static build in `out/` (`bun run build`), served as Workers static
+  // assets at frankentorch.com. worker.js runs first: it sends www. to the apex,
+  // gives the WebAssembly engine its type, and lets browsers keep the
+  // content-hashed files under /assets/ for good.
+  "name": "frankentorch",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "frankentorch.com", "custom_domain": true },
+    { "pattern": "www.frankentorch.com", "custom_domain": true },
+  ],
+  "assets": {
+    "directory": "./out",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "not_found_handling": "404-page",
+  },
+}
