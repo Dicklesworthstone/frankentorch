@@ -292,7 +292,7 @@ export function raceSummary(run: RaceRun) {
   const top = order[0]!;
   return top.reached !== null
     ? `${top.name} first, in ${fmt(top.reached)} steps. ${done} of ${run.racers.length} under the line.`
-    : `No one under the line in ${fmt(run.steps)} steps; ${top.name} got closest.`;
+    : `${top.name} got closest in ${fmt(run.steps)} steps, to f = ${sci(top.last)}. A hard start: try one nearer a valley.`;
 }
 export const startText = (s: [number, number]) => `(${signed(String(s[0]))}, ${signed(String(s[1]))})`;
 
@@ -476,6 +476,7 @@ export function scheduleTicks(period: number, epochs: number) {
   return d;
 }
 export const scheduleRange = (s: Schedule) => `${rateText(s.first)} → ${rateText(s.last)}`;
+export const schedulePeak = (s: Schedule) => `peak ${rateText(s.peak)}, ends at ${rateText(s.last)}`;
 /** The schedule the figure opens on, whose call it shows. */
 export const SCHEDULE_FIRST = "OneCycleLR";
 /** The fifteen small multiples. The build writes them and the page rewrites their paths and numbers for each period. */
@@ -486,7 +487,7 @@ export function scheduleCards(run: ScheduleRun, selected: string = SCHEDULE_FIRS
     .map((s) => {
       const p = schedulePaths(s, run.lr);
       const { code, note } = scheduleCall(s);
-      return `<li><button type="button" class="sc" data-name="${s.name}" data-call="${attr(code)}" data-note="${attr(note)}" aria-pressed="${s.name === selected}"><span class="sc-name">${s.name}</span><svg viewBox="0 0 120 40" preserveAspectRatio="none" aria-hidden="true"><path class="tk" d="${ticks}"/><path class="ar" d="${p.area}"/><path class="ln" d="${p.line}"/>${s.watched.length ? `<path class="wt" d="${p.watched}"/>` : ""}</svg><span class="sc-range">${scheduleRange(s)}</span></button></li>`;
+      return `<li><button type="button" class="sc" data-name="${s.name}" data-call="${attr(code)}" data-note="${attr(note)}" data-peak="${attr(schedulePeak(s))}" aria-pressed="${s.name === selected}"><span class="sc-name">${s.name}</span><svg viewBox="0 0 120 40" preserveAspectRatio="none" aria-hidden="true"><path class="tk" d="${ticks}"/><path class="ar" d="${p.area}"/><path class="ln" d="${p.line}"/>${s.watched.length ? `<path class="wt" d="${p.watched}"/>` : ""}</svg><span class="sc-range">${scheduleRange(s)}</span></button></li>`;
     })
     .join("");
 }

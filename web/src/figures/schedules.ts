@@ -4,7 +4,7 @@
  * the fifteen curves, their numbers and the selected one's Rust are rewritten from its answer.
  */
 import { call } from "../client/engine";
-import { SCHEDULES, SCHEDULE_FIRST, rateText, scheduleCall, schedulePaths, scheduleRange, scheduleTicks, schedulesRequest, type ScheduleRun } from "../labs";
+import { SCHEDULES, SCHEDULE_FIRST, scheduleCall, schedulePeak, schedulePaths, scheduleRange, scheduleTicks, schedulesRequest, type ScheduleRun } from "../labs";
 import { $, $$, problem, slider } from "./lib";
 
 export default function schedules(root: HTMLElement) {
@@ -19,7 +19,7 @@ export default function schedules(root: HTMLElement) {
     const { code, note } = s ? scheduleCall(s) : { code: card.dataset.call ?? "", note: card.dataset.note ?? "" };
     out("call").textContent = code;
     out("note").textContent = note;
-    if (s) out("peak").textContent = `peak ${rateText(s.peak)}, ends at ${rateText(s.last)}`;
+    out("peak").textContent = s ? schedulePeak(s) : (card.dataset.peak ?? "");
   }
   function draw(r: ScheduleRun) {
     run = r;

@@ -2336,6 +2336,15 @@ button.cm-cell:hover,
   line-height: 1.45;
   color: var(--soft);
 }
+@media (max-width: 599px) {
+  .fig-race .nt-top .seg button {
+    padding-inline: 0.5rem;
+    font-size: 0.82rem;
+  }
+  .fig-race .nt-formula {
+    font-size: 0.78rem;
+  }
+}
 @media (max-width: 420px) {
   .rc-board button {
     grid-template-columns: 1.1rem 6.6rem minmax(1.5rem, 1fr) 4.9rem;

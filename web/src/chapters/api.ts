@@ -2,7 +2,7 @@ import { codebox, output, pairLines, snippet } from "../code";
 import * as facts from "../facts";
 import { escape } from "../layout";
 import { idle, listOf } from "../lookup";
-import { SCHEDULES, SCHEDULE_FIRST, rateText, scheduleCall, scheduleCards, type ScheduleRun } from "../labs";
+import { SCHEDULES, SCHEDULE_FIRST, scheduleCall, scheduleCards, schedulePeak, type ScheduleRun } from "../labs";
 import { chapterClose, chapterOpen, copy, figure, range, section, type Chapter } from "../parts";
 import { OTHER, families, squarify, type Tile } from "../treemap";
 
@@ -241,7 +241,7 @@ function schedulesFigure(run: ScheduleRun) {
     className: "fig-schedules",
     body: `<div class="sc-top">${range("period", "Period", SCHEDULES.min, SCHEDULES.max, 1, run.period, shown)}<p class="sc-axis micro">Learning rate, 0 to ${run.lr}, over ${run.epochs} epochs. Faint lines mark each period.</p></div>
 <ul class="sc-grid">${scheduleCards(run)}</ul>
-<div class="sc-detail"><p class="micro">The call, at a period of <span data-out="period">${run.period}</span> epochs · <span data-out="peak">peak ${rateText(first.peak)}, ends at ${rateText(first.last)}</span></p><code data-out="call">${escape(code)}</code><p class="sc-note" data-out="note">${escape(note)}</p></div>
+<div class="sc-detail"><p class="micro">The call, at a period of <span data-out="period">${run.period}</span> epochs · <span data-out="peak">${schedulePeak(first)}</span></p><code data-out="call">${escape(code)}</code><p class="sc-note" data-out="note">${escape(note)}</p></div>
 <p class="sc-status" data-out="status" aria-live="polite">Stepped through ${run.epochs} epochs when this site was built, by the same engine. Press a schedule to see its call.</p>`,
     note: `Each schedule drives \`SGD::new(params, ${run.lr}).momentum(0.9)\` and is read back with \`get_lr\` once an epoch. \`ReduceLROnPlateau\` watches a real loss, dashed: SGD training on the lab's narrow bowl at the rate the scheduler sets, ${SCHEDULES.steps_per_epoch} steps an epoch.`,
   });

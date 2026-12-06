@@ -150,7 +150,7 @@ function raceFigure(o: LabInput) {
 <div class="rc-plot"><canvas class="rc-bg" width="640" height="640" aria-hidden="true"></canvas><canvas class="rc-fg" width="640" height="640" tabindex="0" aria-label="Contours of the surface with every optimizer's path. Tap or click to race from that point; with the keyboard, the arrow keys move the start and Enter races."></canvas><noscript><p>The plot needs JavaScript.</p></noscript></div>
 <div class="rc-side">
 <p class="rc-head micro"><span>Step <b data-out="step">${fmt(run.steps)}</b> of ${fmt(run.steps)}</span><span>from <b data-out="start">${startText(run.start)}</b></span><span>finish <b class="f">f &lt; 10⁻⁴</b></span></p>
-<ol class="rc-board" data-out="board" aria-label="Standings">${raceRows(run)}</ol>
+<ol class="rc-board" data-out="board" data-run="${run.fingerprint}" aria-label="Standings">${raceRows(run)}</ol>
 <p class="rc-legend">${families}</p>
 <p class="rc-sum" data-out="summary" aria-live="polite">${raceSummary(run)}</p>
 </div>
@@ -297,7 +297,7 @@ function render(o: LabInput) {
       id: "race",
       eyebrow: "Every optimizer",
       title: "Fifteen optimizers, *one race*.",
-      kicker: "SGD to Muon, Adam to LBFGS: every optimizer in ft-optim starts from the same point on the same surface. The engine runs all fifteen in this tab and the board keeps score.",
+      kicker: "SGD to Muon, Adam to LBFGS: every optimizer in ft-optim starts from the same point on the same surface, and the board keeps score. Tap anywhere and the engine races all fifteen from there, in this tab.",
       body: raceFigure(o),
     }),
     chapterClose,

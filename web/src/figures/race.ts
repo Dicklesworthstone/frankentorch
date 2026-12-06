@@ -9,7 +9,7 @@
 import { call, config } from "../client/engine";
 import { RACE, RACE_FIRST, RACE_SURFACES, fmt, progress, raceResult, raceRows, raceRequest, raceSummary, racerOf, standings, startText, type RaceRun, type RaceSurface, type Racer } from "../labs";
 import { contours } from "./contours";
-import { $, $$, getJson, problem, reduced, segmented } from "./lib";
+import { $, $$, getJson, problem, reduced, segmented, slot } from "./lib";
 
 const num = (v: number | string) => (typeof v === "number" ? v : Number(v));
 /** How long a race takes to play: early steps go by slowly, where the fast ones finish. */
@@ -116,8 +116,9 @@ export default function race(root: HTMLElement) {
       ctx.lineTo(mx, my + 8 * u);
     }
     ctx.stroke();
-    ctx.lineJoin = "round";
-    ctx.lineCap = "round";
+    // Bevelled joins look the same at this width and cost the rasterizer much less than round ones.
+    ctx.lineJoin = "bevel";
+    ctx.lineCap = "butt";
     // Last place first, so the leaders are drawn on top; a chosen racer above everyone.
     const order = [...lanesNow].reverse();
     if (solo) order.sort((x, y) => Number(x.r.name === solo) - Number(y.r.name === solo));
@@ -128,10 +129,18 @@ export default function race(root: HTMLElement) {
       ctx.strokeStyle = l.colour;
       ctx.lineWidth = (l.r.name === solo ? 3 : 1.8) * u;
       ctx.beginPath();
+      // A racer that has settled puts hundreds of steps on one spot: a point within a pixel of the last
+      // one drawn adds nothing to the line, so it is left out (the last point never is).
+      const [x0, x1, y0, y1] = win();
+      const sx = W / (x1 - x0), sy = H / (y1 - y0);
+      let lx = NaN, ly = NaN;
       for (let i = 0; i <= k; i++) {
-        const [x, y] = toPx(l.a[i]!, l.b[i]!);
+        const x = Math.min(1e5, Math.max(-1e5, (l.a[i]! - x0) * sx)), y = Math.min(1e5, Math.max(-1e5, (y1 - l.b[i]!) * sy));
+        if (i && i < k && Math.abs(x - lx) + Math.abs(y - ly) < 1) continue;
         if (i) ctx.lineTo(x, y);
         else ctx.moveTo(x, y);
+        lx = x;
+        ly = y;
       }
       ctx.stroke();
       const [hx, hy] = toPx(l.a[k]!, l.b[k]!);
@@ -213,8 +222,12 @@ export default function race(root: HTMLElement) {
     cancelAnimationFrame(anim);
     run = r;
     lanesNow = lanes(r);
-    board.innerHTML = raceRows(r);
-    rows = $$<HTMLElement>(board, "li");
+    // The board the build wrote is this run's already.
+    if (board.dataset.run !== r.fingerprint || !rows.length) {
+      if (board.dataset.run !== r.fingerprint) board.innerHTML = raceRows(r);
+      board.dataset.run = r.fingerprint;
+      rows = $$<HTMLElement>(board, "li");
+    }
     if (solo && !rows.some((row) => row.dataset.name === solo)) solo = null;
     for (const row of rows) row.querySelector("button")!.setAttribute("aria-pressed", String(row.dataset.name === solo));
     out("start").textContent = startText(r.start);
@@ -222,13 +235,15 @@ export default function race(root: HTMLElement) {
     if (!play || reduced) {
       playing = false;
       step = r.steps;
-      draw();
       paintBoard(true);
       out("summary").textContent = raceSummary(r);
+      // The paths in a frame of their own, apart from the work of taking the run in.
+      slot(draw);
       return;
     }
     playing = true;
     root.setAttribute("data-playing", "");
+    out("summary").textContent = `All fifteen racing from ${startText(r.start)}…`;
     elapsed = 0;
     step = 0;
     paintBoard(false);

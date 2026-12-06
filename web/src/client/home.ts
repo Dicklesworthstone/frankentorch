@@ -1,4 +1,6 @@
 /** The home page's behaviour: entrances, the chapter marker, and figures that load as they come near. */
+import { fresh } from "../figures/lib";
+
 const figures: Record<string, () => Promise<{ default: (root: HTMLElement) => void }>> = {
   trainer: () => import("../figures/trainer"),
   pair: () => import("../figures/pair"),
@@ -16,11 +18,10 @@ const figures: Record<string, () => Promise<{ default: (root: HTMLElement) => vo
   schedules: () => import("../figures/schedules"),
 };
 
-async function mount(el: HTMLElement) {
-  const load = figures[el.dataset.fig!];
-  if (!load) return;
+async function mount(el: HTMLElement, loading: ReturnType<(typeof figures)[string]> | undefined) {
+  if (!loading) return;
   try {
-    (await load()).default(el);
+    (await loading).default(el);
     el.dataset.ready = "";
   } catch (error) {
     console.error(`Figure ${el.dataset.fig} did not start`, error);
@@ -31,13 +32,31 @@ async function mount(el: HTMLElement) {
   }
 }
 
+// Figures that come near together mount one at a time, each in a frame of its own: starting several in
+// one frame can make that frame long on a slow phone. Their code downloads meanwhile, all at once.
+const queue: [HTMLElement, ReturnType<(typeof figures)[string]> | undefined][] = [];
+let mounting = false;
+async function pump() {
+  mounting = true;
+  while (queue.length) {
+    await fresh();
+    const [el, loading] = queue.shift()!;
+    await mount(el, loading);
+  }
+  mounting = false;
+}
 const near = new IntersectionObserver(
   (entries) => {
     for (const e of entries) {
       if (!e.isIntersecting) continue;
       near.unobserve(e.target);
-      void mount(e.target as HTMLElement);
+      const el = e.target as HTMLElement;
+      const loading = figures[el.dataset.fig!]?.();
+      // A failed download is reported when its figure's turn comes.
+      loading?.catch(() => {});
+      queue.push([el, loading]);
     }
+    if (!mounting && queue.length) void pump();
   },
   { rootMargin: "900px 0px" },
 );

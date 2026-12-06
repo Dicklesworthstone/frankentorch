@@ -11,14 +11,19 @@ const PLAY_MS = 6000;
 const DARK = [11, 9, 24] as const;
 
 /** Bytes in base64 as an array. */
-const bytes = (b64: string) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+function bytes(b64: string) {
+  const s = atob(b64);
+  const a = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) a[i] = s.charCodeAt(i);
+  return a;
+}
 
-/** A colour for each byte: grey levels, or orange below zero and teal above for a kernel whose outputs straddle it. */
-function palette(range: [number, number] | null): Uint8ClampedArray {
-  const lut = new Uint8ClampedArray(256 * 4);
+/** A colour for each byte, as one 32-bit pixel: grey levels, or orange below zero and teal above for a kernel whose outputs straddle it. */
+function palette(range: [number, number] | null): Uint32Array {
+  const bytes = new Uint8ClampedArray(256 * 4);
   const mix = (to: readonly number[], t: number, i: number) => {
-    for (let c = 0; c < 3; c++) lut[4 * i + c] = DARK[c]! + (to[c]! - DARK[c]!) * t;
-    lut[4 * i + 3] = 255;
+    for (let c = 0; c < 3; c++) bytes[4 * i + c] = DARK[c]! + (to[c]! - DARK[c]!) * t;
+    bytes[4 * i + 3] = 255;
   };
   for (let i = 0; i < 256; i++) {
     if (!range) {
@@ -30,7 +35,8 @@ function palette(range: [number, number] | null): Uint8ClampedArray {
     const t = v / Math.max(Math.abs(lo), Math.abs(hi), 1e-12);
     mix(t >= 0 ? [120, 240, 210] : [255, 150, 60], Math.abs(t) ** 0.7, i);
   }
-  return lut;
+  // ImageData is RGBA in memory order, so a 32-bit view of these bytes is a pixel per entry on any machine.
+  return new Uint32Array(bytes.buffer);
 }
 
 export default function filter(root: HTMLElement) {
@@ -48,14 +54,18 @@ export default function filter(root: HTMLElement) {
   /** How long the engine took for each run made in this tab. */
   const took = new WeakMap<FilterRun, number>();
   let run: FilterRun | undefined;
-  let lut = palette(null);
+  const grey = palette(null);
+  let lut = grey;
   let frameShown = -1;
   let stepShown = -1;
+  /** The run whose pictures, target kernel and loss curve are on the page; at first, the one the build wrote. */
+  let statics: FilterRun | undefined;
 
-  function paint(canvas: HTMLCanvasElement, values: Uint8Array, colours: Uint8ClampedArray) {
+  function paint(canvas: HTMLCanvasElement, values: Uint8Array, colours: Uint32Array) {
     const ctx = canvas.getContext("2d")!;
     const img = ctx.createImageData(canvas.width, canvas.height);
-    for (let i = 0; i < values.length; i++) img.data.set(colours.subarray(4 * values[i]!, 4 * values[i]! + 4), 4 * i);
+    const px = new Uint32Array(img.data.buffer);
+    for (let i = 0; i < values.length; i++) px[i] = colours[values[i]!]!;
     ctx.putImageData(img, 0, 0);
   }
   const picture = (which: FilterImage): Picture => {
@@ -101,14 +111,21 @@ export default function filter(root: HTMLElement) {
   function show(r: FilterRun, play: boolean) {
     cancelAnimationFrame(anim);
     run = r;
-    lut = palette(signedKernel(r.kernel) ? r.range : null);
-    paint(pic("input"), bytes(data!.pictures[image].pixels), palette(null));
-    paint(pic("target"), bytes(r.target), lut);
-    out("target-k").innerHTML = kernelCells(r.kernel);
-    out("long").textContent = KERNELS[kernel].long;
-    curve.setAttribute("d", lossPath(r.losses));
+    if (statics !== r) {
+      lut = palette(signedKernel(r.kernel) ? r.range : null);
+      paint(pic("input"), bytes(data!.pictures[image].pixels), grey);
+      paint(pic("target"), bytes(r.target), lut);
+      // The build wrote the first run's kernel, name and curve into the page already.
+      if (r !== data!.run || statics) {
+        out("target-k").innerHTML = kernelCells(r.kernel);
+        out("long").textContent = KERNELS[kernel].long;
+        curve.setAttribute("d", lossPath(r.losses));
+      }
+      statics = r;
+      frameShown = -1;
+    }
     root.dataset.fp = r.fingerprint;
-    frameShown = stepShown = -1;
+    stepShown = -1;
     if (!play || reduced) {
       playing = false;
       root.removeAttribute("data-playing");
@@ -142,6 +159,7 @@ export default function filter(root: HTMLElement) {
   function resume() {
     if (!playing || !onScreen) return;
     cancelAnimationFrame(anim);
+    since = performance.now();
     anim = requestAnimationFrame((now) => {
       since = now;
       frame(now);

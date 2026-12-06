@@ -12,13 +12,46 @@ export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** An error as the sentence a figure shows. The engine's errors are written to be shown as they are. */
 export const problem = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-/** Fetches a JSON file the build emitted; a failed download rejects with a sentence. */
+/**
+ * Runs `fn` in a frame of its own: jobs wait in one queue shared by the page, and one runs just after each
+ * frame is drawn. Work that would otherwise pile into one frame (figures mounting together, data files
+ * arriving together) is spread over several, so no single frame grows long on a slow phone.
+ */
+const jobs: (() => void)[] = [];
+let pumping = false;
+export function slot(fn: () => void) {
+  jobs.push(fn);
+  if (pumping) return;
+  pumping = true;
+  const next = () =>
+    requestAnimationFrame(() =>
+      setTimeout(() => {
+        try {
+          jobs.shift()?.();
+        } finally {
+          // A job that throws still hands the next frame to the one after it.
+          if (jobs.length) next();
+          else pumping = false;
+        }
+      }, 0),
+    );
+  next();
+}
+/** Resolves in a slot: code after `await fresh()` runs in a frame of its own. */
+export const fresh = () => new Promise<void>((resolve) => slot(resolve));
+
+/**
+ * Fetches a JSON file the build emitted; a failed download rejects with a sentence. The caller hears back in
+ * a frame after the one that parsed the file, so parsing it and putting it on the page never share a frame.
+ */
 export async function getJson<T>(url: string): Promise<T> {
   const res = await fetch(url).catch(() => {
     throw Error("A data file didn't download.");
   });
   if (!res.ok) throw Error(`A data file didn't download (HTTP ${res.status}).`);
-  return res.json() as Promise<T>;
+  const data = (await res.json()) as T;
+  await fresh();
+  return data;
 }
 
 /** Wires a segmented control: clicking a button presses it and reports its value. */
