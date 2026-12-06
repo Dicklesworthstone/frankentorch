@@ -27,12 +27,23 @@ export default function digits(root: HTMLElement) {
   let inked = false;
   let last: [number, number] | null = null;
   let shownTest: number | null = null;
+  // Sizing the canvas wipes it. What it showed is put back at the new size, so turning a phone or resizing
+  // the window keeps the test digit or the drawing on the pad, with its reading beside it.
   const resize = () => {
     const px = Math.round(pad.clientWidth * Math.min(2, devicePixelRatio || 1));
-    if (px && pad.width !== px) {
-      pad.width = pad.height = px;
-      clear(false);
+    if (!px || pad.width === px) return;
+    let ink: HTMLCanvasElement | null = null;
+    if (inked && shownTest === null) {
+      ink = document.createElement("canvas");
+      ink.width = pad.width;
+      ink.height = pad.height;
+      ink.getContext("2d")!.drawImage(pad, 0, 0);
     }
+    pad.width = pad.height = px;
+    ctx.fillStyle = "#050806";
+    ctx.fillRect(0, 0, px, px);
+    if (shownTest !== null) paintTest(shownTest);
+    else if (ink) ctx.drawImage(ink, 0, 0, px, px);
   };
   function clear(update = true) {
     ctx.fillStyle = "#050806";
@@ -162,10 +173,9 @@ export default function digits(root: HTMLElement) {
     }
   }
 
-  /** A test digit on the pad, drawn as its 8 × 8 counts. */
-  function showTest(i: number) {
-    if (!data) return;
-    const px = data.test.x.slice(i * 64, i * 64 + 64);
+  /** Draws test digit `i` on the pad as its 8 × 8 counts, and returns the counts. */
+  function paintTest(i: number) {
+    const px = data!.test.x.slice(i * 64, i * 64 + 64);
     const W = pad.width;
     ctx.fillStyle = "#050806";
     ctx.fillRect(0, 0, W, W);
@@ -175,6 +185,13 @@ export default function digits(root: HTMLElement) {
       ctx.fillStyle = `rgba(244,247,245,${v.toFixed(3)})`;
       ctx.fillRect(cell + (k % 8) * cell, cell + Math.floor(k / 8) * cell, cell, cell);
     }
+    return px;
+  }
+
+  /** A test digit on the pad, and what the network reads it as. */
+  function showTest(i: number) {
+    if (!data) return;
+    const px = paintTest(i);
     inked = false;
     shownTest = i;
     void predict(px, data.test.y[i]);
