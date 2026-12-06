@@ -39,6 +39,8 @@ export default function digits(root: HTMLElement) {
       ink.height = pad.height;
       ink.getContext("2d")!.drawImage(pad, 0, 0);
     }
+    // A stroke under way goes on from the same spot on the pad, at the new size.
+    if (last) last = [(last[0] * px) / pad.width, (last[1] * px) / pad.height];
     pad.width = pad.height = px;
     ctx.fillStyle = "#050806";
     ctx.fillRect(0, 0, px, px);
@@ -51,18 +53,27 @@ export default function digits(root: HTMLElement) {
     inked = false;
     shownTest = null;
     if (update) {
+      // An answer still on its way is for what was just wiped: it must not fill the read-out again.
+      asking++;
       paintSmall(seen, null);
       paintSmall(grad, null);
       setText(out("top"), UNREAD.top);
       setText(out("conf"), UNREAD.conf);
-      for (const li of $$(root, '[data-out="probs"] li')) li.querySelector("i")!.style.setProperty("--p", "0");
+      for (const li of $$(root, '[data-out="probs"] li')) {
+        li.querySelector("i")!.style.setProperty("--p", "0");
+        li.classList.remove("on");
+      }
     }
   }
   const at = (e: PointerEvent): [number, number] => {
     const r = pad.getBoundingClientRect();
     return [((e.clientX - r.left) / r.width) * pad.width, ((e.clientY - r.top) / r.height) * pad.height];
   };
+  // One pen at a time: the primary pointer, pressed with its main button. A second finger would otherwise
+  // join the two strokes with a line, and a right click would start a stroke its context menu can leave
+  // unfinished.
   pad.addEventListener("pointerdown", (e) => {
+    if (!e.isPrimary || e.button !== 0) return;
     if (shownTest !== null) clear();
     drawing = true;
     last = at(e);
@@ -70,14 +81,14 @@ export default function digits(root: HTMLElement) {
     stroke(last, last);
   });
   pad.addEventListener("pointermove", (e) => {
-    if (!drawing || !last) return;
+    if (!drawing || !last || !e.isPrimary) return;
     const p = at(e);
     stroke(last, p);
     last = p;
     soon();
   });
-  const end = () => {
-    if (!drawing) return;
+  const end = (e: PointerEvent) => {
+    if (!drawing || !e.isPrimary) return;
     drawing = false;
     last = null;
     void predict(counts());
@@ -288,7 +299,9 @@ export default function digits(root: HTMLElement) {
       whenIdle(() => data!.train);
       recordedFp = recorded.fingerprint;
       if (!run) run = recorded;
-      showTest(0);
+      // A drawing begun before the files arrived is kept, and read now; otherwise the pad opens on a test digit.
+      if (inked) void predict(counts());
+      else showTest(0);
     },
     (error) => {
       out("status").textContent = `${problem(error)} Reloading the page usually brings it back.`;

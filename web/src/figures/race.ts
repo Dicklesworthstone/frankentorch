@@ -278,7 +278,8 @@ export default function race(root: HTMLElement) {
         show(result, true);
       }
     } catch (error) {
-      if (mine === ticket) out("summary").textContent = problem(error);
+      // Not written over another surface picked meanwhile, whose own run is on show.
+      if (mine === ticket && s === surface) out("summary").textContent = problem(error);
     } finally {
       if (mine === ticket) root.removeAttribute("data-busy");
     }
@@ -332,8 +333,11 @@ export default function race(root: HTMLElement) {
     else {
       cancelAnimationFrame(anim);
       playing = false;
+      root.removeAttribute("data-playing");
       run = undefined;
       draw();
+      // The start this surface is raced from, not the last surface's, while the engine runs it.
+      setText(out("start"), startText(RACE_SURFACES[surface].start));
       void raceFrom(surface, RACE_SURFACES[surface].start);
     }
   });
@@ -348,7 +352,8 @@ export default function race(root: HTMLElement) {
   new ResizeObserver(() => {
     cssWidth = fg.clientWidth;
     const W = Math.round(cssWidth * Math.min(2, devicePixelRatio || 1));
-    if (!W || (fg.width === W && fg.height === W)) return;
+    // Unresized, the map may still be wanted: it waits for a width, and the canvas may already have this one.
+    if (!W || (fg.width === W && fg.height === W)) return prepare();
     fg.width = fg.height = bg.width = bg.height = W;
     map = undefined;
     prepare();
@@ -357,9 +362,12 @@ export default function race(root: HTMLElement) {
 
   getJson<RaceRun>(config.race).then(
     (recorded) => {
-      runs[RACE_FIRST] = recorded;
-      fields[RACE_FIRST] = { field: recorded.field, grid: recorded.grid };
+      // A race run in this tab before the file arrived is kept, and so is a surface picked meanwhile:
+      // the file fills in only what is missing.
+      runs[RACE_FIRST] ??= recorded;
+      fields[RACE_FIRST] ??= { field: recorded.field, grid: recorded.grid };
       prepare();
+      if (run || surface !== RACE_FIRST) return;
       // The board in the page is this run at its finish; the paths join it, and the race plays once it is in view.
       show(recorded, false);
       let first = true;

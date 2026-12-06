@@ -93,7 +93,6 @@
 }
 @media (max-width: 599px) {
   .pill .wide-only,
-  .pill .wide-only + i,
   .pill i:has(+ .wide-only) {
     display: none;
   }
@@ -594,9 +593,6 @@
   margin-bottom: 0.9rem;
   color: var(--muted);
 }
-.kick.small .joint {
-  --c: var(--chapter);
-}
 .kick.small .num {
   color: var(--chapter);
   letter-spacing: 0.04em;
@@ -1073,9 +1069,6 @@
 .glance .code .hot {
   fill: #fff;
 }
-.glance .code .k {
-  fill: var(--sky);
-}
 .glance .wire path {
   fill: none;
   stroke: var(--line-3);
@@ -1143,9 +1136,6 @@
   fill: var(--bad);
   font-weight: 700;
 }
-.glance .axis {
-  stroke: var(--line-3);
-}
 .glance rect.fast {
   fill: var(--lime);
 }
@@ -1159,25 +1149,16 @@
   fill: var(--lime);
   font-weight: 700;
 }
-.glance rect.slow {
-  fill: var(--bad);
-}
-.glance rect.even {
-  fill: var(--soft);
-}
-.glance .ends text {
-  fill: var(--faint);
-}
 .glance .ink {
   fill: #f4f7f5;
 }
 .glance .dg {
   fill: var(--faint);
 }
-.glance .bar {
+.glance .prob {
   fill: var(--line-3);
 }
-.glance .bar.on {
+.glance .prob.on {
   fill: var(--chapter);
 }
 
@@ -2013,10 +1994,8 @@ button.cm-cell:hover,
   }
 }
 .nt-plot {
-  max-width: 40rem;
-}
-.nt-plot {
   position: relative;
+  max-width: 40rem;
 }
 .nt-plot canvas {
   display: block;
@@ -2375,9 +2354,16 @@ button.cm-cell:hover,
   min-width: 3ch;
   text-align: right;
 }
-/* The sentence under the filter lab is shorter while a run plays; its room stays. */
+/* The sentence under the filter lab is shorter while a run plays; its room stays. Three lines hold the
+   finished sentence down to a 355 px window; below 375 px the room is four, so the run the figure plays
+   when it mounts doesn't shrink and regrow it. */
 .fig-filter .lab-status {
   min-height: 4.35em;
+}
+@media (max-width: 374px) {
+  .fig-filter .lab-status {
+    min-height: 5.8em;
+  }
 }
 .rc-board {
   display: grid;
@@ -3232,6 +3218,10 @@ code.spark path {
     stroke-dashoffset: 10;
   }
 }
+/* The graph's nodes share the class `node` with the stack's buttons, but nothing here is pressed. */
+.tape-graph .node {
+  cursor: default;
+}
 .tape-graph .node rect {
   fill: #0c1712;
   paint-order: stroke;
@@ -3732,8 +3722,7 @@ code.spark path {
 .flow-box.f-cmp {
   border-color: color-mix(in srgb, var(--chapter) 45%, transparent);
 }
-.flow-ic,
-.p-ic {
+.flow-ic {
   display: inline-grid;
   place-items: center;
   width: 2.2rem;
@@ -3742,8 +3731,7 @@ code.spark path {
   background: color-mix(in srgb, var(--chapter) 14%, transparent);
   color: var(--chapter);
 }
-.flow-ic svg,
-.p-ic svg {
+.flow-ic svg {
   width: 1.2rem;
   height: 1.2rem;
 }
@@ -4373,14 +4361,6 @@ code.spark path {
   background: linear-gradient(90deg, rgb(166 227 74 / 0.5), var(--lime));
   box-shadow: 0 0 14px -2px rgb(166 227 74 / 0.6);
 }
-.win-story {
-  font-size: 0.86rem;
-  line-height: 1.5;
-  color: var(--soft);
-}
-.win-story b {
-  color: var(--lime);
-}
 .win-detail {
   font-size: 0.86rem;
   line-height: 1.5;
@@ -4463,7 +4443,7 @@ code.spark path {
 .way-in .codebox {
   min-width: 0;
 }
-/* Where it stands: what works and what doesn't yet, side by side. */
+/* What you get: to train, and to ship, side by side. */
 .can {
   display: grid;
   gap: 1rem;
@@ -4479,16 +4459,9 @@ code.spark path {
   border-radius: 1.1rem;
   background: linear-gradient(170deg, rgb(74 222 128 / 0.06), transparent 55%);
 }
-.can-col.no {
-  border-color: rgb(251 113 133 / 0.25);
-  background: linear-gradient(170deg, rgb(251 113 133 / 0.06), transparent 55%);
-}
 .can-col .micro {
   margin-bottom: 0.6rem;
   color: var(--ok);
-}
-.can-col.no .micro {
-  color: var(--bad);
 }
 .can-col li {
   display: flex;
@@ -4510,9 +4483,6 @@ code.spark path {
   margin-top: 0.12rem;
   color: var(--ok);
 }
-.can-col.no li svg {
-  color: var(--bad);
-}
 .users {
   display: grid;
   gap: 0.8rem;
@@ -4531,7 +4501,8 @@ code.spark path {
   }
 }
 .users a {
-  display: block;
+  display: flex;
+  flex-direction: column;
   height: 100%;
   padding: 1.1rem 1.2rem 1.2rem;
   border: 1px solid var(--line);
@@ -4541,10 +4512,6 @@ code.spark path {
 }
 .users a:hover {
   border-color: color-mix(in srgb, var(--chapter) 60%, transparent);
-}
-.users a {
-  display: flex;
-  flex-direction: column;
 }
 .users .micro {
   margin-bottom: 0.45rem;

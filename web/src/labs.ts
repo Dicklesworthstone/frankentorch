@@ -153,7 +153,7 @@ const n = (v: number | string) => (typeof v === "number" ? v : Number(v));
 /** A small number the way the readouts write it: 2.1e-5, or 0.031 from 0.01 up. */
 export const sci = (v: number | string) => {
   const x = n(v);
-  if (!Number.isFinite(x)) return x > 0 ? "∞" : String(x);
+  if (!Number.isFinite(x)) return Number.isNaN(x) ? "NaN" : x > 0 ? "∞" : "−∞";
   if (x === 0) return "0";
   return Math.abs(x) >= 0.01 && Math.abs(x) < 1000 ? String(Number(x.toPrecision(2))) : x.toExponential(1);
 };
@@ -273,7 +273,9 @@ export function progress(f0: number, best: number, target: number) {
   if (!Number.isFinite(best) || best >= f0) return 0;
   return Math.min(1, Math.log(f0 / best) / Math.log(f0 / target));
 }
-export const raceResult = (r: Racer) => (r.reached !== null ? `${fmt(r.reached)} steps` : `f ${sci(r.last)}`);
+/** A count of steps: "1 step", "23 steps". A start clicked next to a valley can finish in one. */
+const stepCount = (k: number) => `${fmt(k)} step${k === 1 ? "" : "s"}`;
+export const raceResult = (r: Racer) => (r.reached !== null ? stepCount(r.reached) : `f ${sci(r.last)}`);
 /** The board's rows, in finishing order, each at its finish. The build writes them and the page rewrites them for each run. */
 export function raceRows(run: RaceRun) {
   return standings(run)
@@ -282,7 +284,7 @@ export function raceRows(run: RaceRun) {
       const p = progress(f0, n(r.best), run.target);
       const lr = `lr ${r.lr}`;
       // The button is named by what it shows, so speech input can say it; the rest is screen-reader text.
-      const detail = `${["st", "nd", "rd"][i] ?? "th"} place, ${r.reached !== null ? `under the line in ${fmt(r.reached)} steps` : `ended at f = ${sci(r.last)}`}. Show its path alone.`;
+      const detail = `${["st", "nd", "rd"][i] ?? "th"} place, ${r.reached !== null ? `under the line in ${stepCount(r.reached)}` : `ended at f = ${sci(r.last)}`}. Show its path alone.`;
       return `<li style="--c:${racerOf(r.name).colour}" data-name="${r.name}"${r.reached !== null ? " data-in" : ""}><button type="button" aria-pressed="false"><span class="rk">${i + 1}</span><span class="nm"><b>${r.name}</b><small>${lr}</small></span><span class="tr" aria-hidden="true"><i style="transform:scaleX(${p.toFixed(4)})"></i></span><span class="rs">${raceResult(r)}</span><span class="sr">: ${i + 1}${detail}</span></button></li>`;
     })
     .join("");
@@ -293,8 +295,8 @@ export function raceSummary(run: RaceRun) {
   const done = order.filter((r) => r.reached !== null).length;
   const top = order[0]!;
   return top.reached !== null
-    ? `${top.name} first, in ${fmt(top.reached)} steps. ${done} of ${run.racers.length} under the line.`
-    : `${top.name} got closest in ${fmt(run.steps)} steps, to f = ${sci(top.last)}. A hard start: try one nearer a valley.`;
+    ? `${top.name} first, in ${stepCount(top.reached)}. ${done} of ${run.racers.length} under the line.`
+    : `${top.name} got closest in ${stepCount(run.steps)}, to f = ${sci(top.last)}. A hard start: try one nearer a valley.`;
 }
 export const startText = (s: [number, number]) => `(${signed(String(s[0]))}, ${signed(String(s[1]))})`;
 
@@ -507,7 +509,8 @@ export function newtonReadouts(run: NewtonRun) {
     "n-steps": String(run.newton.length - 1),
     "n-f": num(last.f) === 0 ? "0" : num(last.f).toExponential(1),
     "g-steps": fmt(run.gd_steps),
-    "g-f": num(gl[2]) < 1e-10 ? num(gl[2]).toExponential(1) : num(gl[2]).toPrecision(2),
+    // A start on the minimum itself gives f = 0 on both sides, written alike.
+    "g-f": num(gl[2]) === 0 ? "0" : num(gl[2]) < 1e-10 ? num(gl[2]).toExponential(1) : num(gl[2]).toPrecision(2),
     /** The Hessian at Newton's first step, as the cells of a 2 × 2 grid: whole numbers from 100 up. */
     hessian: run.newton[0]!.hessian
       .map(num)

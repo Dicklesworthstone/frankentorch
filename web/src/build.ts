@@ -104,11 +104,6 @@ const inplace = await engine<import("./chapters/guards").Inplace>({ op: "inplace
 // The lab: a classifier trained on the real handwriting, and Newton against gradient descent on both surfaces.
 const digits = loadDigits();
 const digitsRun = await engine<DigitsRun>(digitsRequest(digits.train, digits.test));
-// The page says PyTorch reads this network as the engine does; that was checked for these weights only.
-if (digitsRun.fingerprint !== PYTORCH_CHECK.fingerprint)
-  throw Error(
-    `The lab's network is now ${digitsRun.fingerprint}, not ${PYTORCH_CHECK.fingerprint}, the one checked in PyTorch. Build, run tools/check_pytorch.py, and update PYTORCH_CHECK in labs.ts.`,
-  );
 const sample = await engine<Prediction>({ op: "digits_predict", weights: digitsRun.weights, image: digits.test.x.slice(0, 64) });
 const newtonRuns = Object.fromEntries(
   await Promise.all((Object.keys(SURFACES) as Surface[]).map(async (s) => [s, await engine<NewtonRun>(newtonRequest(s))] as const)),
@@ -118,6 +113,14 @@ const raceRun = await engine<RaceRun>(raceRequest(RACE_FIRST));
 const pictures: Record<FilterImage, Picture> = { digits: mosaic(digits.test), mascot: loadMascot() };
 const filterRun = await engine<FilterRun>(filterRequest(pictures[FILTER_FIRST.image], FILTER_FIRST.kernel));
 const schedulesRun = await engine<ScheduleRun>(schedulesRequest());
+// The page says every optimizer and every scheduler in ft-optim runs live; the build stops if ft-optim
+// gains one the race or the schedules don't run.
+for (const [what, ran, all] of [
+  ["optimizers in the race", raceRun.racers.map((r) => r.name), facts.optimizers],
+  ["schedulers", schedulesRun.schedules.map((s) => s.name), facts.schedulers],
+] as const)
+  if ([...ran].sort().join() !== [...all].sort().join())
+    throw Error(`The engine runs ${what} ${[...ran].sort().join(", ")}, but ft-optim has ${[...all].sort().join(", ")}; update RACERS in labs.ts or SCHEDULERS in the engine.`);
 console.log(`Engine ran ${9 + Object.keys(newtonRuns).length} requests in ${(performance.now() - t0).toFixed(0)} ms.`);
 const filterData: FilterData = {
   pictures: Object.fromEntries(
@@ -162,6 +165,12 @@ const labFiles = {
   safetensors: hashed("frankentorch-digits", "safetensors", Buffer.from(digitsRun.safetensors, "base64")),
   onnx: hashed("frankentorch-digits", "onnx", Buffer.from(digitsRun.onnx, "base64")),
 };
+// The page says PyTorch reads this network as the engine does; that was checked for these weights only.
+// The check runs on the files just written, so they are written before the build stops for a new network.
+if (digitsRun.fingerprint !== PYTORCH_CHECK.fingerprint)
+  throw Error(
+    `The lab's network is now ${digitsRun.fingerprint}, not ${PYTORCH_CHECK.fingerprint}, the one checked in PyTorch. Run tools/check_pytorch.py on the files this build just wrote (${config.lab}, ${labFiles.safetensors}, ${labFiles.onnx}), and update PYTORCH_CHECK in labs.ts.`,
+  );
 
 /* ---------- Files, before the pages that point at them ---------- */
 cpSync(join(root, "static"), out, { recursive: true });

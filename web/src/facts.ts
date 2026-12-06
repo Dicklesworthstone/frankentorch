@@ -20,7 +20,11 @@ function walk(dir: string, out: string[] = []): string[] {
 const read = (path: string) => readFileSync(path, "utf8");
 const lines = (text: string) => text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
 
-/** A file without its top-level `#[cfg(test)] mod …` block, so test helpers don't count as API. */
+/**
+ * A file up to its first top-level `#[cfg(test)] mod …`, so test helpers don't count as API. Everything
+ * after that line goes too: the crates read for the API keep their test module last. (ft-conformance
+ * doesn't, but only its unsafe-code attributes are read through this, and it forbids unsafe code.)
+ */
 function withoutTests(text: string): string {
   const marker = "\n#[cfg(test)]\n";
   let from = 0;
@@ -100,7 +104,9 @@ export const onnxActivations = need(variants("OnnxActivation").filter((v) => v !
 
 /* ---------- Tests and fuzzing ---------- */
 const allRust = walk(crates);
-export const tests =allRust.reduce((n, p) => n + (read(p).match(/#\[test\]/g)?.length ?? 0), 0);
+/** `#[test]` attributes: the start of a line only, so a comment or doc that mentions one doesn't count as a test. */
+const testCount = (text: string) => text.match(/^[ \t]*#\[test\]/gm)?.length ?? 0;
+export const tests = allRust.reduce((n, p) => n + testCount(read(p)), 0);
 const fuzzManifest = join(repoRoot, "fuzz/Cargo.toml");
 export const fuzzTargets = existsSync(fuzzManifest) ? (read(fuzzManifest).match(/^\[\[bin\]\]/gm)?.length ?? 0) : 0;
 need(Array(fuzzTargets).fill(0), "fuzz targets", 20);
@@ -177,7 +183,7 @@ export const crateFacts: Crate[] = members.map((dir) => {
     package: pkg,
     version,
     lines: files.reduce((n, p) => n + lines(read(p)), 0),
-    tests: files.reduce((n, p) => n + (read(p).match(/#\[test\]/g)?.length ?? 0), 0),
+    tests: files.reduce((n, p) => n + testCount(read(p)), 0),
     unsafe,
     allows: srcFiles.reduce((n, p) => n + (withoutTests(read(p)).match(/^\s*#!?\[(?:allow|expect)\([^)]*\bunsafe_code\b/gm)?.length ?? 0), 0),
     role: ROLES[dir] ?? (() => { throw Error(`facts: no role written for crates/${dir}; add one to ROLES`); })(),

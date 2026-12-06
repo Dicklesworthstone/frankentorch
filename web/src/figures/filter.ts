@@ -5,7 +5,7 @@
  */
 import { call, config } from "../client/engine";
 import { FILTER, FILTER_FIRST, KERNELS, filterReadouts, filterRequest, filterSummary, kernelCells, lossPath, signedKernel, type FilterData, type FilterImage, type FilterRun, type KernelName, type Picture } from "../labs";
-import { $, $$, blocked, getJson, hold, problem, reduced, segmented, setText } from "./lib";
+import { $, $$, blocked, getJson, hold, problem, reduced, segmented, setAttr, setText } from "./lib";
 
 const PLAY_MS = 6000;
 const DARK = [11, 9, 24] as const;
@@ -92,7 +92,8 @@ export default function filter(root: HTMLElement) {
         cell.className = x < 0 ? "neg" : "pos";
         cell.style.setProperty("--a", a);
       });
-      clip.setAttribute("width", ((step / (r.losses.length - 1)) * 300).toFixed(1));
+      // Written as the build writes it ("300", not "300.0"), so opening on the run's end changes nothing.
+      setAttr(clip, "width", String(Number(((step / (r.losses.length - 1)) * 300).toFixed(1))));
     }
     // The latest picture the run kept at or before this step.
     let f = 0;
@@ -183,8 +184,14 @@ export default function filter(root: HTMLElement) {
     if (!data) return;
     const key = `${image}/${kernel}/${seed}`;
     const known = runs.get(key);
-    if (known) return show(known, true);
+    // A choice supersedes any run still training, even when its own is already made: that run's answer
+    // would otherwise land on this choice, its pictures under this kernel's name.
     const mine = ++ticket;
+    if (known) {
+      root.removeAttribute("data-busy");
+      hold(again, false);
+      return show(known, true);
+    }
     root.setAttribute("data-busy", "");
     hold(again, true);
     status.textContent = "Training in this tab…";

@@ -9,26 +9,29 @@ export interface Family {
   test: RegExp;
 }
 
+// A short pattern that could turn up inside a longer word is held to the word's edges in the snake_case
+// name, `(^|_)` and `($|_)`: otherwise `eig` finds "weight", `qr` "sqrt", `hann` "channel", `quant`
+// "quantile", `ema` "remainder", `init` "isfinite", `^ge` "get_…" and `cat` "replication".
 export const FAMILIES: Family[] = [
-  { label: "Losses", query: "loss", test: /_loss($|_)|cross_entropy|nll|kl_div|hinge|triplet|ctc|margin_ranking|cosine_embedding/ },
-  { label: "Autograd", query: "grad", test: /grad|backward|jvp|vjp|hvp|jacobian|hessian|checkpoint|detach|requires/ },
-  { label: "Training and modules", query: "module", test: /module|forward|hook|^lr|optimizer|scheduler|ema|accuracy|batch_size|evidence|apply|state_dict|parameters|autocast|function|clip_grad/ },
-  { label: "Vision and attention", query: "box", test: /box|nms|iou|crop|jitter|cutmix|cutout|mixup|rotary|alibi|attention|ball_query|drop_path|dropblock|patch|image|resize/ },
-  { label: "Linear algebra", query: "linalg", test: /linalg|cholesky|svd|eig|qr|lstsq|solve|inverse|pinv|det$|matrix|matmul|mm$|bmm|addmm|addmv|dot|outer|kron|tensordot|einsum|triangular|frobenius|nuclear|renorm|euclidean_norm|^norm$|_norm_/ },
-  { label: "FFT and windows", query: "fft", test: /fft|stft|window|hann|hamming|bartlett|blackman|kaiser/ },
-  { label: "Special functions", query: "special", test: /special|gamma|erf|bessel|zeta|xlog|i0|i1|sinc|logit|ndtr|entr/ },
+  { label: "Losses", query: "loss", test: /_loss($|_)|^bce|cross_entropy|nll|kl_div|hinge|triplet|ctc|margin_ranking|cosine_embedding/ },
+  { label: "Autograd", query: "grad", test: /grad|backward|jvp|vjp|hvp|vhp|jacobian|hessian|checkpoint|detach|requires|inference/ },
+  { label: "Training and modules", query: "module", test: /module|forward|hook|(^|_)lr($|_)|optimizer|scheduler|(^|_)ema($|_)|accuracy|batch_size|evidence|apply|state_dict|parameters|autocast|function|clip_grad/ },
+  { label: "Vision and attention", query: "box", test: /box|nms|iou|crop|jitter|cutmix|cutout|mixup|rotary|alibi|attention|ball_query|drop_path|dropblock|patch|image|resize|grayscale/ },
+  { label: "Linear algebra", query: "linalg", test: /linalg|cholesky|svd|(^|_)eig|(^|_)qr|geqrf|orgqr|ormqr|lstsq|(^|_)solve|inverse|pinv|det$|matrix|matmul|mm$|bmm|addmm|addmv|dot|outer|kron|tensordot|einsum|triangular|householder|^(inner|inv|mv|ger|trace|lu)($|_)|(frobenius|nuclear|euclidean|infinity)_norm|renorm|^norm($|_)/ },
+  { label: "FFT and windows", query: "fft", test: /fft|stft|(^|_)hann|hamming|bartlett|blackman|kaiser/ },
+  { label: "Special functions", query: "special", test: /special|gamma|erf|bessel_|zeta|xlog|i0|i1|sinc($|_)|logit|ndtr|entr/ },
   { label: "Convolution and pooling", query: "conv", test: /conv|pool|unfold|fold|upsample|interpolate|pixel_|grid_sample|affine_grid/ },
-  { label: "Normalization", query: "norm", test: /(batch|layer|group|instance|rms|local_response)_?norm|normalize|weight_norm|spectral_norm/ },
-  { label: "Activations", query: "relu", test: /relu|gelu|silu|swish|sigmoid|tanh|softmax|softmin|softplus|softsign|elu|mish|hardswish|hardsigmoid|glu|threshold|shrink/ },
-  { label: "Random and init", query: "rand", test: /rand|normal|bernoulli|multinomial|uniform|poisson|dropout|init|seed|kaiming|xavier|orthogonal|cauchy|beta|binomial|chi2|dirichlet|geometric|gumbel|laplace|exponential|weibull|calculate_(gain|fan)/ },
-  { label: "Sparse and quantized", query: "sparse", test: /sparse|quant|qint|quint|packed|csr|coo/ },
-  { label: "Reductions and statistics", query: "sum", test: /sum|mean|prod|max|min|std|var|median|mode|cum|all|any|argm|count|topk|sort|kthvalue|unique|hist|bincount|bucketize|cov|corrcoef|stats|quantile/ },
-  { label: "Comparisons and checks", query: "equal", test: /equal|greater|less|close|^eq|^ne$|^gt|^lt|^ge|^le|^is_|^has_|assert|same|isin|nextafter/ },
-  { label: "Indexing", query: "index", test: /index|gather|scatter|take|put|mask|select|slice|narrow|where|nonzero|embedding|one_hot|tril|triu|diag|combinations/ },
-  { label: "Shape and layout", query: "reshape", test: /reshape|view|permute|transpose|squeeze|expand|flatten|cat|stack|split|chunk|repeat|tile|flip|roll|pad|contiguous|unbind|movedim|broadcast|swap|rot90|meshgrid|_t$|stride|atleast/ },
-  { label: "Tensor info and devices", query: "device", test: /device|cpu|cuda|metal|size|dim|shape|numel|element_size|item|data|storage|guard|values|scalar|f64|f32/ },
-  { label: "Creation and dtypes", query: "zeros", test: /zeros|ones|full|arange|linspace|logspace|eye|empty|like|variable|from|^to_|_to_|float|half|double|bfloat|int|bool|long|complex|real|imag|clone|copy|dtype/ },
-  { label: "Elementwise math", query: "add", test: /add|sub|mul|div|pow|exp|log|sqrt|cbrt|cube|abs|neg|positive|sin|cos|tan|floor|ceil|round|clamp|clip|sign|remainder|fmod|lerp|hypot|reciprocal|square|nan|inf|finite|logical|bitwise|not|trunc|frac|fix|gcd|lcm|deg2rad|rad2deg|conj|angle|diff|cross|dist|trapezoid|heaviside|copysign/ },
+  { label: "Normalization", query: "norm", test: /(batch|layer|group|instance|rms|local_response)_?norm|normalize|standardi[sz]|weight_norm|spectral_norm/ },
+  { label: "Activations", query: "relu", test: /relu|gelu|silu|swish|sigmoid|(^|_|hard)tanh|softmax|softmin|softplus|softsign|elu|mish|hardswish|hardsigmoid|glu|threshold|shrink/ },
+  { label: "Random and init", query: "rand", test: /rand|normal|bernoulli|multinomial|uniform|poisson|dropout|(^|_)init($|_)|seed|kaiming|xavier|orthogonal|cauchy|beta|binomial|chi2|dirichlet|geometric|gumbel|laplace|exponential|weibull|calculate_(gain|fan)/ },
+  { label: "Sparse and quantized", query: "sparse", test: /sparse|quantiz|qint|quint|packed|csr|coo/ },
+  { label: "Reductions and statistics", query: "sum", test: /sum|mean|(^|_|nan)prod($|_)|max|min|(^|_|nan)std($|_)|(^|_|nan)var($|_)|median|^mode($|_)|cum|(^|_)all($|_)|allclose|any|argm|count|topk|sort|kthvalue|unique|hist|bincount|bucketize|cov|corrcoef|stats|quantile/ },
+  { label: "Comparisons and checks", query: "equal", test: /equal|greater|less|close|^(eq|ne|gt|lt|ge|le)($|_)|^is_|^has_|assert|same|isin|nextafter/ },
+  { label: "Indexing", query: "index", test: /index|gather|scatter|take|(^|_)put($|_)|mask|select|slice|narrow|where|nonzero|embedding|one_hot|tril|triu|diag|combinations/ },
+  { label: "Shape and layout", query: "reshape", test: /reshape|view|permute|transpose|squeeze|expand|flatten|(^|_)cat($|_)|concat|stack|split|chunk|repeat|tile|flip|roll|pad|contiguous|unbind|movedim|moveaxis|broadcast|swap|rot90|meshgrid|_t$|stride|atleast|truncate_/ },
+  { label: "Tensor info and devices", query: "device", test: /device|cpu|cuda|metal|size|dim|shape|numel|element_size|item|data|^storage|storage_offset|guard|values|^scalar$/ },
+  { label: "Creation and dtypes", query: "zeros", test: /zeros|ones|(^|new_)full|arange|(lin|log|geom)space|eye|empty|like|variable|from|^to_|float(?!_power)|half|double|bfloat|(^|_)int($|_|\d)|bool|long|complex|real|imag|clone|copy($|_)|dtype/ },
+  { label: "Elementwise math", query: "add", test: /add|sub|mul|div|pow|exp|log|sqrt|cbrt|cube|abs|neg|positive|sin|cos|tan|floor|ceil|round|clamp|clip|sign|remainder|fmod|lerp|hypot|reciprocal|square|nan|inf|finite|logical|bitwise|not|trunc|frac|fix|gcd|lcm|deg_?(2|to_)rad|rad_?(2|to_)deg|conj|angle|diff|cross|dist|trapezoid|heaviside|copysign/ },
 ];
 
 export const OTHER = "Everything else";

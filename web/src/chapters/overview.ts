@@ -76,10 +76,11 @@ function drawLab(lab: LabInput) {
   const cells = px
     .map((v, i) => (v ? `<rect x="${14 + (i % 8) * 11}" y="${16 + Math.floor(i / 8) * 11}" width="10" height="10" rx="1.5" fill-opacity="${(0.15 + (v / 16) * 0.85).toFixed(2)}" class="ink"/>` : ""))
     .join("");
-  // The recorded network's real probabilities for that digit, from the engine at build time.
+  // The recorded network's real probabilities for that digit, from the engine at build time. The bars' class
+  // is not `bar`: the header's `.bar` sets `width: 100%`, which would override every rect's width.
   const bars = lab.sample.probs
     .map(Number)
-    .map((p, d) => `<text x="122" y="${23 + d * 9.6}" class="dg">${d}</text><rect x="131" y="${17 + d * 9.6}" width="${Math.max(1.5, p * 92).toFixed(1)}" height="5.5" rx="2.5" class="${d === lab.sample.top ? "bar on" : "bar"}"/>`)
+    .map((p, d) => `<text x="122" y="${(23 + d * 9.6).toFixed(1)}" class="dg">${d}</text><rect x="131" y="${(17 + d * 9.6).toFixed(1)}" width="${Math.max(1.5, p * 92).toFixed(1)}" height="5.5" rx="2.5" class="${d === lab.sample.top ? "prob on" : "prob"}"/>`)
     .join("");
   return `<svg viewBox="0 0 240 132" aria-hidden="true"><rect x="8" y="10" width="100" height="100" rx="8" class="pane"/>${cells}<g ${mono} font-size="7">${bars}</g>
 <text x="58" y="124" ${mono} font-size="7.5" text-anchor="middle" class="cap">a real test digit</text><text x="178" y="124" ${mono} font-size="7.5" text-anchor="middle" class="cap">→ .safetensors</text></svg>`;

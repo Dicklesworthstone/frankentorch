@@ -2,7 +2,7 @@
 
     uv run --with torch --with safetensors --with onnxruntime python tools/check_pytorch.py
 
-Loads out/assets/frankentorch-digits-*.safetensors into torch.nn.Sequential the way the page's
+Loads the last build's out/assets/frankentorch-digits-*.safetensors into torch.nn.Sequential the way the page's
 snippet does, runs all 1,797 test digits, and compares every answer with the engine's. Then runs
 the ONNX file in onnxruntime and compares its logits with PyTorch's. Prints what to record in
 PYTORCH_CHECK (src/labs.ts) and exits 1 if anything disagrees.
@@ -24,10 +24,14 @@ assets = web / "out" / "assets"
 
 
 def one(pattern: str) -> str:
+    # out/ keeps the files of earlier builds, so a changed network leaves several: the newest is the one the
+    # last build wrote (it rewrites its files even when they haven't changed).
     found = glob.glob(str(assets / pattern))
-    if len(found) != 1:
-        sys.exit(f"expected one {pattern} in {assets}, found {len(found)}: run `bun run build` first")
-    return found[0]
+    if not found:
+        sys.exit(f"no {pattern} in {assets}: run `bun run build` first")
+    newest = max(found, key=lambda p: Path(p).stat().st_mtime_ns)
+    print(f"using {Path(newest).name}")
+    return newest
 
 
 lab = json.loads(Path(one("lab-*.json")).read_text())
