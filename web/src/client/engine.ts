@@ -54,7 +54,11 @@ export function call<T = any>(request: { op: string; [k: string]: unknown }): Pr
   const id = ++next;
   const w = worker;
   return new Promise((resolve, reject) => {
+    // The request crosses as the JSON text the engine reads, written here rather than in the worker:
+    // copying a big request's arrays into the worker (the digits lab sends 480,000 numbers) held a phone's
+    // main thread about six times longer than writing the text, which then crosses in one piece.
+    const text = JSON.stringify(request);
     waiting.set(id, { resolve, reject });
-    w.postMessage({ id, wasm: config.wasm, request });
+    w.postMessage({ id, wasm: config.wasm, op: request.op, text });
   });
 }

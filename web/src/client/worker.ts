@@ -21,8 +21,9 @@ async function compile(url: string) {
   }
 }
 
-self.onmessage = async (event: MessageEvent<{ id: number; wasm: string; request: { op: string } }>) => {
-  const { id, wasm, request } = event.data;
+/** A request arrives as its JSON text, written by the page, with its op beside it. */
+self.onmessage = async (event: MessageEvent<{ id: number; wasm: string; op: string; text: string }>) => {
+  const { id, wasm, op, text } = event.data;
   try {
     module ??= compile(wasm);
     // A failed download is not kept: the next request tries again.
@@ -31,10 +32,10 @@ self.onmessage = async (event: MessageEvent<{ id: number; wasm: string; request:
       throw error;
     });
     const t = performance.now();
-    let result = JSON.parse(await runWasi(m, JSON.stringify(request)));
+    let result = JSON.parse(await runWasi(m, text));
     const ms = performance.now() - t;
     if (result.error) throw Error(`The engine returned an error: ${result.error}`);
-    if (request.op === "train") result = pack(result);
+    if (op === "train") result = pack(result);
     postMessage({ id, result, ms });
   } catch (error) {
     postMessage({ id, error: error instanceof Error ? error.message : String(error) });

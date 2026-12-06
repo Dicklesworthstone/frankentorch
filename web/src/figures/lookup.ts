@@ -13,10 +13,17 @@ export default function lookup(root: HTMLElement) {
   const count = $(root, ".look-count");
   const hits = $(root, ".look-hits");
   const tiles = [...root.querySelectorAll<HTMLButtonElement>("[data-family]")];
-  let all: { name: string; kind: string; key: string }[] = [];
+  /** A name, with what searching and the tiles want to know about it, each worked out once and kept. */
+  type Entry = { name: string; kind: string; key: string; bare?: string; family?: string };
+  let all: Entry[] = [];
   let state: "loading" | "ready" | "failed" = "loading";
   // The family whose tile is pressed, if any; typing a search clears it.
   let family: string | null = null;
+  // The name as a search ranks it (normalized, without its tensor_ or functional_ prefix), and its family.
+  // A broad search sorts thousands of names, and working these out at every comparison of the sort held a
+  // phone for about 50 ms a keystroke; a tile press ran every family's pattern over all the methods.
+  const bareOf = (n: Entry) => (n.bare ??= norm(n.name.replace(/^(tensor_|functional_)/, "")));
+  const familyOfEntry = (n: Entry) => (n.family ??= familyOf(n.name));
 
   const list = (names: { name: string; kind: string }[], mark: (name: string) => string) =>
     (hits.innerHTML = names
@@ -41,7 +48,7 @@ export default function lookup(root: HTMLElement) {
     }
     if (family) {
       // Exactly the methods the tile counted: the same rule sorted them at build time.
-      const members = all.filter((n) => n.kind === KIND.methods && familyOf(n.name) === family).sort((a, b) => a.name.localeCompare(b.name));
+      const members = all.filter((n) => n.kind === KIND.methods && familyOfEntry(n) === family).sort((a, b) => a.name.localeCompare(b.name));
       count.textContent = `${fmt(members.length)} session methods in ${family}${members.length > SHOWN ? `, the first ${SHOWN} shown` : ""}. Type to search instead.`;
       list(members, escape);
       return;
@@ -51,13 +58,16 @@ export default function lookup(root: HTMLElement) {
       setText(hits, "");
       return;
     }
-    const found = all.filter((n) => n.key.includes(q));
-    // Exact and prefix matches first, then the shortest names, which are usually the ones you meant.
-    const rank = (n: { name: string; key: string }) => {
-      const bare = norm(n.name.replace(/^(tensor_|functional_)/, ""));
-      return (bare === q ? 0 : bare.startsWith(q) ? 1 : 2) * 1000 + n.name.length;
-    };
-    found.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+    // Exact and prefix matches first, then the shortest names, which are usually the ones you meant. Each
+    // match's rank is worked out once, before the sort, which then compares exactly as it would otherwise.
+    const found = all
+      .filter((n) => n.key.includes(q))
+      .map((n) => {
+        const bare = bareOf(n);
+        return { n, rank: (bare === q ? 0 : bare.startsWith(q) ? 1 : 2) * 1000 + n.name.length };
+      })
+      .sort((a, b) => a.rank - b.rank || a.n.name.localeCompare(b.n.name))
+      .map((r) => r.n);
     count.textContent = found.length
       ? `${fmt(found.length)} ${found.length === 1 ? "name" : "names"} match${found.length === 1 ? "es" : ""} “${input.value.trim()}”${found.length > SHOWN ? `, the first ${SHOWN} shown` : ""}.`
       : `Nothing matches “${input.value.trim()}”. Try a shorter piece of the name, like “norm” or “pool”.`;
@@ -86,6 +96,10 @@ export default function lookup(root: HTMLElement) {
       // 30 ms on a phone. That is done ahead, in idle time, so neither a scroll nor the first search or
       // tile press pays for it.
       whenIdle(() => "a".localeCompare("b"));
+      // Likewise every method's family, so the first tile press finds them worked out already.
+      whenIdle(() => {
+        for (const n of all) if (n.kind === KIND.methods) familyOfEntry(n);
+      });
     },
     () => {
       state = "failed";
