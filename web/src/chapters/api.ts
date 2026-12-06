@@ -2,7 +2,7 @@ import { codebox, output, pairLines, snippet } from "../code";
 import * as facts from "../facts";
 import { escape } from "../layout";
 import { idle, listOf } from "../lookup";
-import { SCHEDULES, SCHEDULE_FIRST, scheduleCall, scheduleCards, schedulePeak, type ScheduleRun } from "../labs";
+import { FAMILIES, RACERS, SCHEDULES, SCHEDULE_FIRST, scheduleCall, scheduleCards, schedulePaths, schedulePeak, type ScheduleRun } from "../labs";
 import { chapterClose, chapterOpen, copy, figure, range, section, type Chapter } from "../parts";
 import { OTHER, families, squarify, type Tile } from "../treemap";
 
@@ -204,30 +204,129 @@ function lookup() {
     body: `${treemap()}<div class="look" role="search"><label class="q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></svg><span class="sr">Search the API</span><input type="search" name="q" placeholder="conv2d, lstm, solve, cross_entropy…" autocomplete="off" spellcheck="false" enterkeyhint="search"></label>
 <div class="suggest" role="group" aria-label="Try">${["conv2d", "lstm", "attention", "solve", "cross_entropy", "fft", "adamw", "cosine"].map((s) => `<button type="button" class="tag" data-try="${s}">${s}</button>`).join("")}</div></div>
 <p class="look-count" aria-live="polite">${escape(idle(listOf(facts.lookupNames).length))}</p><noscript><p class="look-count">The lookup needs JavaScript.</p></noscript><ul class="look-hits"></ul>`,
-    note: `${facts.fmt(facts.apiMethods.length)} session methods, ${facts.modules.length} modules, ${facts.optimizers.length} optimizers and ${facts.schedulers.length} schedulers, read from the source at commit \`${facts.head}\`. A name here means the method exists; the [tests](https://github.com/Dicklesworthstone/frankentorch/tree/main/crates/ft-conformance) say how closely it matches PyTorch.`,
+    note: `${facts.fmt(facts.apiMethods.length)} session methods, ${facts.modules.length} modules, ${facts.optimizers.length} optimizers and ${facts.schedulers.length} schedulers, read from the source at commit \`${facts.head}\` when this page was built.`,
   });
 }
 
-function inventory() {
-  const layers = facts.modules.filter((m) => !facts.losses.includes(m));
-  const pick = (names: string[]) => names.filter((n) => layers.includes(n) || facts.optimizers.includes(n));
-  const cards: [string, string, string[], string?][] = [
-    ["Layers", `${layers.length} modules`, pick(["Linear", "Conv1d", "Conv2d", "Conv3d", "ConvTranspose2d", "LSTM", "GRU", "Transformer", "MultiheadAttention", "Embedding", "EmbeddingBag", "Bilinear", "Upsample", "PixelShuffle", "Fold", "Unfold"]), "And the activations, poolings, paddings, dropouts and containers around them."],
-    ["Normalization", "batch, layer, group, RMS", pick(["BatchNorm1d", "BatchNorm2d", "BatchNorm3d", "LayerNorm", "GroupNorm", "InstanceNorm2d", "RMSNorm", "LocalResponseNorm"])],
-    ["Losses", `${facts.losses.length} losses`, facts.losses.slice(0, 14), facts.losses.length > 14 ? `Also ${facts.losses.slice(14).join(", ")}.` : undefined],
-    ["Optimizers", `${facts.optimizers.length}`, facts.optimizers, "Watch all of them [race on real gradients](#race) in the lab."],
-    ["Schedulers", `${facts.schedulers.length}`, facts.schedulers, "Every one [stepped live below](#schedules), with the call that makes it."],
-    ["Data", "loading and sampling", ["DataLoader", ...facts.datasets, ...facts.samplers]],
-    ["Autograd", "first and higher order", ["backward", "jacobian", "hessian", "jvp", "vjp", "hvp", "no_grad", "custom functions"], "Custom functions can define their own double backward."],
-    ["Numerics", `${facts.dtypes.length} dtypes`, facts.dtypes, `Sparse COO and CSR; ${facts.fftMethods} FFT, ${facts.linalgMethods} linalg and ${facts.specialMethods} special-function methods; autocast and GradScaler.`],
-    ["Files", "weights in and out", ["safetensors", "state dicts", "checkpoints", "ONNX export"], "Reads and writes safetensors with PyTorch's parameter names, and exports linear stacks to ONNX. The lab below hands you both."],
+/* ---------- What's in the box ---------- */
+
+/** The layer modules by family, in this order of tests; a module no rule claims lands in "More". */
+const MODULE_FAMILIES: [family: string, test: RegExp, examples: string[]][] = [
+  ["Activations", /^(CELU|ELU|GELU|GLU|Hardshrink|Hardsigmoid|Hardswish|Hardtanh|LeakyReLU|LogSigmoid|LogSoftmax|Mish|PReLU|ReLU6?|RReLU|SELU|Sigmoid|SiLU|Softmax(2d)?|Softmin|Softplus|Softshrink|Softsign|Tanh|Tanhshrink|Threshold)$/, ["ReLU", "GELU", "SiLU"]],
+  ["Pooling", /Pool/, ["MaxPool2d", "AvgPool2d", "AdaptiveAvgPool2d"]],
+  ["Padding", /Pad\dd$/, ["ZeroPad2d", "ReflectionPad2d", "CircularPad2d"]],
+  ["Convolution", /^(Lazy)?Conv|^(Fold|Unfold)$/, ["Conv2d", "Conv3d", "ConvTranspose2d"]],
+  ["Resampling and shape", /^(Upsampl|Pixel(Un)?[Ss]huffle|ChannelShuffle|Flatten|Unflatten)/, ["Upsample", "PixelShuffle", "Flatten"]],
+  ["Normalization", /Norm/, ["BatchNorm2d", "LayerNorm", "RMSNorm"]],
+  ["Linear and embedding", /^((Lazy|Quantized|Bi)?[Ll]inear|Identity|Embedding(Bag)?)$/, ["Linear", "Embedding", "EmbeddingBag"]],
+  ["Attention and transformers", /^(MultiheadAttention|Transformer)/, ["MultiheadAttention", "Transformer", "TransformerEncoderLayer"]],
+  ["Dropout", /Dropout/, ["Dropout", "Dropout2d", "AlphaDropout"]],
+  ["Containers", /^(Sequential|Module(List|Dict)|Parameter(List|Dict))$/, ["Sequential", "ModuleList", "ModuleDict"]],
+  ["Recurrent", /^(RNN|LSTM|GRU)(Cell)?$/, ["LSTM", "GRU", "RNN"]],
+  ["Distances", /^(CosineSimilarity|PairwiseDistance)$/, ["CosineSimilarity", "PairwiseDistance"]],
+];
+
+/** Sort names into the first group whose rule claims them; the rest go last, under "More". */
+function grouped(names: string[], rules: [string, RegExp, ...unknown[]][]) {
+  const groups = rules.map(([label, test]) => ({ label, names: names.filter((n) => test.test(n)) }));
+  const claimed = (n: string) => rules.some(([, test]) => test.test(n));
+  // A name two rules claim belongs to the first.
+  for (const [i, g] of groups.entries()) g.names = g.names.filter((n) => !rules.slice(0, i).some(([, test]) => test.test(n)));
+  const rest = names.filter((n) => !claimed(n));
+  return [...groups, { label: "More", names: rest }].filter((g) => g.names.length);
+}
+
+/** The layer modules as one row per family: a cell for each module, so a row's length is its count. */
+function moduleSpectrum(layers: string[]) {
+  const fams = grouped(layers, MODULE_FAMILIES).sort((a, b) => b.names.length - a.names.length);
+  const examples = (label: string) => MODULE_FAMILIES.find(([f]) => f === label)?.[2] ?? [];
+  const max = Math.max(...fams.map((f) => f.names.length));
+  const rows = fams
+    .map((f) => {
+      const shown = examples(f.label).filter((e) => f.names.includes(e)).slice(0, 3);
+      const picks = shown.length ? shown : f.names.slice(0, 3);
+      const more = f.names.length - picks.length;
+      const cells = f.names.map((n) => `<i title="${escape(n)}"></i>`).join("");
+      return `<li style="--n:${f.names.length};--max:${max}"><p class="fam-head"><b>${f.names.length}</b><span>${escape(f.label)}</span></p><span class="cells" aria-hidden="true">${cells}</span><p class="fam-ex">${picks.map((p) => `<code>${escape(p)}</code>`).join("")}${more > 0 ? `<span>+${more}</span>` : ""}<span class="sr">: ${escape(f.names.join(", "))}</span></p></li>`;
+    })
+    .join("");
+  return `<li class="inv-card inv-layers reveal"><header class="inv-head"><h4>Layers</h4><p><b>${layers.length}</b> modules in ${fams.length} families · one square each</p></header><ol class="fams" style="--rows:${Math.ceil(fams.length / 2)}">${rows}</ol></li>`;
+}
+
+/** A card of names in labelled groups. `tail` is a suffix every name shares, shown faint so the names read faster. */
+function groupCard(o: { name: string; count: string; groups: { label: string; names: string[] }[]; tail?: string; chip?: (n: string) => string; after?: string; className?: string }) {
+  const chip = o.chip ?? ((n: string) => `<code>${o.tail && n.endsWith(o.tail) ? `${escape(n.slice(0, -o.tail.length))}<span class="sfx">${o.tail}</span>` : escape(n)}</code>`);
+  return `<li class="inv-card reveal ${o.className ?? ""}"><header class="inv-head"><h4>${escape(o.name)}</h4><p>${o.count}</p></header><dl class="groups">${o.groups
+    .map((g) => `<div><dt>${escape(g.label)}</dt><dd>${g.names.map(chip).join("")}</dd></div>`)
+    .join("")}</dl>${o.after ? `<p class="after">${copy(o.after)}</p>` : ""}</li>`;
+}
+
+const LOSS_KINDS: [string, RegExp][] = [
+  ["Classification", /^(CrossEntropy|NLL|BCE|BCEWithLogits|Focal|MultiMargin|MultiLabelMargin|MultiLabelSoftMargin|SoftMargin|AdaptiveLogSoftmaxWith)Loss$/],
+  ["Regression", /^(MSE|L1|SmoothL1|Huber|GaussianNLL|PoissonNLL)Loss$/],
+  ["Similarity and ranking", /^(CosineEmbedding|HingeEmbedding|MarginRanking|TripletMargin|TripletMarginWithDistance)Loss$/],
+  ["Distributions and sequences", /^(KLDiv|CTC)Loss$/],
+];
+
+/** The data pipeline as three stages, left to right: what holds the samples, what orders them, what batches them. */
+function dataCard() {
+  const stage = (n: string, label: string, names: string[], tail?: string) =>
+    `<li><p class="micro"><span>${n}</span>${escape(label)}</p><p class="chips">${names.map((x) => `<code>${tail && x.endsWith(tail) && x !== tail ? `${escape(x.slice(0, -tail.length))}<span class="sfx">${tail}</span>` : escape(x)}</code>`).join("")}</p></li>`;
+  return `<li class="inv-card inv-data reveal"><header class="inv-head"><h4>Data</h4><p>dataset, sampler, loader</p></header><ol class="pipe">${stage("1", "Datasets", facts.datasets, "Dataset")}${stage("2", "Samplers", facts.samplers, "Sampler")}${stage("3", "Loader", ["DataLoader"])}</ol><p class="after">${copy("`DataLoader` batches and shuffles in the calling thread; `DistributedSampler` shards across workers.")}</p></li>`;
+}
+
+/** Dtypes by kind, then the counts of the numeric families beside them. */
+function numericsCard() {
+  const kinds: [string, RegExp][] = [
+    ["Float", /^B?F\d+$/],
+    ["Complex", /^Complex/],
+    ["Integer", /^I\d+$/],
+    ["Quantized", /^QU?Int/],
+    ["Logical", /^Bool$/],
   ];
-  return `<ul class="inventory">${cards
-    .map(
-      ([name, count, chips, after]) =>
-        `<li class="card reveal"><h4>${escape(name)}<small>${escape(count)}</small></h4><p class="chips">${chips.map((c) => `<code>${escape(c)}</code>`).join("")}</p>${after ? `<p class="after">${copy(after)}</p>` : ""}</li>`,
-    )
-    .join("")}</ul>`;
+  const stat = (n: number, label: string) => `<div><b>${n}</b><span>${label}</span></div>`;
+  return `<li class="inv-card inv-num reveal"><header class="inv-head"><h4>Numerics</h4><p><b>${facts.dtypes.length}</b> dtypes</p></header><dl class="groups">${grouped(facts.dtypes, kinds)
+    .map((g) => `<div><dt>${g.label}</dt><dd>${g.names.map((d) => `<code>${escape(d)}</code>`).join("")}</dd></div>`)
+    .join("")}</dl><div class="inv-stats">${stat(facts.fftMethods, "FFT")}${stat(facts.linalgMethods, "linalg")}${stat(facts.specialMethods, "special")}</div><p class="chips tail">${["Sparse COO", "Sparse CSR", "autocast", "GradScaler"].map((c) => `<code>${c}</code>`).join("")}</p></li>`;
+}
+
+function inventory(run: ScheduleRun) {
+  const layers = facts.modules.filter((m) => !facts.losses.includes(m));
+  // Each optimizer under its family in the race, with the colour it races in.
+  const optimizerGroups = FAMILIES.map(([f, label]) => ({ label, names: RACERS.filter((r) => r.family === f && facts.optimizers.includes(r.name)).map((r) => r.name) }));
+  const unraced = facts.optimizers.filter((o) => !RACERS.some((r) => r.name === o));
+  if (unraced.length) optimizerGroups.push({ label: "More", names: unraced });
+  const optChip = (n: string) => `<code class="dot" style="--c:${RACERS.find((r) => r.name === n)?.colour ?? "var(--faint)"}">${escape(n)}</code>`;
+  // Each scheduler with a sparkline of the rate it set, from the same run the live figure below opens on.
+  const schedChip = (n: string) => {
+    const s = run.schedules.find((x) => x.name === n);
+    const line = s ? `<svg viewBox="0 0 120 40" preserveAspectRatio="none" aria-hidden="true"><path d="${schedulePaths(s, run.lr).line}"/></svg>` : "";
+    return `<code class="spark">${line}<span>${escape(n.replace(/LR$/, ""))}${n.endsWith("LR") ? '<span class="sfx">LR</span>' : ""}</span></code>`;
+  };
+  const autograd = [
+    { label: "First order", names: ["backward", "grad", "jacobian", "vjp", "jvp", "no_grad"] },
+    { label: "Second order", names: ["hessian", "hvp", "vhp"] },
+    { label: "Your own", names: ["custom functions"] },
+  ];
+  const cards = [
+    moduleSpectrum(layers),
+    groupCard({ name: "Losses", count: `<b>${facts.losses.length}</b> losses`, groups: grouped(facts.losses, LOSS_KINDS), tail: "Loss", className: "inv-wide" }),
+    groupCard({ name: "Optimizers", count: `<b>${facts.optimizers.length}</b> optimizers`, groups: optimizerGroups.filter((g) => g.names.length), chip: optChip, after: "Watch all of them [race on real gradients](#race) in the lab." }),
+    groupCard({ name: "Schedulers", count: `<b>${facts.schedulers.length}</b> schedulers`, groups: [{ label: "The rate each one sets, over 120 epochs", names: facts.schedulers }], chip: schedChip, after: "Every one [stepped live below](#schedules), with the call that makes it.", className: "inv-sched" }),
+    dataCard(),
+    groupCard({ name: "Autograd", count: "first and higher order", groups: autograd, after: "Custom functions can define their own double backward." }),
+    numericsCard(),
+    groupCard({
+      name: "Files",
+      count: "weights in and out",
+      groups: [
+        { label: "With PyTorch's parameter names", names: ["safetensors", "state dicts", "checkpoints"] },
+        { label: "ONNX export", names: [...facts.onnxLayers, ...facts.onnxActivations] },
+      ],
+      after: `Sequential models export to ONNX: ${facts.andList(facts.onnxLayers)} layers with ${facts.onnxActivations.slice(0, -1).join(", ")} or ${facts.onnxActivations.at(-1)} between. The lab below hands you both files.`,
+    }),
+  ];
+  return `<ul class="inventory">${cards.join("")}</ul>`;
 }
 
 function schedulesFigure(run: ScheduleRun) {
@@ -271,7 +370,7 @@ function render(schedules: ScheduleRun) {
       eyebrow: "Inventory",
       title: "What's *in the box*.",
       kicker: "The parts of PyTorch most programs touch, by family. Names are PyTorch's.",
-      body: inventory(),
+      body: inventory(schedules),
     }),
     section({
       id: "schedules",

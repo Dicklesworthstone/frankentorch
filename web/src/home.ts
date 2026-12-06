@@ -87,7 +87,7 @@ function stats(o: HomeInput) {
     [String(facts.modules.length), "nn modules", "From Linear and Conv3d to LSTM, Transformer and MultiheadAttention", "#inventory"],
     [pct(test), "on unseen handwriting", "A digit reader trained in this page, in about a second", "#digits"],
     [facts.fmt(facts.tests), "tests", `Plus ${facts.fuzzTargets} fuzz targets and a live PyTorch oracle`, "#oracle"],
-    [`${facts.forbidCount} of ${facts.crateFacts.length}`, "crates forbid unsafe", "Unsafe code only where the hardware asks for it", "#unsafe"],
+    ["0", "unsafe outside the kernels", `forbid(unsafe_code) in all ${facts.forbidCount} other crates, checked by the compiler`, "#unsafe"],
   ];
   return `<section class="stats-band" aria-label="FrankenTorch in numbers"><div class="wrap"><ul class="stats">${items
     .map(([n, label, note, to]) => `<li><a href="${to}"><b>${n}</b><strong>${label}</strong><span>${escape(note)}</span></a></li>`)

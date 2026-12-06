@@ -1,7 +1,7 @@
 import { CDIST, DRAWS, POOL, POW, REM, ZERO, addcdivTally, cdistWorst, compare, shortcut, show, type Draws, type Engine } from "../casebook";
 import * as facts from "../facts";
 import { escape, repo } from "../layout";
-import { chapterClose, chapterOpen, copy, figure, icon, section, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, copy, figure, footItem, icon, section, type Chapter } from "../parts";
 
 const chapter: Chapter = {
   id: "parity",
@@ -10,7 +10,7 @@ const chapter: Chapter = {
   colour: "#ffd166",
   title: "Checked against *PyTorch itself*.",
   thesis:
-    "Agreeing with your own reference proves only that the two agree. FrankenTorch's conformance harness hands each case to a real PyTorch and compares the answers, bit for bit, down to NaNs and signed zeros.",
+    "The reference is PyTorch itself. FrankenTorch's conformance harness hands each case to a real PyTorch process and compares the answers bit for bit, down to NaNs, signed zeros and the order of a rounding.",
   sections: [
     ["casebook", "Bit for bit at the edges"],
     ["oracle", "How the check runs"],
@@ -110,23 +110,27 @@ ${rows
     todo: "A naive formula, PyTorch, and FrankenTorch on the same inputs",
     kind: "live",
     body,
-    note: "Inputs and PyTorch values for pow, remainder, max_pool1d, the zero gradient and cdist come from the conformance record (PyTorch 2.12 on CPU), as does the naive cdist value; addcdiv and cdist use random draws, and addcdiv's PyTorch column applies PyTorch's order, `(value · t1) / t2`. The naive column is evaluated in JavaScript when this site is built.",
+    foot: `<ul class="fkey">${[
+      footItem('<i class="k-torch"></i>', "PyTorch 2.12", "Inputs and answers for pow, remainder, max_pool1d, the zero gradient and cdist, from the conformance record on CPU. addcdiv's column applies PyTorch's order, `(value · t1) / t2`."),
+      footItem(icon("check"), "FrankenTorch", "The engine itself. addcdiv and cdist run on random draws; press the button for new ones.", "ok"),
+      footItem(icon("cross"), "Naive formula", "Evaluated in JavaScript when the site is built; the naive cdist value is the one the record measured.", "no"),
+    ].join("")}</ul>`,
   });
 }
 
 /** The check as a flow: one case goes to both engines, and the answers meet at a comparison. */
 function oracle() {
   const conf = facts.crateFacts.find((c) => c.dir === "ft-conformance")!;
-  const box = (cls: string, ic: string, h: string, p: string) =>
-    `<div class="flow-box ${cls}"><span class="flow-ic" aria-hidden="true">${ic}</span><h4>${escape(h)}</h4><p>${copy(p)}</p></div>`;
+  const box = (cls: string, ic: string, h: string, p: string, tags: string[]) =>
+    `<div class="flow-box ${cls}"><span class="flow-ic" aria-hidden="true">${ic}</span><h4>${escape(h)}</h4><p>${copy(p)}</p><p class="flow-tags">${tags.map((t) => `<span>${copy(t)}</span>`).join("")}</p></div>`;
   const glyph = (d: string) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
   return `<div class="flow reveal" role="list">
-<div class="flow-step" role="listitem">${box("f-case", glyph('<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9h8M8 13h8M8 17h5"/>'), "A case", "An op with its inputs, dtype and shape. Many come from fuzzers.")}</div>
-<div class="flow-step flow-pair" role="listitem">${box("f-ft", glyph('<path d="M12 3c1 3 6 5 6 11a6 6 0 0 1-12 0c0-3 2-5 3-6 .3 2 1 3 2 3.5C10.5 9 11 6 12 3z"/>'), "FrankenTorch runs it", "Through the same session API your code calls.")}${box("f-pt", glyph('<path d="M8 4h8M9 4v5l-4 9a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-4-9V4"/>'), "PyTorch runs it", "In `python3`, started as a child process with a timeout.")}</div>
-<div class="flow-step" role="listitem">${box("f-cmp", glyph('<path d="M12 4v16M5 8h14M7 8l-3 7h6zM17 8l-3 7h6z"/>'), "Compared", "Bit for bit where PyTorch is exact, or to a stated tolerance.")}</div>
+<div class="flow-step" role="listitem">${box("f-case", glyph('<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9h8M8 13h8M8 17h5"/>'), "A case", "An op with its inputs, dtype and shape.", [`${facts.fuzzTargets} fuzz targets feed it`])}</div>
+<div class="flow-step flow-pair" role="listitem">${box("f-ft", glyph('<path d="M12 3c1 3 6 5 6 11a6 6 0 0 1-12 0c0-3 2-5 3-6 .3 2 1 3 2 3.5C10.5 9 11 6 12 3z"/>'), "FrankenTorch runs it", "Through the session API your code calls.", ["`ft-api`"])}${box("f-pt", glyph('<path d="M8 4h8M9 4v5l-4 9a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-4-9V4"/>'), "PyTorch runs it", "A live `python3` process, with a timeout.", ["real PyTorch"])}</div>
+<div class="flow-step" role="listitem">${box("f-cmp", glyph('<path d="M12 4v16M5 8h14M7 8l-3 7h6zM17 8l-3 7h6z"/>'), "Compared", "Bit for bit where PyTorch is exact, or to a stated tolerance.", ["NaN", "−0.0", "rounding order"])}</div>
 <div class="flow-step flow-out" role="listitem"><p class="pass">${icon("check")}Match: the test passes</p><p class="fail">${icon("cross")}Mismatch: it fails, naming the case</p></div>
 </div>
-<ul class="oracle-facts reveal"><li><b>${facts.fmt(conf.lines)}</b> lines in the conformance crate</li><li><b>${facts.fmt(conf.tests)}</b> tests in it</li><li><b>${facts.fuzzTargets}</b> fuzz targets feeding it cases</li></ul>`;
+<ul class="oracle-facts reveal"><li><b>${facts.fmt(conf.tests)}</b> conformance tests</li><li><b>${facts.fmt(conf.lines)}</b> lines in the conformance crate</li><li><b>${facts.fuzzTargets}</b> fuzz targets feeding it</li><li><b>${facts.fmt(facts.tests)}</b> tests across the workspace</li></ul>`;
 }
 
 function render(o: CasebookInput) {
@@ -143,8 +147,8 @@ function render(o: CasebookInput) {
     section({
       id: "oracle",
       eyebrow: "The oracle",
-      title: "Self-consistency *is not parity*.",
-      kicker: "The conformance crate turns that idea into a procedure that runs on every case.",
+      title: "Every case, *against live PyTorch*.",
+      kicker: "The conformance crate hands each case to FrankenTorch and to a real PyTorch, then compares what comes back. A mismatch fails the test and names the case.",
       more: ["Read the conformance crate", `${repo}/tree/main/crates/ft-conformance`],
       body: oracle(),
     }),

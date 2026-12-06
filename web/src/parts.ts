@@ -21,6 +21,9 @@ const ICONS = {
   star: '<path d="m12 3.6 2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/>',
   step: '<path d="M6 5v14M10 5.5v13l9-6.5z"/>',
   book: '<path d="M4 5a2 2 0 0 1 2-2h13v15H6a2 2 0 0 0-2 2zM4 19a2 2 0 0 0 2 2h13v-3"/>',
+  shield: '<path d="M12 3 5 6v5c0 4.5 3 8 7 10 4-2 7-5.5 7-10V6z"/><path d="m9 12 2 2 4-4"/>',
+  fork: '<path d="M6 3v12"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
+  chip: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
 } as const;
 
 /** A heading with one phrase picked out: `Same graph, *same gradients*.` */
@@ -95,13 +98,20 @@ export function figure(o: {
   todo: string;
   kind?: Kind;
   note?: string;
+  /** A footnote built as markup (a key, a strip of facts) rather than a sentence; used instead of `note`. */
+  foot?: string;
   body: string;
   className?: string;
 }) {
+  const foot = o.foot ? `\n<figcaption class="fig-foot rich">${o.foot}</figcaption>` : o.note ? `\n<figcaption class="fig-foot">${copy(o.note)}</figcaption>` : "";
   return `<figure class="fig reveal ${o.className ?? ""}" id="fig-${o.name}" data-fig="${o.name}">
 <header class="fig-head"><p class="todo">${escape(o.todo)}</p>${o.kind ? `<span class="tagged ${o.kind}">${KIND[o.kind]}</span>` : ""}</header>
-<div class="fig-body">${o.body}</div>${o.note ? `\n<figcaption class="fig-foot">${copy(o.note)}</figcaption>` : ""}</figure>`;
+<div class="fig-body">${o.body}</div>${foot}</figure>`;
 }
+
+/** One entry of a rich footnote: a small mark (with a class for its colour), a label, and what it says. */
+export const footItem = (mark: string, label: string, text: string, tone = "") =>
+  `<li><span class="fk-mark ${tone}" aria-hidden="true">${mark}</span><span class="fk-label">${escape(label)}</span><span class="fk-text">${copy(text)}</span></li>`;
 
 export const seg = (name: string, label: string, options: [value: string, text: string][], on: string) =>
   `<div class="seg" role="group" aria-label="${escape(label)}" data-seg="${name}">${options

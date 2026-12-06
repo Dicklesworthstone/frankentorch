@@ -816,6 +816,139 @@
   line-height: 1.55;
   color: var(--muted);
 }
+/* A footnote as a key: a mark, a label, and one line each, in columns on a wide screen. */
+.fkey {
+  display: grid;
+  gap: 0.6rem 1.6rem;
+}
+@media (min-width: 900px) {
+  .fkey {
+    grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+  }
+}
+.fkey li {
+  display: grid;
+  grid-template-columns: 1.1rem minmax(0, 1fr);
+  grid-template-rows: auto 1fr;
+  gap: 0.15rem 0.5rem;
+  align-items: start;
+}
+.fk-mark {
+  grid-row: span 2;
+  display: grid;
+  place-items: center;
+  width: 1.1rem;
+  height: 1.1rem;
+  align-self: start;
+  margin-top: 0.05rem;
+}
+.fk-mark svg {
+  width: 0.95rem;
+  height: 0.95rem;
+}
+.fk-label {
+  font: 500 0.68rem/1.4 var(--mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--soft);
+}
+.fk-text {
+  font-size: 0.84rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+/* A network as a strip: what goes in, each layer, what comes out, joined left to right. */
+.spec {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.7rem 1.4rem;
+}
+.spec > .micro {
+  flex-basis: 100%;
+  font-size: 0.66rem;
+}
+.spec > .micro code {
+  font-size: 0.7rem;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.net {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0;
+}
+.net li {
+  display: flex;
+  align-items: center;
+}
+.net li + li::before {
+  content: "";
+  width: 1.1rem;
+  height: 1px;
+  margin: 0 0.15rem;
+  background: linear-gradient(90deg, var(--line-3), var(--chapter));
+}
+.net code {
+  padding: 0.3em 0.65em;
+  border: 1px solid color-mix(in srgb, var(--chapter) 40%, transparent);
+  border-radius: 0.55rem;
+  background: color-mix(in srgb, var(--chapter) 9%, transparent);
+  font-size: 0.76rem;
+  color: #fff;
+}
+.net .io {
+  gap: 0.35rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.net .io b {
+  font: 700 0.95rem/1 var(--mono);
+  color: #fff;
+}
+.spec-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+.spec-tags li {
+  padding: 0.2rem 0.6rem;
+  border: 1px solid var(--line-2);
+  border-radius: 99rem;
+  font-size: 0.78rem;
+  color: var(--soft);
+}
+.spec-tags b {
+  color: #fff;
+}
+.spec-tags code {
+  padding: 0 0.2em;
+  background: none;
+  font-size: 0.74rem;
+}
+.fig-foot .credit {
+  margin-top: 0.75rem;
+  padding-top: 0.7rem;
+  border-top: 1px dashed var(--line);
+  font-size: 0.8rem;
+  color: var(--faint);
+}
+.k-torch {
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  background: var(--spark);
+}
+.fk-mark.ok {
+  color: var(--ok);
+}
+.fk-mark.no {
+  color: var(--bad);
+}
+.fk-mark.tint {
+  color: var(--chapter);
+}
 .fig-error {
   margin: 0 var(--inset) 1.2rem;
   color: var(--warn);
@@ -1136,9 +1269,10 @@
 .legend .u-deny::before {
   background: var(--warn);
 }
+/* The GPU crates: unsafe at the driver boundary by design, drawn in the hardware's colour rather than an alarm. */
 .u-allow::after,
 .legend .u-allow::before {
-  background: var(--bad);
+  background: var(--sky);
 }
 .node:hover {
   border-color: var(--line-3);
@@ -2760,32 +2894,53 @@ mark {
   border-radius: 0.2rem;
 }
 
-/* ---------- Inventory ---------- */
+/* ---------- Inventory: the layers as a spectrum, then a card per family of parts ---------- */
 .inventory {
   display: grid;
   gap: 0.9rem;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 21rem), 1fr));
 }
-.card {
+@media (min-width: 1000px) {
+  .inventory {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .inv-layers {
+    grid-column: 1 / -1;
+  }
+  .inv-wide,
+  .inv-num {
+    grid-column: span 2;
+  }
+}
+.inv-card {
+  display: flex;
+  flex-direction: column;
   padding: 1.15rem 1.2rem 1.25rem;
   border: 1px solid var(--line);
   border-radius: var(--radius);
   background: linear-gradient(160deg, rgb(255 255 255 / 0.03), rgb(255 255 255 / 0.006));
 }
-.card h4 {
+.inv-head {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: baseline;
-  gap: 1rem;
+  gap: 0.2rem 1rem;
+}
+.inv-head h4 {
   font-size: 1.05rem;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: #fff;
 }
-.card h4 small {
-  font: 500 0.74rem/1.3 var(--mono);
+.inv-head p {
+  font: 500 0.76rem/1.3 var(--mono);
+  color: var(--muted);
+}
+.inv-head p b {
+  font-size: 0.95rem;
+  font-weight: 700;
   color: var(--chapter);
-  text-align: right;
 }
 .chips {
   display: flex;
@@ -2793,16 +2948,202 @@ mark {
   gap: 0.3rem;
   margin-top: 0.8rem;
 }
-.chips code {
+.chips code,
+.groups code {
   padding: 0.15em 0.5em;
   font-size: 0.76rem;
   color: var(--soft);
 }
-.card .after {
-  margin-top: 0.75rem;
+.groups {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 0.9rem;
+}
+.groups dt {
+  margin-bottom: 0.35rem;
+  font: 500 0.66rem/1.3 var(--mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+.groups dd {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin: 0;
+}
+/* A suffix every name in the group shares (Loss, Sampler, LR), faint so the part that differs reads first. */
+.sfx {
+  color: var(--faint);
+}
+code.dot::before {
+  content: "";
+  display: inline-block;
+  width: 0.45rem;
+  height: 0.45rem;
+  margin-right: 0.4em;
+  border-radius: 50%;
+  background: var(--c);
+  vertical-align: 0.04em;
+}
+code.spark {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45em;
+}
+code.spark svg {
+  flex: none;
+  width: 1.9rem;
+  height: 0.8rem;
+}
+code.spark path {
+  fill: none;
+  stroke: var(--chapter);
+  stroke-width: 1.4;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+.inv-card .after {
+  margin-top: auto;
+  padding-top: 0.85rem;
   font-size: 0.84rem;
   line-height: 1.5;
   color: var(--muted);
+}
+/* The layers: one row per family, one square per module, so a row's length is its count. */
+.fams {
+  display: grid;
+  gap: 0 2.6rem;
+  margin-top: 0.7rem;
+}
+@media (min-width: 900px) {
+  .fams {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: repeat(var(--rows, 6), auto);
+    grid-auto-flow: column;
+  }
+}
+.fams li {
+  display: grid;
+  grid-template-columns: 12.5rem minmax(0, 1fr);
+  align-items: center;
+  gap: 0.35rem 1rem;
+  padding: 0.6rem 0;
+  border-top: 1px solid var(--line);
+}
+.fam-head {
+  grid-row: span 2;
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+}
+.fam-head b {
+  min-width: 1.6rem;
+  font: 700 1.15rem/1 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--chapter);
+}
+.fam-head span {
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--soft);
+}
+.cells {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+.cells i {
+  width: 0.62rem;
+  height: 0.62rem;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--chapter) 85%, #fff);
+}
+.fam-ex {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.4rem;
+  font: 500 0.72rem/1.3 var(--mono);
+  color: var(--faint);
+}
+.fam-ex code {
+  padding: 0 0.2em;
+  background: none;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+@media (max-width: 599px) {
+  .fams li {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .fam-head {
+    grid-row: auto;
+  }
+  .cells {
+    gap: 2px;
+  }
+  .cells i {
+    width: 0.5rem;
+    height: 0.5rem;
+  }
+}
+/* Data: dataset, sampler, loader, joined top to bottom. */
+.pipe {
+  display: grid;
+  gap: 0.55rem;
+  margin-top: 0.9rem;
+}
+.pipe li {
+  position: relative;
+  padding: 0.6rem 0.75rem 0.75rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.8rem;
+  background: rgb(0 0 0 / 0.2);
+}
+.pipe li + li::before {
+  content: "";
+  position: absolute;
+  left: 1.25rem;
+  top: calc(-0.55rem - 1px);
+  width: 1px;
+  height: 0.55rem;
+  background: var(--chapter);
+}
+.pipe .micro span {
+  margin-right: 0.6em;
+  color: var(--chapter);
+}
+.pipe .chips {
+  margin-top: 0.4rem;
+}
+.inv-num .groups {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 7.5rem), 1fr));
+}
+.inv-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.6rem;
+  margin-top: 1rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--line);
+}
+.inv-stats b {
+  display: block;
+  font-size: 1.6rem;
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  line-height: 1;
+  color: #fff;
+}
+.inv-stats span {
+  font: 500 0.68rem/1.3 var(--mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.chips.tail {
+  margin-top: 0.85rem;
 }
 
 /* ---------- The tape ---------- */
@@ -3396,6 +3737,24 @@ mark {
   line-height: 1.5;
   color: var(--muted);
 }
+.flow .flow-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin-top: 0.65rem;
+}
+.flow-tags span {
+  padding: 0.12rem 0.5rem;
+  border: 1px solid var(--line-2);
+  border-radius: 99rem;
+  font: 500 0.7rem/1.4 var(--mono);
+  color: var(--soft);
+}
+.flow-tags code {
+  padding: 0;
+  background: none;
+  font-size: inherit;
+}
 .flow-out {
   display: grid;
   gap: 0.6rem;
@@ -3444,17 +3803,98 @@ mark {
   letter-spacing: -0.04em;
   color: #fff;
 }
-/* The speed protocol: six checks as tiles. */
+/* The speed protocol: six checks on one rail, each with the gate it sets. Down the page on a phone,
+   three by two on a tablet, one row across a wide screen. */
 .protocol {
+  position: relative;
   display: grid;
-  gap: 0.8rem;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 14.5rem), 1fr));
+  gap: 1.4rem 1.2rem;
 }
 .protocol li {
-  padding: 1rem 1.05rem 1.1rem;
-  border: 1px solid var(--line);
-  border-radius: 1rem;
-  background: linear-gradient(160deg, color-mix(in srgb, var(--chapter) 6%, transparent), transparent 60%);
+  position: relative;
+  padding-left: 3.4rem;
+}
+.p-node {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: grid;
+  place-items: center;
+  width: 2.6rem;
+  height: 2.6rem;
+  border: 1px solid color-mix(in srgb, var(--chapter) 50%, transparent);
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--chapter) 12%, var(--ink));
+  color: var(--chapter);
+}
+.p-node svg {
+  width: 1.15rem;
+  height: 1.15rem;
+}
+.p-node i {
+  position: absolute;
+  right: -0.3rem;
+  top: -0.3rem;
+  display: grid;
+  place-items: center;
+  width: 1.15rem;
+  height: 1.15rem;
+  border-radius: 50%;
+  background: var(--chapter);
+  font: 700 0.62rem/1 var(--mono);
+  font-style: normal;
+  color: var(--ink);
+}
+/* The rail: a line through every node. */
+.protocol li:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 1.3rem;
+  top: 2.6rem;
+  bottom: -1.4rem;
+  width: 1px;
+  background: linear-gradient(var(--chapter), color-mix(in srgb, var(--chapter) 25%, transparent));
+}
+.protocol h4 {
+  margin-top: 0.15rem;
+}
+.p-gate {
+  display: inline-block;
+  margin-top: 0.55rem;
+  padding: 0.15rem 0.55rem;
+  border-radius: 99rem;
+  background: color-mix(in srgb, var(--chapter) 13%, transparent);
+  font: 600 0.72rem/1.4 var(--mono);
+  color: var(--chapter);
+}
+@media (min-width: 700px) {
+  .protocol {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 2.2rem 1.4rem;
+  }
+  .protocol li {
+    padding: 3.5rem 0 0;
+  }
+  .protocol li:not(:last-child)::before {
+    left: 2.6rem;
+    right: -1.4rem;
+    top: 1.3rem;
+    bottom: auto;
+    width: auto;
+    height: 1px;
+    background: linear-gradient(90deg, var(--chapter), color-mix(in srgb, var(--chapter) 25%, transparent));
+  }
+  .protocol li:nth-child(3n)::before {
+    display: none;
+  }
+}
+@media (min-width: 1200px) {
+  .protocol {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .protocol li:nth-child(3n)::before {
+    display: block;
+  }
 }
 .small-print {
   font-size: 0.86rem;
@@ -3521,73 +3961,182 @@ mark {
   white-space: normal;
 }
 
-/* ---------- Modes ---------- */
+/* ---------- Modes: the same numbers, then three forks where the modes part ---------- */
 .modes {
   display: grid;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius);
-  overflow: hidden;
+  gap: 0.8rem;
 }
-.mode-row {
-  display: grid;
-  gap: 0.6rem 1.2rem;
-  padding: 1rem 1.15rem;
-  border-top: 1px solid var(--line);
+.mode-same {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+  padding: 0.8rem 1rem;
+  border: 1px solid rgb(74 222 128 / 0.28);
+  border-radius: 0.9rem;
+  background: rgb(74 222 128 / 0.06);
   font-size: 0.92rem;
-  line-height: 1.55;
+  line-height: 1.5;
   color: var(--soft);
 }
-.mode-row:first-child {
-  border-top: 0;
+.mode-same svg {
+  flex: none;
+  width: 1.1rem;
+  height: 1.1rem;
+  margin-top: 0.15rem;
+  color: var(--ok);
 }
-.mode-row > span:first-child {
+.forks {
+  display: grid;
+  gap: 0.8rem;
+}
+.forks > li {
+  padding: 0.9rem 1rem 1rem;
+  border: 1px solid var(--line-2);
+  border-radius: 1rem;
+  background: var(--raise);
+}
+.fork-when {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-size: 0.95rem;
   font-weight: 650;
   color: #fff;
 }
-.mode-row.head {
-  display: none;
+.fork-when svg {
+  flex: none;
+  width: 1.05rem;
+  height: 1.05rem;
+  color: var(--faint);
 }
-@media (min-width: 700px) {
-  .mode-row {
-    grid-template-columns: 1fr 1fr 1.3fr;
+.fork-ways {
+  position: relative;
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+@media (min-width: 640px) {
+  .fork-ways {
+    grid-template-columns: 1fr 1fr;
   }
-  .mode-row.head {
-    display: grid;
-    background: rgb(255 255 255 / 0.025);
-    font: 500 0.68rem/1.4 var(--mono);
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-  }
-  .mode-row.head > span {
-    color: var(--faint);
-    font-weight: 500;
-  }
-  .mode-row .lbl {
-    display: none;
-  }
+}
+.way {
+  padding: 0.65rem 0.8rem 0.75rem;
+  border-radius: 0.75rem;
+  border: 1px solid;
+}
+.way.strict {
+  border-color: rgb(251 113 133 / 0.28);
+  background: linear-gradient(160deg, rgb(251 113 133 / 0.08), transparent 70%);
+}
+.way.hard {
+  border-color: rgb(47 211 176 / 0.28);
+  background: linear-gradient(160deg, rgb(47 211 176 / 0.08), transparent 70%);
+}
+.way .micro {
+  font-size: 0.64rem;
+}
+.way.strict .micro {
+  color: var(--bad);
+}
+.way.hard .micro {
+  color: var(--grad);
+}
+.way-head {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 0.3rem;
+  font-size: 0.95rem;
+  color: #fff;
+}
+.way-head svg {
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+}
+.way.strict .way-head svg {
+  color: var(--bad);
+}
+.way.hard .way-head svg {
+  color: var(--grad);
+}
+.way-rest {
+  margin-top: 0.2rem;
+  font-size: 0.84rem;
+  line-height: 1.5;
+  color: var(--muted);
 }
 
 /* ---------- Where unsafe code lives: a meter, the crates that forbid it, and the three that don't ---------- */
 .safety {
   display: grid;
-  gap: 1.4rem;
+  gap: 1rem;
 }
-.safety-meter p {
-  font-size: 1rem;
-  color: var(--soft);
+.zone {
+  display: grid;
+  gap: 1rem 2rem;
+  padding: clamp(1rem, 2vw, 1.4rem);
+  border: 1px solid rgb(74 222 128 / 0.22);
+  border-radius: 1.2rem;
+  background: linear-gradient(170deg, rgb(74 222 128 / 0.06), transparent 60%);
 }
-.safety-meter b {
-  margin-right: 0.35rem;
-  font-size: clamp(2.6rem, 5vw, 3.6rem);
+.zone.edge {
+  border-color: rgb(108 200 247 / 0.24);
+  background: linear-gradient(170deg, rgb(108 200 247 / 0.06), transparent 60%);
+}
+@media (min-width: 1000px) {
+  .zone {
+    grid-template-columns: minmax(0, 18rem) minmax(0, 1fr);
+    align-items: start;
+  }
+}
+.zone-head .micro {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  color: var(--ok);
+  text-transform: none;
+  letter-spacing: 0.04em;
+}
+.zone.edge .zone-head .micro {
+  color: var(--sky);
+  text-transform: uppercase;
+  letter-spacing: 0.15em;
+}
+.zone-head .micro svg {
+  width: 1rem;
+  height: 1rem;
+}
+.zone-n {
+  margin-top: 0.5rem;
+  font-size: 1.05rem;
+  font-weight: 650;
+  color: #fff;
+}
+.zone-n b {
+  margin-right: 0.3rem;
+  font-size: clamp(2.4rem, 4.4vw, 3.3rem);
   font-weight: 800;
   letter-spacing: -0.05em;
   line-height: 1;
   color: var(--ok);
 }
+.zone.edge .zone-n b {
+  color: var(--sky);
+}
+.zone-sub {
+  margin-top: 0.4rem;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.zone .safe-list {
+  align-content: start;
+}
 .segs {
   display: flex;
   gap: 4px;
-  margin-top: 0.9rem;
 }
 .segs span {
   flex: 1;
@@ -3601,8 +4150,8 @@ mark {
   box-shadow: 0 0 12px -2px rgb(251 191 36 / 0.6);
 }
 .segs .allow {
-  background: var(--bad);
-  box-shadow: 0 0 12px -2px rgb(251 113 133 / 0.6);
+  background: var(--sky);
+  box-shadow: 0 0 12px -2px rgb(108 200 247 / 0.6);
 }
 .safe-list {
   display: flex;
@@ -3639,9 +4188,9 @@ mark {
   flex-direction: column;
   height: 100%;
   padding: 1rem 1.1rem 1.05rem;
-  border: 1px solid rgb(251 113 133 / 0.3);
+  border: 1px solid rgb(108 200 247 / 0.3);
   border-radius: 1rem;
-  background: linear-gradient(160deg, rgb(251 113 133 / 0.07), transparent 60%);
+  background: linear-gradient(160deg, rgb(108 200 247 / 0.07), rgb(0 0 0 / 0.15) 60%);
   transition: border-color 0.2s;
 }
 .unsafe-list .deny a {
@@ -3652,7 +4201,7 @@ mark {
   border-color: var(--line-3);
 }
 .unsafe-list .micro {
-  color: var(--bad);
+  color: var(--sky);
 }
 .unsafe-list .deny .micro {
   color: var(--warn);
@@ -3668,13 +4217,19 @@ mark {
   line-height: 1.5;
   color: var(--muted);
 }
-.crate-meta {
+.crate-can {
   display: flex;
-  gap: 1rem;
+  flex-wrap: wrap;
+  gap: 0.3rem;
   margin-top: auto;
-  padding-top: 0.7rem;
-  font: 500 0.74rem/1.4 var(--mono);
-  color: var(--faint);
+  padding-top: 0.8rem;
+}
+.crate-can span {
+  padding: 0.15rem 0.5rem;
+  border: 1px solid var(--line-2);
+  border-radius: 99rem;
+  font: 500 0.7rem/1.4 var(--mono);
+  color: var(--soft);
 }
 
 /* ---------- Where it wins: one card per op ---------- */
@@ -3795,9 +4350,55 @@ mark {
 
 
 /* ---------- Start ---------- */
+/* Two ways in: what each brings beside its Cargo.toml on a wide screen, above it on a phone. */
 .install {
   display: grid;
   gap: 1rem;
+}
+.way-in {
+  display: grid;
+  gap: 0.9rem 1.6rem;
+  align-items: start;
+}
+@media (min-width: 1000px) {
+  .way-in {
+    grid-template-columns: minmax(0, 17rem) minmax(0, 1fr);
+  }
+}
+.way-in-head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.2rem 0.75rem;
+  align-items: center;
+}
+.way-n {
+  grid-row: span 2;
+  display: grid;
+  place-items: center;
+  width: 2.2rem;
+  height: 2.2rem;
+  border: 1px solid color-mix(in srgb, var(--chapter) 50%, transparent);
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--chapter) 12%, transparent);
+  font: 700 0.9rem/1 var(--mono);
+  color: var(--chapter);
+}
+.way-in-head h4 {
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: #fff;
+}
+.way-in-head > p {
+  font-size: 0.88rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.way-in-head .chips {
+  grid-column: 1 / -1;
+  margin-top: 0.5rem;
+}
+.way-in .codebox {
+  min-width: 0;
 }
 /* Where it stands: what works and what doesn't yet, side by side. */
 .can {
@@ -3878,12 +4479,35 @@ mark {
 .users a:hover {
   border-color: color-mix(in srgb, var(--chapter) 60%, transparent);
 }
+.users a {
+  display: flex;
+  flex-direction: column;
+}
+.users .micro {
+  margin-bottom: 0.45rem;
+  color: var(--chapter);
+}
 .users h4 {
   display: flex;
   align-items: center;
   gap: 0.45rem;
-  font: 600 1rem/1.3 var(--mono);
+  font: 600 1.05rem/1.3 var(--mono);
   color: #fff;
+}
+.user-runs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin-top: auto;
+  padding-top: 0.8rem;
+}
+.users .user-runs span {
+  padding: 0.12rem 0.5rem;
+  border: 1px solid color-mix(in srgb, var(--chapter) 30%, transparent);
+  border-radius: 99rem;
+  background: color-mix(in srgb, var(--chapter) 7%, transparent);
+  font: 500 0.7rem/1.4 var(--mono);
+  color: var(--soft);
 }
 .users h4 svg {
   width: 0.9rem;
@@ -3909,6 +4533,63 @@ mark {
 .closing .d3 {
   --chapter: var(--flame);
 }
+.closing-lede {
+  max-width: 36rem;
+  margin: 0.9rem auto 0;
+  font-size: clamp(1rem, 1.3vw, 1.15rem);
+  color: var(--soft);
+}
 .closing .cta {
   justify-content: center;
+}
+/* Who you might be, and where on the page to look first: the model sites' closing cards. */
+.paths {
+  display: grid;
+  gap: 0.8rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  margin-top: 1rem;
+}
+.paths li {
+  display: flex;
+  flex-direction: column;
+  padding: 1.1rem 1.2rem 1.2rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: rgb(255 255 255 / 0.015);
+}
+.paths h4 {
+  font-size: 1.02rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: #fff;
+}
+.paths li > p:not([class]) {
+  margin-top: 0.35rem;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.path-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: auto;
+  padding-top: 0.85rem;
+}
+.path-links a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2rem;
+  padding: 0.2rem 0.65rem;
+  border: 1px solid var(--line-2);
+  border-radius: 0.55rem;
+  font: 500 0.74rem/1.3 var(--mono);
+  color: var(--soft);
+  transition:
+    border-color 0.2s,
+    color 0.2s;
+}
+.path-links a:hover {
+  border-color: color-mix(in srgb, var(--chapter) 55%, transparent);
+  color: #fff;
 }

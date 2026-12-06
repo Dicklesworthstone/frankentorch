@@ -93,7 +93,7 @@ function cards(lab: LabInput) {
     { to: "lab", colour: "#a78bfa", draw: drawLab(lab), head: "Real training, in your tab", text: "Train on real handwriting, learn a filter back, race fifteen optimizers.", stat: `${pct(lab.digits.curve.at(-1)!.test)} on unseen digits` },
     { to: "replay", colour: "#2fd3b0", draw: drawReplay, head: "Gradients with a receipt", text: "The backward pass runs in a fixed order and reports every step it took.", stat: "Same bits on every run" },
     { to: "parity", colour: "#ffd166", draw: drawParity, head: "Checked against PyTorch", text: "A harness hands real PyTorch the same case and compares the answers.", stat: `${facts.fmt(conf.tests)} conformance tests` },
-    { to: "guards", colour: "#fb7185", draw: drawGuards, head: "Mistakes stop the run", text: "Change a saved tensor in place and the backward pass refuses, by name.", stat: `${facts.forbidCount} of ${facts.crateFacts.length} crates forbid unsafe` },
+    { to: "guards", colour: "#fb7185", draw: drawGuards, head: "Mistakes stop the run", text: "Change a saved tensor in place and the backward pass refuses, by name.", stat: "No unsafe outside the kernels" },
     { to: "speed", colour: "#a6e34a", draw: drawSpeed, head: "Faster than PyTorch", text: "Head to head on the same machine and thread count, replicated before it's quoted.", stat: `Up to ${best}× faster` },
   ];
   return `<ul class="glance">${items
@@ -109,7 +109,7 @@ function cards(lab: LabInput) {
 /** Left to right within a layer, chosen so the wires cross as little as they can. */
 const ORDER = ["ft-conformance", "ft-nn", "ft-optim", "ft-data", "ft-api", "ft-autograd", "ft-dispatch", "ft-serialize", "ft-kernel-cpu", "ft-device", "ft-runtime", "ft-core", "ft-kernel-metal", "ft-kernel-cuda"];
 const rank = (dir: string) => (ORDER.includes(dir) ? ORDER.indexOf(dir) : ORDER.length);
-const POLICY = { forbid: "forbids unsafe", deny: "denies unsafe, with marked exceptions", allow: "allows unsafe" } as const;
+const POLICY = { forbid: "forbids unsafe", deny: "denies unsafe, with marked exceptions", allow: "unsafe only at the GPU driver boundary" } as const;
 
 function stackFigure() {
   const all = facts.crateFacts;
@@ -150,7 +150,7 @@ function stackFigure() {
     className: "fig-stack",
     body: `<div class="stack"><div class="stack-map"><svg class="wires" aria-hidden="true"></svg><ol class="layers">${rows}</ol>
 <div class="apart"><p class="micro">Beside the stack: GPU crates you call directly</p><div class="layer">${apart.map(node).join("")}</div></div>
-<p class="legend"><span class="u-forbid">forbids unsafe</span><span class="u-deny">denies it, with marked exceptions</span><span class="u-allow">allows it</span><span class="w-down">builds on</span><span class="w-up">used by</span></p></div>
+<p class="legend"><span class="u-forbid">forbids unsafe</span><span class="u-deny">denies it, with marked exceptions</span><span class="u-allow">GPU driver boundary</span><span class="w-down">builds on</span><span class="w-up">used by</span></p></div>
 <aside class="stack-detail" aria-live="polite">${detail}</aside></div>`,
     note: `Read from each crate's \`Cargo.toml\` and sources at commit \`${facts.head}\`. A line joins a crate to the ones it depends on directly, unless another of its dependencies already brings that one in.`,
   });

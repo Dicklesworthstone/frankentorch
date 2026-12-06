@@ -39,52 +39,60 @@ function inplace(r: Inplace) {
   });
 }
 
+/** Where the two modes part: the situation, then what each mode does, side by side. */
 function modes() {
-  const rows: [string, string, string][] = [
-    [
-      "An op has no kernel on this path",
-      "Refuses with an error.",
-      "Falls back to a composite or another backend, and writes `fallback=true` into the evidence ledger.",
-    ],
-    ["A backward pass starts inside another", "Refused: reentrant depth 0.", "Allowed two levels deep, and flagged in the telemetry."],
-    [
-      "A checkpoint is decoded",
-      "The parser rejects unknown fields.",
-      "Fields are checked against an allowlist before parsing. Unknown fields are rejected here too.",
-    ],
+  type Way = [ic: Parameters<typeof icon>[0], head: string, rest: string];
+  const forks: { when: string; strict: Way; hard: Way }[] = [
+    { when: "An op has no kernel on this path", strict: ["cross", "Refuses", "with an error"], hard: ["redo", "Falls back", "to a composite or another backend, and writes `fallback=true` into the evidence ledger"] },
+    { when: "A backward pass starts inside another", strict: ["cross", "Refuses", "at reentrant depth 0"], hard: ["check", "Allows two levels", "and flags it in the telemetry"] },
+    { when: "A checkpoint is decoded", strict: ["shield", "Rejects unknown fields", "in the parser"], hard: ["shield", "Checks an allowlist first", "then rejects unknown fields too"] },
   ];
-  return `<div class="modes reveal" role="table" aria-label="Where strict and hardened mode differ"><div class="mode-row head" role="row"><span role="columnheader">When</span><span role="columnheader">Strict</span><span role="columnheader">Hardened</span></div>${rows
-    .map(
-      ([when, strict, hard]) =>
-        `<div class="mode-row" role="row"><span role="rowheader">${escape(when)}</span><span role="cell"><span class="lbl">Strict</span>${copy(strict)}</span><span role="cell"><span class="lbl">Hardened</span>${copy(hard)}</span></div>`,
-    )
-    .join("")}</div>
+  const way = (mode: string, cls: string, [ic, head, rest]: Way) =>
+    `<div class="way ${cls}"><p class="micro">${mode}</p><p class="way-head">${icon(ic)}<b>${escape(head)}</b></p><p class="way-rest">${copy(rest)}</p></div>`;
+  return `<div class="modes reveal">
+<p class="mode-same">${icon("check")}<span>${copy("On the normal path both modes compute the same numbers: the tape above gives one fingerprint in each.")}</span></p>
+<ol class="forks">${forks
+    .map((f) => `<li><p class="fork-when">${icon("fork")}<span>${escape(f.when)}</span></p><div class="fork-ways">${way("Strict", "strict", f.strict)}${way("Hardened", "hard", f.hard)}</div></li>`)
+    .join("")}</ol></div>
 ${codebox({ label: "Pick one per session", source: "let strict = FrankenTorchSession::new(ExecutionMode::Strict);\nlet hardened = FrankenTorchSession::new(ExecutionMode::Hardened);", lang: "rust" })}`;
 }
 
-/** Why each crate that doesn't forbid unsafe code needs it. facts.ts stops the build if the set changes. */
-const WHY: Record<string, (c: facts.Crate) => string> = {
-  "ft-kernel-cpu": (c) => `Denies it crate-wide, with ${c.allows} marked exceptions: SIMD intrinsics, output buffers filled without zeroing them first, and parallel writes to disjoint slots.`,
-  "ft-kernel-metal": () => "Calls Apple's Metal driver for GPU kernels. Opt-in: nothing in the stack depends on it.",
-  "ft-kernel-cuda": () => "Loads the CUDA driver at runtime to find NVIDIA devices and read what they can do. Opt-in: nothing in the stack depends on it.",
+/** What each kernel crate does, and what it can do. facts.ts stops the build if the set of crates that don't forbid unsafe code changes. */
+const KERNELS: Record<string, { where: string; what: (c: facts.Crate) => string; can: (c: facts.Crate) => string[] }> = {
+  "ft-kernel-cpu": {
+    where: "CPU · SIMD",
+    what: (c) => `The CPU kernels, vectorized and run across threads. Unsafe code is denied crate-wide; ${c.allows} marked exceptions cover SIMD intrinsics, output buffers filled without zeroing them first, and parallel writes to disjoint slots.`,
+    can: (c) => ["SIMD", "AVX-512 paths", "rayon threads", `${c.allows} marked exceptions`],
+  },
+  "ft-kernel-metal": {
+    where: "Apple GPU · Metal",
+    what: () => "Runs transformer encoders on Apple GPUs in one command buffer: matmul, attention, layer norm, GELU and softmax. Its compute gateway runs your own Metal shaders too.",
+    can: () => ["opt-in", "f16 weights", "safe API for callers"],
+  },
+  "ft-kernel-cuda": {
+    where: "NVIDIA GPU · CUDA",
+    what: () => "Finds NVIDIA GPUs and reads each one's name, memory and compute capability. It loads the driver at runtime, so it builds on any machine without a CUDA toolkit.",
+    can: () => ["opt-in", "driver loaded at runtime", "builds anywhere"],
+  },
 };
 
-/** Fourteen crates as a meter: the ones that forbid unsafe code, and a card for each that doesn't. */
+/** The crates as two zones: everything that forbids unsafe code, and the kernels at the hardware edge. */
 function crates() {
   const all = [...facts.crateFacts].sort((a, b) => b.layer - a.layer || a.dir.localeCompare(b.dir));
   const safe = all.filter((c) => c.unsafe === "forbid");
   const rest = all.filter((c) => c.unsafe !== "forbid");
-  const shield = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 5 6v5c0 4.5 3 8 7 10 4-2 7-5.5 7-10V6z"/><path d="m9 12 2 2 4-4"/></svg>`;
   const segs = [...safe, ...rest].map((c) => `<span class="${c.unsafe}"></span>`).join("");
   return `<div class="safety reveal">
-<div class="safety-meter"><p><b>${safe.length}</b> of ${all.length} crates forbid unsafe code</p><div class="segs" aria-hidden="true">${segs}</div></div>
-<ul class="safe-list">${safe.map((c) => `<li><a href="${repo}/tree/main/crates/${c.dir}">${shield}${escape(c.dir)}</a></li>`).join("")}</ul>
+<div class="zone safe"><div class="zone-head"><p class="micro">${icon("shield")}#![forbid(unsafe_code)]</p><p class="zone-n"><b>${safe.length}</b> crates with no unsafe code</p><p class="zone-sub">Checked by the compiler. Nothing inside a crate can switch it off.</p></div>
+<ul class="safe-list">${safe.map((c) => `<li><a href="${repo}/tree/main/crates/${c.dir}">${icon("shield")}${escape(c.dir)}</a></li>`).join("")}</ul></div>
+<div class="segs" aria-hidden="true">${segs}</div>
+<div class="zone edge"><div class="zone-head"><p class="micro">${icon("chip")}The hardware edge</p><p class="zone-n"><b>${rest.length}</b> kernel crates</p><p class="zone-sub">Where Rust meets SIMD intrinsics and GPU drivers, fenced off from everything above.</p></div>
 <ul class="unsafe-list">${rest
-    .map(
-      (c) =>
-        `<li class="${c.unsafe}"><a href="${repo}/tree/main/crates/${c.dir}"><p class="micro">${c.unsafe === "deny" ? "deny(unsafe_code), marked exceptions" : "hardware path"}</p><h4>${escape(c.dir)}</h4><p>${escape(WHY[c.dir]!(c))}</p><p class="crate-meta"><span>${facts.fmt(c.lines)} lines</span><span>${facts.fmt(c.tests)} tests</span></p></a></li>`,
-    )
-    .join("")}</ul></div>`;
+    .map((c) => {
+      const k = KERNELS[c.dir]!;
+      return `<li class="${c.unsafe}"><a href="${repo}/tree/main/crates/${c.dir}"><p class="micro">${escape(k.where)}</p><h4>${escape(c.dir)}</h4><p>${escape(k.what(c))}</p><p class="crate-can">${k.can(c).map((x) => `<span>${escape(x)}</span>`).join("")}</p></a></li>`;
+    })
+    .join("")}</ul></div></div>`;
 }
 
 function render(r: Inplace) {
@@ -111,7 +119,7 @@ function render(r: Inplace) {
       id: "unsafe",
       eyebrow: "forbid(unsafe_code)",
       title: "Memory safety, *enforced by the compiler*.",
-      kicker: `\`#![forbid(unsafe_code)]\` is checked by the compiler, and nothing inside the crate can switch it off. ${facts.numberWord(facts.forbidCount).replace(/^./, (c) => c.toUpperCase())} of ${facts.numberWord(facts.crateFacts.length)} crates carry it; the rest keep unsafe code to the paths where hardware asks for it.`,
+      kicker: `Every crate above the hardware carries \`#![forbid(unsafe_code)]\`: tensors, autograd, \`nn\`, \`optim\`, data, files and the session your code calls. Unsafe code lives in the ${facts.numberWord(facts.kernelCrates.length)} kernel crates, where Rust meets SIMD intrinsics and GPU drivers.`,
       body: crates(),
     }),
     chapterClose,

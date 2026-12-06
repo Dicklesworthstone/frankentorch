@@ -90,6 +90,13 @@ export const datasets = need(implsOf("Dataset", dataTexts), "datasets", 2);
 export const samplers = need(unique(dataTexts.flatMap((t) => [...t.matchAll(/^pub struct (\w+Sampler)\b/gm)].map((m) => m[1]!))), "samplers", 3);
 const dtypeBlock = read(join(crates, "ft-core/src/lib.rs")).match(/pub enum DType \{([^}]*)\}/);
 export const dtypes = need((dtypeBlock?.[1] ?? "").split(",").map((s) => s.trim()).filter(Boolean), "dtypes", 8);
+/** What ONNX export writes: the layer kinds of `OnnxLayerSpec` and the activations of `OnnxActivation`, from ft-serialize. */
+const serializeText = withoutTests(read(join(crates, "ft-serialize/src/lib.rs")));
+const variants = (name: string) =>
+  [...(serializeText.match(new RegExp(`pub enum ${name} \\{([\\s\\S]*?)\\n\\}`))?.[1] ?? "").matchAll(/^ {4}(\w+)\b/gm)].map((m) => m[1]!);
+const ONNX_NAMES: Record<string, string> = { Relu: "ReLU", Gelu: "GELU", Silu: "SiLU" };
+export const onnxLayers = need(variants("OnnxLayerSpec").filter((v) => v !== "Activation"), "ONNX layer kinds", 2);
+export const onnxActivations = need(variants("OnnxActivation").filter((v) => v !== "Identity").map((v) => ONNX_NAMES[v] ?? v), "ONNX activations", 3);
 
 /* ---------- Tests and fuzzing ---------- */
 const allRust = walk(crates);
@@ -190,6 +197,13 @@ const allowing = crateFacts.filter((c) => c.unsafe !== "forbid").map((c) => c.di
 if (allowing.sort().join() !== Object.keys(UNSAFE_USES).sort().join())
   throw Error(`facts: the crates that allow unsafe code are now ${allowing.join(", ")}; update UNSAFE_USES and the safety chapter`);
 export const unsafeUses = Object.values(UNSAFE_USES);
+/**
+ * The kernel crates: the hardware edge. The page says there is no unsafe code outside them, so the build
+ * stops if a crate that isn't a kernel crate ever stops forbidding it.
+ */
+export const kernelCrates = crateFacts.filter((c) => c.dir.startsWith("ft-kernel-")).map((c) => c.dir);
+const unsafeOutsideKernels = crateFacts.filter((c) => c.unsafe !== "forbid" && !kernelCrates.includes(c.dir)).map((c) => c.dir);
+if (unsafeOutsideKernels.length) throw Error(`facts: ${unsafeOutsideKernels.join(", ")} allow unsafe code outside the kernels; the page says none do`);
 export const numberWord = (n: number) => ["no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"][n] ?? String(n);
 export const andList = (xs: string[]) => (xs.length < 3 ? xs.join(" and ") : `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}`);
 
