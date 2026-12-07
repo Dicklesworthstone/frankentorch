@@ -1153,12 +1153,14 @@ pre.code .line.hot {
 .missing {
   padding: clamp(8rem, 18vw, 12rem) 0 8rem;
 }
-/* The 404 page is shorter than a tall window: its main takes the slack, so the footer sits at the bottom. */
-body:has(> main > .missing) {
+/* The 404 page is shorter than a tall window: its main takes the slack, so the footer sits at the bottom.
+   The build marks its body; a :has() rule with the body as its subject would have every text change on
+   every page restyle from the body down (Chrome re-checks the rule on each insertion and removal). */
+body.fill-window {
   display: flex;
   flex-direction: column;
 }
-body:has(> main > .missing) > main {
+body.fill-window > main {
   flex: 1 0 auto;
 }
 .missing .lede {
