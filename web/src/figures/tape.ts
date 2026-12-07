@@ -115,7 +115,8 @@ export default function tape(root: HTMLElement) {
     mode = v;
     void load();
   });
-  // The gradient edges animate; they stop while the figure is off screen.
-  new IntersectionObserver(([e]) => root.toggleAttribute("data-onscreen", e!.isIntersecting)).observe(root);
+  // The gradient edges animate; they stop while the figure is off screen. One report can carry more than one
+  // change, oldest first.
+  new IntersectionObserver((entries) => root.toggleAttribute("data-onscreen", entries.at(-1)!.isIntersecting)).observe(root);
   void load();
 }

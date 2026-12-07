@@ -196,8 +196,10 @@ export const FAMILIES: [Family, string][] = [
 
 /**
  * Every optimizer in ft-optim, with the step size it races at on each surface: for each one, the best of
- * a sweep of step sizes on that surface from the default start, run by this engine. Everything else is
- * PyTorch's default, except SGD's momentum of 0.9.
+ * a sweep of step sizes (1, 2 and 5 in each decade, 0.001 to 2) on that surface from the default start, run
+ * by this engine and ranked as `standings` ranks the board. Everything else is
+ * PyTorch's default, except SGD's momentum of 0.9 and LBFGS, which the engine runs one iteration a step
+ * (PyTorch's default is 20) with ft-optim's default strong-Wolfe line search (PyTorch's default has none).
  */
 export const RACERS: { name: string; family: Family; colour: string; lr: Record<RaceSurface, number> }[] = [
   { name: "LBFGS", family: "curvature", colour: "#ff6fb5", lr: { himmelblau: 0.1, rosenbrock: 0.5, bowl: 1 } },
@@ -208,7 +210,7 @@ export const RACERS: { name: string; family: Family; colour: string; lr: Record<
   { name: "RAdam", family: "adam", colour: "#ff5f3a", lr: { himmelblau: 0.1, rosenbrock: 0.005, bowl: 0.1 } },
   { name: "Adamax", family: "adam", colour: "#f4a261", lr: { himmelblau: 2, rosenbrock: 1, bowl: 2 } },
   { name: "SparseAdam", family: "adam", colour: "#e9c46a", lr: { himmelblau: 0.5, rosenbrock: 1, bowl: 0.2 } },
-  { name: "RMSprop", family: "rates", colour: "#6cc8f7", lr: { himmelblau: 0.2, rosenbrock: 0.2, bowl: 0.5 } },
+  { name: "RMSprop", family: "rates", colour: "#6cc8f7", lr: { himmelblau: 0.2, rosenbrock: 0.2, bowl: 2 } },
   { name: "Adagrad", family: "rates", colour: "#93b4ff", lr: { himmelblau: 2, rosenbrock: 2, bowl: 2 } },
   { name: "Adadelta", family: "rates", colour: "#4fd1ff", lr: { himmelblau: 1, rosenbrock: 2, bowl: 2 } },
   { name: "Adafactor", family: "rates", colour: "#b9a8ff", lr: { himmelblau: 0.5, rosenbrock: 1, bowl: 1 } },
@@ -232,7 +234,7 @@ export const raceRequest = (surface: RaceSurface, start: [number, number] = RACE
 export interface Racer {
   name: string;
   lr: number;
-  /** [a, b, f] before each step, to five figures, while f stays finite. */
+  /** [a, b, f] before each step, to five figures, up to and including the first entry whose f is not finite. */
   path: (number | string)[];
   /** The first step at which f is under the target, if any. */
   reached: number | null;

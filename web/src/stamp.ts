@@ -5,8 +5,8 @@
  *
  * `bun src/stamp.ts <file>` writes the current stamp to <file> (engine/build.sh does this).
  */
-import { writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 const repo = resolve(import.meta.dir, "../..");
 const git = (...args: string[]) => {
@@ -17,7 +17,13 @@ const git = (...args: string[]) => {
 export function cratesStamp(): string {
   const tree = git("rev-parse", "HEAD:crates").slice(0, 12);
   const lock = git("rev-parse", "HEAD:Cargo.lock").slice(0, 12);
-  const diff = git("diff", "HEAD", "--", "crates", "Cargo.lock");
+  // `git diff` leaves out files git doesn't track yet, and a new source file changes a build as much as an edit.
+  const untracked = git("ls-files", "-z", "--others", "--exclude-standard", "--", "crates")
+    .split("\0")
+    .filter(Boolean)
+    .map((f) => `${f}\n${readFileSync(join(repo, f), "utf8")}`)
+    .join("\n");
+  const diff = git("diff", "HEAD", "--", "crates", "Cargo.lock") + untracked;
   return `${tree || "unknown"}.${lock || "unknown"}${diff ? `+${Bun.hash(diff).toString(16)}` : ""}`;
 }
 

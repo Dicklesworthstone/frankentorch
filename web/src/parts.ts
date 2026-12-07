@@ -20,7 +20,6 @@ const ICONS = {
   copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/>',
   star: '<path d="m12 3.6 2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/>',
   step: '<path d="M6 5v14M10 5.5v13l9-6.5z"/>',
-  book: '<path d="M4 5a2 2 0 0 1 2-2h13v15H6a2 2 0 0 0-2 2zM4 19a2 2 0 0 0 2 2h13v-3"/>',
   shield: '<path d="M12 3 5 6v5c0 4.5 3 8 7 10 4-2 7-5.5 7-10V6z"/><path d="m9 12 2 2 4-4"/>',
   fork: '<path d="M6 3v12"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
   chip: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
@@ -124,7 +123,7 @@ export const seg = (name: string, label: string, options: [value: string, text: 
  * value from aria-valuetext, which `slider()` in figures/lib.ts keeps current.
  */
 export const range = (name: string, label: string, min: number, max: number, step: number, value: number, shown: string) =>
-  `<label class="range" data-range="${name}"><span><b id="range-${name}">${escape(label)}</b><span class="val" aria-hidden="true">${escape(shown)}</span></span><input type="range" aria-labelledby="range-${name}" min="${min}" max="${max}" step="${step}" value="${value}" aria-valuetext="${escape(shown)}" style="--p:${((value - min) / (max - min)) * 100}%"></label>`;
+  `<label class="range" data-range="${name}"><span><b id="range-${name}">${escape(label)}</b><span class="val" aria-hidden="true">${escape(shown)}</span></span><input type="range" autocomplete="off" aria-labelledby="range-${name}" min="${min}" max="${max}" step="${step}" value="${value}" aria-valuetext="${escape(shown)}" style="--p:${((value - min) / (max - min)) * 100}%"></label>`;
 
 /** Copy-to-clipboard for a code box; site.js wires every `[data-copy]`. */
 export const copyButton = `<button type="button" class="copy" data-copy>${icon("copy")}<span>Copy</span></button>`;

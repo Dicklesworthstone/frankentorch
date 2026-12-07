@@ -59,12 +59,18 @@ const drawGuards = `<svg viewBox="0 0 240 132" aria-hidden="true">
 <g ${mono} font-size="8.5" text-anchor="middle"><text x="120" y="99" class="stopt">✕ backward refused</text></g>
 </svg>`;
 
-/** The wins in miniature: one bar per op, its length the speedup over PyTorch on a scale to 3×. */
+/**
+ * The wins in miniature: one bar per op, its length the speedup over PyTorch on a scale to 3×. The rows sit
+ * in the middle of the drawing however many there are, and each track ends short of the figure beside it.
+ */
 const drawSpeed = (() => {
+  // A row runs from its name's cap height (y − 9) to the foot of its bar (y + 13).
+  const gap = Math.min(40, 110 / ROWS.length);
+  const top = 66 - ((ROWS.length - 1) * gap + 4) / 2;
   const bars = ROWS.map((r, i) => {
-    const y = 18 + i * 34;
-    const w = (r.ratio / 3) * 196;
-    return `<text x="14" y="${y - 3}" class="op-n">${escape(r.op)}</text><rect x="14" y="${y + 2}" width="196" height="11" rx="3" class="track"/><rect x="14" y="${y + 2}" width="${w.toFixed(1)}" height="11" rx="3" class="fast"/><text x="226" y="${y + 11}" text-anchor="end" class="x">${escape(r.shown)}</text>`;
+    const y = Math.round(top + i * gap);
+    const w = (r.ratio / 3) * 182;
+    return `<text x="14" y="${y - 3}" class="op-n">${escape(r.op)}</text><rect x="14" y="${y + 2}" width="182" height="11" rx="3" class="track"/><rect x="14" y="${y + 2}" width="${w.toFixed(1)}" height="11" rx="3" class="fast"/><text x="226" y="${y + 11}" text-anchor="end" class="x">${escape(r.shown)}</text>`;
   }).join("");
   return `<svg viewBox="0 0 240 132" aria-hidden="true"><g ${mono} font-size="8">${bars}</g></svg>`;
 })();

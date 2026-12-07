@@ -1,5 +1,6 @@
 /* ---------- Motion on scroll ---------- */
-@media (prefers-reduced-motion: no-preference) {
+/* Screens only: a printed page has no scrolling to bring the hidden parts in. */
+@media screen and (prefers-reduced-motion: no-preference) {
   .js .reveal {
     opacity: 0;
     transform: translateY(24px);
@@ -1442,6 +1443,10 @@
   background: color-mix(in srgb, var(--c) 42%, var(--panel));
   box-shadow: inset 0 0 0 2px var(--c);
 }
+/* The tiles are positioned, so each later one paints over an earlier one's focus ring; a focused tile comes forward. */
+.tile:focus-visible {
+  z-index: 1;
+}
 .tile.rest {
   background: color-mix(in srgb, var(--c) 10%, var(--panel));
 }
@@ -2001,7 +2006,9 @@ button.cm-cell:hover,
   display: block;
   width: 100%;
   aspect-ratio: 1;
-  border: 1px solid color-mix(in srgb, var(--chapter) 35%, transparent);
+  /* Inside the edge, as .rc-bg's: a border would shrink the box the plot is drawn for and stretch it. */
+  outline: 1px solid color-mix(in srgb, var(--chapter) 35%, transparent);
+  outline-offset: -1px;
   border-radius: 1rem;
   background: #0b0918;
   cursor: crosshair;
@@ -2307,8 +2314,11 @@ button.cm-cell:hover,
   height: 100%;
   border-radius: 1rem;
 }
+/* The frame is an outline drawn inside the edge, not a border: a border takes a pixel from each side of the
+   canvas's box, so the contours would be resampled and sit up to a pixel off the paths drawn over them. */
 .rc-bg {
-  border: 1px solid color-mix(in srgb, var(--chapter) 35%, transparent);
+  outline: 1px solid color-mix(in srgb, var(--chapter) 35%, transparent);
+  outline-offset: -1px;
   background: #0b0918;
 }
 .rc-fg {
@@ -2349,9 +2359,12 @@ button.cm-cell:hover,
 .rc-head .f {
   text-transform: none;
 }
-.rc-head [data-out="step"] {
+/* A step count keeps the width of three digits, each with the label's 0.15em of letter-spacing, so the
+   labels wrap the same way at step 0 as at the last step and the figure keeps its height while a run plays. */
+.rc-head [data-out="step"],
+.fl-k [data-out="step"] {
   display: inline-block;
-  min-width: 3ch;
+  min-width: calc(3ch + 0.45em);
   text-align: right;
 }
 /* The sentence under the filter lab is shorter while a run plays; its room stays. Three lines hold the
@@ -4381,7 +4394,7 @@ code.spark path {
   background: rgb(166 227 74 / 0.12);
   color: var(--lime);
 }
-@media (prefers-reduced-motion: no-preference) {
+@media screen and (prefers-reduced-motion: no-preference) {
   .js .win.reveal .lane i::before {
     transform: scaleX(0);
     transition: transform calc(1.6s * var(--t)) 0.3s linear;

@@ -5,6 +5,7 @@
  */
 import { codebox } from "../code";
 import { SOURCE } from "../digits";
+import * as facts from "../facts";
 import { escape } from "../layout";
 import {
   DIGITS,
@@ -63,6 +64,10 @@ export interface LabInput {
   /** The recorded network's answer for the test set's first digit. */
   sample: Prediction;
 }
+
+// The race's copy, here and on the overview's card, says "fifteen optimizers" in words. build.ts checks that
+// the race runs every optimizer in ft-optim; this stops the build if their number changes under the words.
+if (facts.optimizers.length !== 15) throw Error(`lab: ft-optim has ${facts.optimizers.length} optimizers; the copy says fifteen`);
 
 const chapter: Chapter = {
   id: "lab",
@@ -155,7 +160,7 @@ function raceFigure(o: LabInput) {
 <p class="rc-sum" data-out="summary" aria-live="polite">${raceSummary(run)}</p>
 </div>
 </div>`,
-    note: `${fmt(RACE.steps)} steps each of ft-optim's own \`step\` on gradients from \`tensor_backward\` (LBFGS through its closure). Each races at its best step size for that surface, from a sweep this engine ran; the rest is PyTorch's defaults, with momentum 0.9 for SGD. Press a name to see its path alone.`,
+    note: `${fmt(RACE.steps)} steps each of ft-optim's own \`step\` on gradients from \`tensor_backward\` (LBFGS through its closure). Each races at its best step size for that surface, from a sweep this engine ran; the rest is PyTorch's defaults, with momentum 0.9 for SGD; LBFGS takes one iteration a step, with a strong-Wolfe line search. Press a name to see its path alone.`,
   });
 }
 
@@ -226,12 +231,14 @@ print(model(x).argmax().item())  # ${o.digits.predicted[0]}`;
   const file = (kind: "safetensors" | "onnx", what: string) =>
     `<a class="file" data-file="${kind}" href="${o.files[kind]}" download="frankentorch-digits.${kind}"><span class="file-ic" aria-hidden="true">${icon("out")}</span><span class="file-name">frankentorch-digits.${kind}</span><span class="file-meta"><span data-out="${kind}-size">${kb(o.digits[kind])}</span> · ${what}</span></a>`;
   const c = PYTORCH_CHECK;
+  // The section's kicker says PyTorch reads every test digit as FrankenTorch does.
+  if (c.agree !== o.test.y.length) throw Error(`lab: PyTorch agreed on ${c.agree} of ${o.test.y.length} test digits; the kicker says every one`);
   const proof = `<div class="proof"><p class="micro">Checked in PyTorch ${c.torch} and onnxruntime ${c.onnxruntime}</p>
 <div class="proof-row">${icon("check")}<b>${fmt(c.agree)} of ${fmt(o.test.y.length)}</b><span>test digits get the same answer in PyTorch as in FrankenTorch</span></div>
 <div class="proof-row">${icon("check")}<b>${c.gap}</b><span>largest gap between the ONNX file's logits in onnxruntime and PyTorch's</span></div></div>`;
   return figure({
     name: "weights",
-    todo: "Download the network you just trained",
+    todo: "Download the trained network",
     kind: "live",
     className: "fig-weights",
     body: `<div class="exp">
@@ -240,7 +247,7 @@ print(model(x).argmax().item())  # ${o.digits.predicted[0]}`;
 <p class="exp-fp">Weights fingerprint <code data-out="fp">${o.digits.fingerprint}</code>: the same bits on every run, in every browser.</p></div>
 <div class="exp-run">${codebox({ label: "Python · load it into PyTorch", source: python, lang: "python" })}${proof}</div>
 </div>`,
-    note: "Both files are written in this tab by `ft-serialize`, compiled into the page: `save_safetensors_to_bytes` and `export_sequential_onnx_to_bytes`. Until you train again, the links serve the network the build trained.",
+    note: "Both files come from `ft-serialize`, compiled into the page: `save_safetensors_to_bytes` and `export_sequential_onnx_to_bytes`. Train again and they are written in this tab; until then, the links serve the network the build trained.",
   });
 }
 

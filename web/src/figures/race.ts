@@ -61,7 +61,8 @@ export default function race(root: HTMLElement) {
   const fields: Partial<Record<RaceSurface, { field: RaceRun["field"]; grid: number }>> = {};
   let run: RaceRun | undefined;
   let lanesNow: Lane[] = [];
-  let rows: HTMLElement[] = [];
+  // The board's rows as the build wrote them, so a name pressed before the recorded run arrives shows as pressed.
+  let rows = $$<HTMLElement>(board, "li");
   let step: number = RACE.steps;
   let solo: string | null = null;
   /** A start chosen with the keyboard, not yet raced from. */
@@ -234,8 +235,10 @@ export default function race(root: HTMLElement) {
     lanesNow = lanesOf(r);
     // The board the build wrote is this run's already.
     if (board.dataset.run !== r.fingerprint || !rows.length) {
-      if (board.dataset.run !== r.fingerprint) board.innerHTML = raceRows(r);
-      board.dataset.run = r.fingerprint;
+      if (board.dataset.run !== r.fingerprint) {
+        board.innerHTML = raceRows(r);
+        board.dataset.run = r.fingerprint;
+      }
       rows = $$<HTMLElement>(board, "li");
     }
     if (solo && !rows.some((row) => row.dataset.name === solo)) solo = null;
@@ -296,6 +299,8 @@ export default function race(root: HTMLElement) {
   });
   // The keyboard: arrows move a start, Enter races from it, Escape lets it go.
   fg.addEventListener("keydown", (e) => {
+    // Alt and the arrows is the browser's back and forward.
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
     const [x0, x1, y0, y1] = win();
     const nudge: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
     if (nudge[e.key]) {
@@ -310,7 +315,8 @@ export default function race(root: HTMLElement) {
       void raceFrom(surface, aim);
     } else if (e.key === "Escape" && aim) {
       aim = null;
-      if (run) out("start").textContent = startText(run.start);
+      // Back to the start on show, or, while a surface's first run is on its way, the one it is raced from.
+      out("start").textContent = startText(run?.start ?? RACE_SURFACES[surface].start);
       if (!playing) draw();
     }
   });
@@ -327,6 +333,8 @@ export default function race(root: HTMLElement) {
     out("formula").textContent = RACE_SURFACES[surface].formula;
     aim = null;
     map = undefined;
+    // A surface whose values haven't come yet has no map to show, and the last surface's mustn't stay under this one's name.
+    if (!fields[surface]) bctx.clearRect(0, 0, bg.width, bg.height);
     prepare();
     const known = runs[surface];
     if (known) show(known, true);

@@ -588,8 +588,7 @@ a:hover > .joint,
     color 0.2s,
     border-color 0.2s;
 }
-.tools .guide:hover,
-.tools .guide[aria-current] {
+.tools .guide:hover {
   color: #fff;
   border-color: var(--line-3);
 }
@@ -779,6 +778,10 @@ pre.code .line.hot {
   border-radius: 1rem;
   background: #060c09;
   overflow: hidden;
+}
+/* The box clips what overflows it, so a focused block draws its ring inside its own edge. */
+.codebox pre.code:focus-visible {
+  outline-offset: -4px;
 }
 /* What an example printed. Shared by both pages; a long line scrolls inside the box. */
 .printed {
@@ -1002,7 +1005,9 @@ pre.code .line.hot {
   line-height: 1.1;
   letter-spacing: -0.035em;
   color: #fff;
-  scroll-margin-top: 6rem;
+  /* Added to the page's scroll-padding, which already clears the header: a heading the contents jump to
+     lands level with the contents, above the line site.js marks the current section by. */
+  scroll-margin-top: 2rem;
 }
 .prose h2:first-child {
   margin-top: 0;
@@ -1096,13 +1101,6 @@ pre.code .line.hot {
     padding-bottom: 0.7rem;
   }
 }
-.prose h3 {
-  margin: 2rem 0 0.6rem;
-  font-size: 1.12rem;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  color: #fff;
-}
 .prose p,
 .prose li {
   color: var(--soft);
@@ -1154,6 +1152,14 @@ pre.code .line.hot {
 }
 .missing {
   padding: clamp(8rem, 18vw, 12rem) 0 8rem;
+}
+/* The 404 page is shorter than a tall window: its main takes the slack, so the footer sits at the bottom. */
+body:has(> main > .missing) {
+  display: flex;
+  flex-direction: column;
+}
+body:has(> main > .missing) > main {
+  flex: 1 0 auto;
 }
 .missing .lede {
   max-width: 36rem;

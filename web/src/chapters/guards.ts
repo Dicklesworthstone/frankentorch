@@ -30,7 +30,7 @@ function inplace(r: Inplace) {
     todo: "Write to a saved tensor, before and after the backward pass",
     kind: "live",
     body: `<div class="inplace-grid">${codebox({ label: "examples/inplace.rs", source: snippet("inplace", "inplace"), lang: "rust" })}
-<div class="verdicts">
+<div class="verdicts" aria-live="polite">
 <div class="verdict no" data-out="before"><p class="micro">Write, then backward</p><p class="verdict-head">${icon("cross")}<span>Refused</span></p><p class="verdict-text"><code>${escape(r.before.error ?? "")}</code></p></div>
 <div class="verdict ok" data-out="after"><p class="micro">Backward, then write</p><p class="verdict-head">${icon("check")}<span>Gradient for a: [${escape(grad)}]</span></p><p class="verdict-text">That is <code>b</code> as it was when <code>c</code> was computed. The write afterwards is safe: b is now [${r.after.b.join(", ")}].</p></div>
 <button type="button" class="btn sm" data-act="run">${icon("play")}Run both in this tab</button>

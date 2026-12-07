@@ -105,8 +105,8 @@ function order() {
 <div class="workers" aria-hidden="true">${Array.from({ length: 8 }, (_, i) => `<span><i></i><b>${i + 1}</b></span>`).join("")}</div>
 <p class="workers-note">One bar per worker. After a run, each shows where that worker finished in the last of the 200.</p>
 <div class="order-cols">
-<div class="order-col bad"><p class="micro">As workers finish</p><p class="order-count"><b data-out="arrive-n">–</b> <span data-out="arrive-word">distinct results</span></p><ul class="order-vals" data-out="arrive"></ul></div>
-<div class="order-col good"><p class="micro">In a fixed tree</p><p class="order-count"><b data-out="tree-n">–</b> <span data-out="tree-word">distinct results</span></p><ul class="order-vals" data-out="tree"></ul></div>
+<div class="order-col bad"><p class="micro">As workers finish</p><p class="order-count" aria-live="polite" aria-atomic="true"><b data-out="arrive-n">–</b> <span data-out="arrive-word">distinct results</span><span class="sr"> as workers finish</span></p><ul class="order-vals" data-out="arrive"></ul></div>
+<div class="order-col good"><p class="micro">In a fixed tree</p><p class="order-count" aria-live="polite" aria-atomic="true"><b data-out="tree-n">–</b> <span data-out="tree-word">distinct results</span><span class="sr"> in a fixed tree</span></p><ul class="order-vals" data-out="tree"></ul></div>
 </div>`,
     note: "Computed here with `Math.fround`, which rounds like a float32 add. FrankenTorch's core `sum` and `mean` add in the fixed tree.",
   });

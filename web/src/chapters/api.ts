@@ -3,7 +3,7 @@ import * as facts from "../facts";
 import { escape } from "../layout";
 import { idle, listOf } from "../lookup";
 import { FAMILIES, RACERS, SCHEDULES, SCHEDULE_FIRST, scheduleCall, scheduleCards, schedulePaths, schedulePeak, type ScheduleRun } from "../labs";
-import { chapterClose, chapterOpen, copy, figure, range, section, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, copy, figure, icon, range, section, type Chapter } from "../parts";
 import { OTHER, families, squarify, type Tile } from "../treemap";
 
 const chapter: Chapter = {
@@ -190,7 +190,7 @@ function treemap() {
       // The accessible name starts with exactly what the tile shows, then says what pressing it does.
       const label = `${f.label} ${facts.fmt(f.n)}`;
       const inner = `<b>${escape(f.label)}</b> <span>${facts.fmt(f.n)}</span>`;
-      return `<button type="button" class="tile${f.label === OTHER ? " rest" : ""}${size}" style="${style}" data-family="${escape(f.label)}" title="${escape(label)} methods" aria-label="${escape(label)} methods: list them">${inner}</button>`;
+      return `<button type="button" class="tile${f.label === OTHER ? " rest" : ""}${size}" style="${style}" data-family="${escape(f.label)}" aria-pressed="false" title="${escape(label)} methods" aria-label="${escape(label)} methods: list them">${inner}</button>`;
     })
     .join("");
   return `<div class="tmap"><p class="micro">${facts.fmt(facts.apiMethods.length)} session methods by family · press one to list it</p><div class="tmap-box">${tiles}</div></div>`;
@@ -201,7 +201,7 @@ function lookup() {
     name: "lookup",
     todo: "Find any op, or browse by family",
     kind: "live",
-    body: `${treemap()}<div class="look" role="search"><label class="q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></svg><span class="sr">Search the API</span><input type="search" name="q" placeholder="conv2d, lstm, solve, cross_entropy…" autocomplete="off" spellcheck="false" enterkeyhint="search"></label>
+    body: `${treemap()}<div class="look" role="search"><label class="q">${icon("search")}<span class="sr">Search the API</span><input type="search" name="q" placeholder="conv2d, lstm, solve, cross_entropy…" autocomplete="off" spellcheck="false" enterkeyhint="search"></label>
 <div class="suggest" role="group" aria-label="Try">${["conv2d", "lstm", "attention", "solve", "cross_entropy", "fft", "adamw", "cosine"].map((s) => `<button type="button" class="tag" data-try="${s}">${s}</button>`).join("")}</div></div>
 <p class="look-count" aria-live="polite">${escape(idle(listOf(facts.lookupNames).length))}</p><noscript><p class="look-count">The lookup needs JavaScript.</p></noscript><ul class="look-hits"></ul>`,
     note: `${facts.fmt(facts.apiMethods.length)} session methods, ${facts.modules.length} modules, ${facts.optimizers.length} optimizers and ${facts.schedulers.length} schedulers, read from the source at commit \`${facts.head}\` when this page was built.`,
@@ -250,7 +250,8 @@ function moduleSpectrum(layers: string[]) {
       return `<li><p class="fam-head"><b>${f.names.length}</b><span>${escape(f.label)}</span><span class="sr">: ${escape(f.names.join(", "))}</span></p><span class="cells" aria-hidden="true">${cells}</span><p class="fam-ex" aria-hidden="true">${picks.map((p) => `<code>${escape(p)}</code>`).join("")}${more > 0 ? `<span>+${more}</span>` : ""}</p></li>`;
     })
     .join("");
-  return `<li class="inv-card inv-layers reveal"><header class="inv-head"><h4>Layers</h4><p><b>${layers.length}</b> modules in ${fams.length} families · one square each</p></header><ol class="fams" style="--rows:${Math.ceil(fams.length / 2)}">${rows}</ol></li>`;
+  // "layers", not "modules": the page counts every nn module elsewhere, and one of those is a loss, listed with the losses.
+  return `<li class="inv-card inv-layers reveal"><header class="inv-head"><h4>Layers</h4><p><b>${layers.length}</b> layers in ${fams.length} families · one square each</p></header><ol class="fams" style="--rows:${Math.ceil(fams.length / 2)}">${rows}</ol></li>`;
 }
 
 /** A card of names in labelled groups. `tail` is a suffix every name shares, shown faint so the names read faster. */
@@ -332,6 +333,9 @@ function inventory(run: ScheduleRun) {
 }
 
 function schedulesFigure(run: ScheduleRun) {
+  // The section says "all fifteen schedulers" in words. build.ts checks that the run steps every one in
+  // ft-optim; this stops the build if their number changes under the words.
+  if (facts.schedulers.length !== 15) throw Error(`api: ft-optim has ${facts.schedulers.length} schedulers; the copy says fifteen`);
   const first = run.schedules.find((s) => s.name === SCHEDULE_FIRST)!;
   const { code, note } = scheduleCall(first);
   const shown = `${run.period} epochs`;

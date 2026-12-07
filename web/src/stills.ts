@@ -91,6 +91,7 @@ function guideCard(h: number) {
   // From the loop over batches to the optimizer step: the part that reads most like PyTorch.
   const from = train.findIndex((l) => l.includes("while let Some(batch)"));
   const to = train.findIndex((l) => l.includes("optimizer.step("));
+  if (from < 0 || to < from) throw Error("stills: examples/train.rs no longer has the batch loop the guide's card shows");
   const part = train.slice(from, to + 1);
   const indent = Math.min(...part.filter((l) => l.trim()).map((l) => l.match(/^ */)![0].length));
   const loop = part.map((l) => l.slice(indent)).join("\n");

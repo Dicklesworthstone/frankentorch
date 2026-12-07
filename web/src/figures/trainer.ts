@@ -4,7 +4,7 @@
  */
 import { config, call, warm } from "../client/engine";
 import { DEFAULT, EXTENT, OPTIMIZERS, RATES, START_RATE, STEPS, percent, request, unpack, type Config, type Dataset, type OptimizerName, type Points, type Run } from "../datasets";
-import { $, blocked, getJson, hold, problem, reduced, seen, segmented, setText, slider } from "./lib";
+import { $, blocked, getJson, hold, problem, reduced, seen, segmented, setAttr, setText, slider } from "./lib";
 
 const BG = [5, 8, 6];
 const FLAME = [255, 138, 43];
@@ -110,8 +110,9 @@ export default function trainer(root: HTMLElement) {
     const hi = Math.log(Math.max(...ls));
     const y = (v: number) => 4 + (1 - (Math.log(Math.max(1e-4, v)) - lo) / Math.max(1e-9, hi - lo)) * 40;
     const line = ls.map((v, i) => `${i ? "L" : "M"}${((i / (ls.length - 1)) * 300).toFixed(1)} ${y(v).toFixed(1)}`).join("");
-    curve.setAttribute("d", line);
-    area?.setAttribute("d", `${line}L300 48L0 48Z`);
+    // A run played again redraws the same curve: SVG geometry set to the value it has still repaints.
+    setAttr(curve, "d", line);
+    if (area) setAttr(area, "d", `${line}L300 48L0 48Z`);
   }
 
   /** The flag on the fingerprint chip: where the weights on screen came from. */
@@ -132,9 +133,9 @@ export default function trainer(root: HTMLElement) {
     const loss = Number(run.losses[Math.min(step, run.losses.length - 1)]);
     setText(out("loss"), Number.isFinite(loss) ? loss.toFixed(4) : "NaN");
     setText(out("acc"), percent(run.accuracy[step] ?? 0));
-    const x = (step / STEPS) * 300;
-    at.setAttribute("x1", String(x));
-    at.setAttribute("x2", String(x));
+    const x = String((step / STEPS) * 300);
+    setAttr(at, "x1", x);
+    setAttr(at, "x2", x);
     root.toggleAttribute("data-done", i === run.snaps.length - 1);
     setText(out("fp"), i === run.snaps.length - 1 ? run.fingerprint : "…");
   }
@@ -248,7 +249,8 @@ export default function trainer(root: HTMLElement) {
       frames[last] = unpack(recorded.snaps[last]!.p);
       lossCurve(recorded);
       show(last);
-      seen(root, () => run === recorded && play(recorded));
+      // With reduced motion playing would only draw this same last frame again.
+      seen(root, () => run === recorded && !reduced && play(recorded));
     },
     (error) => {
       console.warn("The recorded run didn't load", error);

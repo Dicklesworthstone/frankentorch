@@ -999,7 +999,8 @@ fn newton(request: &Value) -> Out {
 /* ---------- race: every optimizer in ft-optim, from one start ---------- */
 
 /// One of ft-optim's optimizers by name, at the given step size and PyTorch's defaults for everything
-/// else (SGD gets momentum 0.9). LBFGS steps through a closure, so the race runs it separately.
+/// else (SGD gets momentum 0.9). LBFGS steps through a closure, so the race runs it separately, and not at
+/// PyTorch's defaults: one iteration a step, with ft-optim's default strong-Wolfe line search.
 fn racer(name: &str, params: Vec<TensorNodeId>, lr: f64) -> Result<Box<dyn Optimizer>, Fail> {
     Ok(match name {
         "SGD" => Box::new(SGD::new(params, lr).momentum(0.9)),
@@ -1257,7 +1258,7 @@ fn filter(request: &Value) -> Out {
 
 /* ---------- schedules: every learning-rate scheduler, stepped through a run ---------- */
 
-/// How each scheduler is set up, from the run's length and one period that sets each one's pace.
+/// Every learning-rate scheduler in ft-optim, in the order the page shows them.
 const SCHEDULERS: [&str; 15] = [
     "StepLR",
     "MultiStepLR",
@@ -1276,7 +1277,8 @@ const SCHEDULERS: [&str; 15] = [
     "ChainedScheduler",
 ];
 
-/// A scheduler and the Rust that makes it, written out with the values used.
+/// A scheduler and the Rust that makes it, written out with the values used (a computed factor rounded
+/// for reading). Each is set up from the run's length and one period that sets its pace.
 fn scheduler(
     name: &str,
     opt: &dyn Optimizer,

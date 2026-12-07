@@ -71,8 +71,10 @@ describe("training", () => {
   test("snapshots survive packing", async () => {
     const raw = await engine(trainRequest(DEFAULT, points("xor")));
     const run = pack(structuredClone(raw));
-    const last = raw.snaps.at(-1).p as number[];
-    expect([...unpack(run.snaps.at(-1)!.p)].length).toBe(last.length);
+    // Every snapshot comes back byte for byte, not only at the right length.
+    expect(raw.snaps.length).toBeGreaterThan(0);
+    expect(run.snaps.length).toBe(raw.snaps.length);
+    run.snaps.forEach((s, i) => expect([...unpack(s.p)]).toEqual(raw.snaps[i].p));
   });
 
   test("every dataset is 200 points with both classes well represented", () => {
@@ -256,6 +258,10 @@ describe("the method map", () => {
 describe("the tape", () => {
   test("strict and hardened backward passes agree", async () => {
     const [strict, hardened] = [await engine({ op: "tape", mode: "strict" }), await engine({ op: "tape", mode: "hardened" })];
+    // Each pass ran in the mode it was asked for; two passes in one mode would agree for the wrong reason.
+    const ranIn = (run: { evidence: { summary: string }[] }, mode: string) => run.evidence.some((e) => e.summary.includes(`mode initialized to ${mode}`));
+    expect(ranIn(strict, "Strict")).toBe(true);
+    expect(ranIn(hardened, "Hardened")).toBe(true);
     expect(strict.fingerprint).toBe(hardened.fingerprint);
     expect(strict.order).toEqual(hardened.order);
     expect(strict.queue.pushes).toBe(strict.queue.pops);

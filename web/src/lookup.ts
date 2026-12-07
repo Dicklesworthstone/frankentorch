@@ -15,7 +15,7 @@ export interface Names {
 export const KIND: Record<keyof Names, string> = { methods: "session method", modules: "module", losses: "loss", optimizers: "optimizer", schedulers: "scheduler" };
 export const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 
-/** Every name with its kind. A loss is a module too; it is listed once, as a loss. */
+/** Every name with its kind. A loss that is also found among the modules is listed once, as a loss. */
 export const listOf = (names: Names) =>
   (Object.keys(KIND) as (keyof Names)[]).flatMap((k) =>
     names[k].filter((n) => k !== "modules" || !names.losses.includes(n)).map((name) => ({ name, kind: KIND[k], key: norm(name) })),

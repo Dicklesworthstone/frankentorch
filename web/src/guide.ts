@@ -94,7 +94,7 @@ const PATH: [id: string, title: string, what: string][] = [
 ];
 
 export const guide = `<header class="page-head"><div class="lattice" aria-hidden="true"></div><div class="wrap"><p class="kick"><span class="joint on" aria-hidden="true" style="--chapter:#6cc8f7"></span>Get started</p><h1 class="d2">From <em class="g">Cargo.toml</em> to a trained model.</h1><p class="lede">${copy(
-  "Install it, then four complete programs, each shown with what it printed when it ran.",
+  "Install it, then five complete programs, each shown with what it printed when it ran.",
 )}</p>
 <ol class="path">${PATH.map(([id, t, what], i) => `<li><a href="#${id}"><span class="path-n">${i + 1}</span><b>${escape(t)}</b><span class="path-what">${copy(what)}</span></a></li>`).join("")}</ol></div></header>
 <div class="wrap doc"><nav class="toc" aria-label="On this page"><p class="micro">On this page</p><ol>${guideNav}</ol></nav><article class="prose">${SECTIONS.map(

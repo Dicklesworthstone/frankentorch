@@ -89,7 +89,8 @@ export default function filter(root: HTMLElement) {
         const a = Math.min(1, Math.abs(x) / scale).toFixed(3);
         const text = (Math.round(x * 100) / 100 < 0 ? "−" : "") + Math.abs(Math.round(x * 100) / 100).toFixed(2);
         if (cell.textContent !== text) cell.textContent = text;
-        cell.className = x < 0 ? "neg" : "pos";
+        const sign = x < 0 ? "neg" : "pos";
+        if (cell.className !== sign) cell.className = sign;
         cell.style.setProperty("--a", a);
       });
       // Written as the build writes it ("300", not "300.0"), so opening on the run's end changes nothing.
@@ -197,9 +198,10 @@ export default function filter(root: HTMLElement) {
     status.textContent = "Training in this tab…";
     try {
       const { result, ms } = await call<FilterRun>({ ...filterRequest(picture(image), kernel), seed });
-      if (mine !== ticket) return;
+      // Kept even when a later choice has taken over: picking this one again then shows it without training.
       runs.set(key, result);
       took.set(result, ms);
+      if (mine !== ticket) return;
       show(result, true);
     } catch (error) {
       if (mine === ticket) status.textContent = problem(error);

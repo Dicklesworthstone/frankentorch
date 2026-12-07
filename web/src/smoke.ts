@@ -5,12 +5,13 @@
  * Chrome: no code box scrolls up and down, retraining the opening run reproduces the fingerprint the build recorded, strict and
  * hardened tapes agree, fresh casebook draws match PyTorch, the lab reads a digit, retrains to the
  * build's exact weights, reruns Newton where the surface is clicked, learns a new filter kernel and races
- * every optimizer from a clicked point, every scheduler steps again at a new period, and nothing logs an error.
+ * every optimizer from a clicked point, every scheduler steps again at a new period, the header marks each
+ * chapter as it is read, no figure fails to start, and nothing logs an error.
  */
 import { chromium } from "playwright-core";
 
 const origin = (process.argv[2] ?? "https://frankentorch.com").replace(/\/$/, "");
-const UA = "frankentorch-agent (+https://github.com/Dicklesworthstone/frankentorch)";
+const UA = "frankentorch-perf (+https://github.com/Dicklesworthstone/frankentorch)";
 const problems: string[] = [];
 const ok: string[] = [];
 const expect = (pass: boolean, what: string) => (pass ? ok : problems).push(what);
@@ -54,8 +55,9 @@ page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
 await page.goto(origin + "/", { waitUntil: "networkidle" });
 
 // A code box that scrolls up and down takes any wheel or trackpad swipe that starts over it, and the page
-// stops for the rest of the swipe. Each one, in every tab, shows its whole height.
-const tall = await page.evaluate(() => {
+// stops for the rest of the swipe. Each one, in every tab, on both pages, at a desktop's width and a
+// phone's, shows its whole height.
+const tallBoxes = () => {
   const hid = [...document.querySelectorAll<HTMLElement>("[hidden]")].filter((h) => h.querySelector("pre"));
   for (const h of hid) h.hidden = false;
   const found = [...document.querySelectorAll<HTMLElement>("pre")]
@@ -63,13 +65,43 @@ const tall = await page.evaluate(() => {
     .map((p) => `${(p.closest("[data-fig]") as HTMLElement | null)?.dataset.fig ?? "page"} +${p.scrollHeight - p.clientHeight}px`);
   for (const h of hid) h.hidden = true;
   return found;
-});
+};
+const tall = (await page.evaluate(tallBoxes)).map((t) => `/ at 1440px: ${t}`);
+for (const [path, width, height] of [["/", 390, 844], ["/start/", 1440, 900], ["/start/", 390, 844]] as const) {
+  const other = await browser.newPage({ viewport: { width, height }, userAgent: UA });
+  // These pages count toward "nothing logs an error" too: the guide is met only here.
+  other.on("pageerror", (e) => errors.push(`${path} at ${width}px: ${e.message}`));
+  other.on("console", (m) => m.type() === "error" && errors.push(`${path} at ${width}px: ${m.text()}`));
+  await other.goto(origin + path, { waitUntil: "networkidle" });
+  for (const t of await other.evaluate(tallBoxes)) tall.push(`${path} at ${width}px: ${t}`);
+  await other.close();
+}
 expect(tall.length === 0, `no code box scrolls up and down${tall.length ? `: ${tall.join(", ")}` : ""}`);
 
 await page.click("[data-again]");
 await page.waitForFunction(() => /Run 2/.test(document.querySelector('[data-fig="trainer"] [data-out="runs"]')?.textContent ?? ""), null, { timeout: 60_000 });
 const runs = (await page.textContent('[data-fig="trainer"] [data-out="runs"]')) ?? "";
 expect(/identical to run 1, which the build recorded/.test(runs), `retraining reproduces the recorded run ("${runs.trim()}")`);
+
+// The method map: the build counted each family's methods for its tile, and the page sorts the names it
+// downloads into families again when a tile is pressed. Each tile lists as many as it shows.
+await page.evaluate(() => document.getElementById("lookup")?.scrollIntoView());
+await page.waitForSelector('[data-fig="lookup"][data-ready]', { timeout: 60_000 });
+const tiles = await page.evaluate(() =>
+  [...document.querySelectorAll<HTMLElement>('[data-fig="lookup"] [data-family]')].map((t) => [t.dataset.family!, t.querySelector("span")?.textContent ?? ""] as const),
+);
+const miscounted: string[] = [];
+for (const [family, n] of tiles) {
+  await page.click(`[data-fig="lookup"] [data-family="${family}"]`);
+  const listed = await page
+    .waitForFunction(([family, n]) => (document.querySelector('[data-fig="lookup"] .look-count')?.textContent ?? "").startsWith(`${n} session methods in ${family}`), [family, n], { timeout: 30_000 })
+    .then(
+      () => true,
+      () => false,
+    );
+  if (!listed) miscounted.push(`${family} shows ${n}: "${await page.textContent('[data-fig="lookup"] .look-count')}"`);
+}
+expect(tiles.length > 0 && miscounted.length === 0, `each of the ${tiles.length} family tiles lists as many methods as it shows${miscounted.length ? `; not ${miscounted.join("; ")}` : ""}`);
 
 // The page already holds the build's tape and casebook, so each check below first waits for the figure
 // to mount and then for a sign that only a live answer from the engine leaves.
@@ -86,7 +118,9 @@ const hardened = await page.waitForFunction(ledgerSays, "Hardened", { timeout: 6
   () => false,
 );
 expect(hardened, `the tape ran live in both modes${hardened ? "" : `: ${await page.textContent('[data-fig="tape"] [data-out="node"]')}`}`);
-expect(strict === (await page.textContent(fp)), `strict and hardened tapes share a fingerprint (${strict})`);
+// Without a hardened answer the readout would still hold the strict one, and match itself.
+const hardenedFp = await page.textContent(fp);
+expect(hardened && !!strict && strict === hardenedFp, `strict and hardened tapes share a fingerprint (${strict} and ${hardenedFp})`);
 
 await page.evaluate(() => document.getElementById("casebook")?.scrollIntoView());
 await page.waitForSelector('[data-fig="casebook"][data-ready]', { timeout: 60_000 });
@@ -135,6 +169,8 @@ expect(moved, `a click on the surface runs Newton from there, with a new Hessian
 // The filter lab: a new kernel is learned in the tab, back to within a hair of the real one.
 await page.evaluate(() => document.getElementById("filter")?.scrollIntoView());
 await page.waitForSelector('[data-fig="filter"][data-ready]', { timeout: 60_000 });
+// The recorded run's fingerprint, once its file is in: read before then, it is null, and any run differs from that.
+await page.waitForFunction(() => document.querySelector('[data-fig="filter"]')?.hasAttribute("data-fp"), null, { timeout: 60_000 });
 const filterFp = await page.getAttribute('[data-fig="filter"]', "data-fp");
 await page.click('[data-fig="filter"] [data-seg="kernel"] [data-v="blur"]');
 const learned = await page
@@ -143,7 +179,9 @@ const learned = await page
     () => true,
     () => false,
   );
-const gap = Number(((await page.textContent('[data-fig="filter"] [data-out="gap"]')) ?? "").replace("−", "-"));
+// An empty or missing readout is no gap at all, not a gap of 0.
+const gapText = ((await page.textContent('[data-fig="filter"] [data-out="gap"]')) ?? "").trim();
+const gap = gapText ? Number(gapText.replaceAll("−", "-")) : NaN;
 const filterNow = await page.getAttribute('[data-fig="filter"]', "data-fp");
 expect(learned && gap < 1e-6 && filterNow !== filterFp, `the filter lab learns the blur kernel in the tab, every weight within ${gap} (${filterFp} → ${filterNow})`);
 
@@ -179,6 +217,31 @@ const restepped = await page
   );
 const schedNow = await page.getAttribute('[data-fig="schedules"]', "data-fp");
 expect(restepped && !!schedNow && schedNow !== schedFp, `the schedules are stepped live at a period of 12 ("${await page.textContent('[data-fig="schedules"] [data-out="call"]')}", ${schedFp} → ${schedNow})`);
+
+// The header marks the chapter being read: with each chapter's opener at the top of the window, its own link
+// is the one marked, in the bar and in the menu alike.
+const chapters = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-chapter]")].map((c) => c.dataset.chapter!));
+const unmarked: string[] = [];
+for (const id of chapters) {
+  await page.evaluate((id) => document.getElementById(id)?.scrollIntoView(), id);
+  const marked = await page
+    .waitForFunction(
+      (id) => {
+        const on = [...document.querySelectorAll<HTMLElement>("[data-spy][aria-current]")];
+        return on.length > 0 && on.length === document.querySelectorAll(`[data-spy="${id}"]`).length && on.every((a) => a.dataset.spy === id);
+      },
+      id,
+      { timeout: 5_000 },
+    )
+    .then(
+      () => true,
+      () => false,
+    );
+  if (!marked) unmarked.push(id);
+}
+expect(chapters.length > 0 && unmarked.length === 0, `the header marks each of the ${chapters.length} chapters as it is read${unmarked.length ? `; not ${unmarked.join(", ")}` : ""}`);
+const broken = await page.evaluate(() => [...document.querySelectorAll(".fig-error")].map((n) => (n.closest("[data-fig]") as HTMLElement | null)?.dataset.fig ?? "?"));
+expect(broken.length === 0, `no figure failed to start${broken.length ? `: ${broken.join(", ")}` : ""}`);
 
 expect(errors.length === 0, `no errors in the console${errors.length ? `: ${errors.join(" | ")}` : ""}`);
 await browser.close();

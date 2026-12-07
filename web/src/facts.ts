@@ -71,7 +71,8 @@ function methodsOf(type: string, text: string): string[] {
     if (opens) current = opens[1]!;
     else if (line.startsWith("}")) current = "";
     else if (current === type) {
-      const m = line.match(/^ {4}pub fn ([a-z][a-z0-9_]*)/);
+      // The whole name, capitals too: `tensor_mT` is not `tensor_m`.
+      const m = line.match(/^ {4}pub (?:(?:const|async|unsafe) )*fn (\w+)/);
       if (m) names.push(m[1]!);
     }
   }

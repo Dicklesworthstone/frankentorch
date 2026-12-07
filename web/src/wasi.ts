@@ -1,7 +1,7 @@
 /**
  * Just enough WASI preview1 to run the engine as a command: no files, no environment, no entropy,
- * stdin from a string, stdout to a string. Used by the page's worker and by the build, which records the hero's
- * first training run with the same engine.
+ * stdin from a string, stdout to a string. Used by the page's worker, by the tests, and by the build, which
+ * records every run the page opens on with the same engine.
  */
 
 class Exit extends Error {

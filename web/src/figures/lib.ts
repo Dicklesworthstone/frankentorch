@@ -68,7 +68,10 @@ export async function getJson<T>(url: string): Promise<T> {
     throw Error("A data file didn't download.");
   });
   if (!res.ok) throw Error(`A data file didn't download (HTTP ${res.status}).`);
-  const data = (await res.json()) as T;
+  // The body can still fail on the way, or arrive cut short.
+  const data = (await res.json().catch(() => {
+    throw Error("A data file didn't download.");
+  })) as T;
   await fresh();
   return data;
 }
@@ -105,7 +108,11 @@ export function slider(root: ParentNode, name: string, show: (v: number) => stri
   const label = $(root, `[data-range="${name}"]`);
   const input = $<HTMLInputElement>(label, "input");
   const out = $(label, ".val");
-  input.setAttribute("aria-valuetext", show(Number(input.value)));
+  // Coming back to the page through history, a browser can put the thumb back where it was left, while the
+  // figure, the value shown and the fill all start from the value the page was built with: the thumb goes
+  // back there too.
+  if (input.value !== input.defaultValue) input.value = input.defaultValue;
+  setAttr(input, "aria-valuetext", show(Number(input.value)));
   const paint = () => {
     const v = Number(input.value);
     const p = ((v - Number(input.min)) / (Number(input.max) - Number(input.min))) * 100;

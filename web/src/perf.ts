@@ -267,7 +267,8 @@ async function scroll(browser: Browser, d: Device, trace: boolean) {
     loafMs: r1(sum(P.loaf.map((l: any) => l.duration))),
     loafTop: [...scripts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${r1(v)}ms ${k}`),
     cls: Math.round(sum(P.shifts.filter((s: any) => !s.recent).map((s: any) => s.value)) * 1e4) / 1e4,
-    reachedEnd: Math.abs(P.end - height) < 4,
+    // Against the page's height at the end: a page that grew while it scrolled was not scrolled to its end.
+    reachedEnd: Math.abs(P.end - P.height) < 4,
     /** Where the scroll stopped, the height it was asked to cover, and the height at the end. */
     travel: `${Math.round(P.end)} of ${height} (page now ${P.height})`,
     grew: P.grew as string[],

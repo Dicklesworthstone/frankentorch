@@ -1,6 +1,7 @@
 /**
  * Newton against gradient descent. The engine computes the surface, both paths, and at each Newton step
- * the exact Hessian; this draws them and asks again wherever the surface is clicked.
+ * the exact Hessian; this draws them and asks again wherever the surface is clicked (or from a start moved
+ * with the arrow keys, on Enter).
  *
  * The contour map under the paths costs more than everything else in a frame put together, so it is made
  * ahead of time, a few rows at a sitting in the page's idle time, and kept as the pixels each frame starts
@@ -37,6 +38,8 @@ export default function newton(root: HTMLElement) {
   /** The canvas's width in CSS pixels, read where layout is already done: in the ResizeObserver. -1 until then. */
   let cssWidth = -1;
   let aspect = "";
+  /** A start chosen with the keyboard, not yet run from. */
+  let aim: [number, number] | null = null;
 
   const box = () => {
     const [x0, x1, y0, y1] = SURFACES[surface].window;
@@ -212,12 +215,26 @@ export default function newton(root: HTMLElement) {
       ctx.fillStyle = "#05110d";
       ctx.fillText(String(i), x, y + 0.5 * u);
     });
+    // A start chosen with the keys, not yet run from: a dashed ring, as the race marks one.
+    if (aim) {
+      const [ax, ay] = toPx(aim[0], aim[1]);
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 2.2 * u;
+      ctx.setLineDash([4 * u, 3 * u]);
+      ctx.beginPath();
+      ctx.arc(ax, ay, 9 * u, 0, 7);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
   }
 
   /** A run that plays as soon as its surface's map is ready. */
   let waiting: NewtonRun | undefined;
+  /** Whether the reveal is under way: its own frames draw whatever changes meanwhile. */
+  let revealing = false;
   function play(run: NewtonRun) {
     cancelAnimationFrame(anim);
+    revealing = false;
     waiting = run;
     prepare();
     go();
@@ -235,8 +252,15 @@ export default function newton(root: HTMLElement) {
       shown = Math.min(1, (now - start) / 1600);
       draw(run, shown);
       if (shown < 1) anim = requestAnimationFrame(tick);
+      else revealing = false;
     };
+    revealing = true;
     anim = requestAnimationFrame(tick);
+  }
+  /** Draws the run on show again as it stands, unless the reveal will, or its map isn't ready yet and go() will. */
+  function redraw() {
+    const run = runs[surface];
+    if (run && !waiting && !revealing) draw(run, shown);
   }
 
   function report(run: NewtonRun) {
@@ -254,28 +278,67 @@ export default function newton(root: HTMLElement) {
     play(run);
   }
 
+  /* ---------- Asking the engine ---------- */
   let ticket = 0;
-  canvas.addEventListener("click", async (e) => {
-    const r = canvas.getBoundingClientRect();
-    const [x0, x1, y0, y1] = SURFACES[surface].window;
-    const a = x0 + ((e.clientX - r.left) / r.width) * (x1 - x0);
-    const b = y1 - ((e.clientY - r.top) / r.height) * (y1 - y0);
+  /** Runs both methods from a start on the surface on show, and shows them when they come back. */
+  async function runFrom(start: [number, number]) {
     const mine = ++ticket;
     const which = surface;
     root.setAttribute("data-busy", "");
     try {
-      const { result } = await call<NewtonRun>(newtonRequest(which, [Math.round(a * 100) / 100, Math.round(b * 100) / 100]));
+      const { result } = await call<NewtonRun>(newtonRequest(which, start));
       if (mine !== ticket) return;
       runs[which] = result;
+      aim = null;
       if (which === surface) show();
     } catch (error) {
-      if (mine === ticket) out("n-f").textContent = problem(error);
+      // Not written over the other surface's readouts, picked meanwhile.
+      if (mine === ticket && which === surface) out("n-f").textContent = problem(error);
     } finally {
       if (mine === ticket) root.removeAttribute("data-busy");
+    }
+  }
+  const round = (v: number) => Math.round(v * 100) / 100;
+  canvas.addEventListener("click", (e) => {
+    const r = canvas.getBoundingClientRect();
+    const [x0, x1, y0, y1] = SURFACES[surface].window;
+    const a = x0 + ((e.clientX - r.left) / r.width) * (x1 - x0);
+    const b = y1 - ((e.clientY - r.top) / r.height) * (y1 - y0);
+    // A click starts from where it lands; a start chosen with the keys is let go.
+    if (aim) {
+      aim = null;
+      redraw();
+    }
+    void runFrom([round(a), round(b)]);
+  });
+  // The keyboard, as in the race: the arrows move the start, Enter (or Space) runs from it, Escape lets it go.
+  const NUDGE: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
+  canvas.addEventListener("keydown", (e) => {
+    // Alt and the arrows is the browser's back and forward.
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    const [x0, x1, y0, y1] = SURFACES[surface].window;
+    const nudge = NUDGE[e.key];
+    if (nudge) {
+      e.preventDefault();
+      // From the start on show: Newton's first stop.
+      const first = runs[surface]?.newton[0]?.at;
+      const from = aim ?? (first ? [num(first[0]), num(first[1])] : SURFACES[surface].start);
+      aim = [
+        round(Math.min(x1, Math.max(x0, from[0] + (nudge[0] * (x1 - x0)) / 40))),
+        round(Math.min(y1, Math.max(y0, from[1] + (nudge[1] * (y1 - y0)) / 40))),
+      ];
+      redraw();
+    } else if ((e.key === "Enter" || e.key === " ") && aim) {
+      e.preventDefault();
+      void runFrom(aim);
+    } else if (e.key === "Escape" && aim) {
+      aim = null;
+      redraw();
     }
   });
   segmented(root, "surface", (v) => {
     surface = v as Surface;
+    aim = null;
     show();
   });
   // The observer reports after layout, so reading the width here forces none.
@@ -287,8 +350,11 @@ export default function newton(root: HTMLElement) {
   }).observe(canvas);
   getJson<Record<Surface, NewtonRun>>(config.newton).then(
     (recorded) => {
-      runs = recorded;
-      show();
+      // A run started with a click before the file arrived is kept, and stays on show.
+      const clicked = runs[surface];
+      runs = { ...recorded, ...runs };
+      if (clicked) prepare();
+      else show();
     },
     (error) => {
       out("n-f").textContent = problem(error);

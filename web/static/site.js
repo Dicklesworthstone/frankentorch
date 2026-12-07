@@ -44,6 +44,14 @@ if (menu) {
   addEventListener("click", (event) => {
     if (menu.open && (!menu.contains(event.target) || event.target.closest("a"))) menu.open = false;
   });
+  // iOS Safari sends no click to the window for a tap on plain text, but it does send the pointer down.
+  addEventListener(
+    "pointerdown",
+    (event) => {
+      if (menu.open && !menu.contains(event.target)) menu.open = false;
+    },
+    { passive: true },
+  );
   addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || !menu.open) return;
     menu.open = false;

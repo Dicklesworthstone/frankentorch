@@ -44,6 +44,7 @@ export default function pair(root: HTMLElement) {
   // Keyboard: arrow through the lines of a focused block.
   for (const pre of $$<HTMLElement>(root, "pre.code")) {
     const lines = $$<HTMLElement>(pre, ".line[data-pair]");
+    if (!lines.length) continue;
     let at = -1;
     pre.addEventListener("keydown", (e) => {
       if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
