@@ -1,7 +1,8 @@
 import { codebox, output, snippet } from "../code";
 import { escape } from "../layout";
-import { chapterClose, chapterOpen, figure, icon, section, seg, type Chapter } from "../parts";
-import { ledgerCount, orderItems, queueText } from "../tape";
+import { chapterClose, chapterOpen, figure, icon, section, seg, sized, type Chapter } from "../parts";
+import { rng } from "../datasets";
+import { TAPE_SAY, ledgerCount, orderItems, orderList, orderRuns, orderWord, queueText, type TapeNode, type TapeStep } from "../tape";
 
 const chapter: Chapter = {
   id: "replay",
@@ -17,13 +18,6 @@ const chapter: Chapter = {
     ["ledger", "The report in code"],
   ],
 };
-
-interface TapeNode {
-  id: number;
-  name: string;
-  op: string;
-  inputs: number[];
-}
 
 /** The graph, laid out at build time from the engine's own node list: one column (or row) per depth. */
 function graph(tape: Record<string, unknown>, dir: "h" | "v") {
@@ -81,6 +75,10 @@ function tape(t: Record<string, unknown>) {
   const order = orderItems(t.nodes as TapeNode[], t.order as number[]);
   const queue = queueText(t.queue as { pushes: number; pops: number; max: number });
   const entries = ledgerCount(t.evidence as unknown[]);
+  // Every step the page can show, for the room each line of the step on show keeps.
+  const steps = t.steps as TapeStep[];
+  const nodes = t.nodes as TapeNode[];
+  const grads = t.grads as Record<string, (number | string)[]>;
   return figure({
     name: "tape",
     todo: "Step through the backward pass",
@@ -88,7 +86,15 @@ function tape(t: Record<string, unknown>) {
     body: `<div class="tape-wrap">${graph(t, "h")}${graph(t, "v")}</div>
 <div class="tape-controls"><div class="btnrow"><button type="button" class="btn sm" data-act="step">${icon("step")}Step</button><button type="button" class="btn sm" data-act="play"><span data-when="idle">${icon("play")}Play</span><span data-when="playing">${icon("pause")}Pause</span></button><button type="button" class="btn sm" data-act="reset">${icon("redo")}Reset</button></div>${seg("mode", "Execution mode", [["strict", "Strict"], ["hardened", "Hardened"]], "strict")}</div>
 <div class="tape-panels">
-<div class="tape-now" aria-live="polite"><p class="micro">Step <span data-out="k">0</span> of <span data-out="n">${(t.steps as unknown[]).length}</span></p><p class="tape-node" data-out="node">Press <b>Step</b> to start at the loss.</p><p class="tape-rule"><code data-out="rule">The report names a rule for every step.</code></p><p class="tape-grad" data-out="grad"></p></div>
+<div class="tape-now" aria-live="polite"><p class="micro">Step <span data-out="k">0</span> of <span data-out="n">${steps.length}</span></p>${sized(
+    { className: "tape-node", attrs: 'data-out="node"' },
+    TAPE_SAY.node,
+    steps.map((s) => TAPE_SAY.nodeAt(s, nodes)),
+  )}${sized(
+    { className: "tape-rule" },
+    `<code data-out="rule">${TAPE_SAY.rule}</code>`,
+    steps.map((s) => `<code>${escape(s.rule)}</code>`),
+  )}${sized({ className: "tape-grad", attrs: 'data-out="grad"' }, "", steps.map((s) => TAPE_SAY.gradAt(s, grads)))}</div>
 <div class="tape-side"><p class="micro">Execution order</p><ol class="tape-order" data-out="order">${order}</ol><p class="micro">Queue</p><p class="tape-queue" data-out="queue">${queue}</p><p class="micro">Fingerprint of all parameter gradients</p><p class="tape-fp num" data-out="fp">${escape(String(t.fingerprint))}</p></div>
 </div>
 <details class="ledger"><summary>The session's evidence ledger <span data-out="ledger-count">${entries}</span></summary><ol data-out="ledger"></ol></details>`,
@@ -97,18 +103,28 @@ function tape(t: Record<string, unknown>) {
 }
 
 function order() {
+  // The page opens on a run the build makes, its finishing orders from a seed. Each list keeps room for the most
+  // it can show, six sums and a line for the rest as workers finish and the one sum the fixed tree always
+  // gives, so a run in the tab that lands on fewer moves nothing below.
+  const run = orderRuns(rng(200));
+  const row = `<li><span class="num">−8888.88889</span><code>0x88888888</code><small>200×</small></li>`;
+  const vals = (out: string, counts: Map<number, number>, rows: number, more: boolean) =>
+    sized({ tag: "ul", className: "order-vals", attrs: `data-out="${out}"` }, orderList(counts), [row.repeat(rows) + (more ? `<li class="more">and 188 more</li>` : "")]);
+  const count = (out: string, counts: Map<number, number>, how: string) =>
+    `<p class="order-count" aria-live="polite" aria-atomic="true"><b data-out="${out}-n">${counts.size}</b> <span data-out="${out}-word">${orderWord(counts.size)}</span><span class="sr"> ${how}</span></p>`;
+  const rank = (w: number) => run.last.indexOf(w) + 1;
   return figure({
     name: "order",
     todo: "Sum the same numbers 200 ways",
     kind: "example",
     body: `<div class="order-top"><p class="order-lede">Eight workers each sum 512 of 4,096 float32 values. The eight partial sums are then added in the order the workers finish, or in a fixed tree.</p><button type="button" class="btn sm" data-act="run">${icon("play")}Run 200 times</button></div>
-<div class="workers" aria-hidden="true">${Array.from({ length: 8 }, (_, i) => `<span><i></i><b>${i + 1}</b></span>`).join("")}</div>
-<p class="workers-note">One bar per worker. After a run, each shows where that worker finished in the last of the 200.</p>
+<div class="workers" aria-hidden="true">${Array.from({ length: 8 }, (_, w) => `<span><i></i><b>${rank(w)}</b></span>`).join("")}</div>
+<p class="workers-note">One bar per worker, numbered by where that worker finished in the last of the 200 runs.</p>
 <div class="order-cols">
-<div class="order-col bad"><p class="micro">As workers finish</p><p class="order-count" aria-live="polite" aria-atomic="true"><b data-out="arrive-n">–</b> <span data-out="arrive-word">distinct results</span><span class="sr"> as workers finish</span></p><ul class="order-vals" data-out="arrive"></ul></div>
-<div class="order-col good"><p class="micro">In a fixed tree</p><p class="order-count" aria-live="polite" aria-atomic="true"><b data-out="tree-n">–</b> <span data-out="tree-word">distinct results</span><span class="sr"> in a fixed tree</span></p><ul class="order-vals" data-out="tree"></ul></div>
+<div class="order-col bad"><p class="micro">As workers finish</p>${count("arrive", run.arrive, "as workers finish")}${vals("arrive", run.arrive, 6, true)}</div>
+<div class="order-col good"><p class="micro">In a fixed tree</p>${count("tree", run.tree, "in a fixed tree")}${vals("tree", run.tree, 1, false)}</div>
 </div>`,
-    note: "Computed here with `Math.fround`, which rounds like a float32 add. FrankenTorch's core `sum` and `mean` add in the fixed tree.",
+    note: "Computed with `Math.fround`, which rounds like a float32 add: once when this page was built, and again in this tab each time you press Run. FrankenTorch's core `sum` and `mean` add in the fixed tree.",
   });
 }
 

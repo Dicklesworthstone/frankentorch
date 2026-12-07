@@ -7,7 +7,7 @@
  * redrawn each frame while the race plays, only while the figure is on screen.
  */
 import { call, config } from "../client/engine";
-import { RACE, RACE_FIRST, RACE_SURFACES, fmt, progress, raceResult, raceRows, raceRequest, raceSummary, racerOf, standings, startText, type RaceRun, type RaceSurface, type Racer } from "../labs";
+import { RACE, RACE_FIRST, RACE_SAY, RACE_SURFACES, fmt, progress, raceResult, raceRows, raceRequest, raceSummary, racerOf, standings, startText, type RaceRun, type RaceSurface, type Racer } from "../labs";
 import { contours } from "./contours";
 import { $, $$, getJson, problem, reduced, segmented, setAttr, setText, slot } from "./lib";
 
@@ -256,7 +256,7 @@ export default function race(root: HTMLElement) {
     }
     playing = true;
     root.setAttribute("data-playing", "");
-    out("summary").textContent = `All fifteen racing from ${startText(r.start)}…`;
+    out("summary").textContent = RACE_SAY.playing(r.start);
     elapsed = 0;
     step = 0;
     paintBoard(false);
@@ -269,14 +269,15 @@ export default function race(root: HTMLElement) {
   async function raceFrom(s: RaceSurface, start: [number, number]) {
     const mine = ++ticket;
     root.setAttribute("data-busy", "");
-    out("summary").textContent = "Racing all fifteen in this tab…";
+    out("summary").textContent = RACE_SAY.racing;
     try {
       const { result } = await call<RaceRun>(raceRequest(s, start, fields[s] ? 0 : RACE.grid));
       if (mine !== ticket) return;
       if (result.field.length) fields[s] = { field: result.field, grid: result.grid };
       runs[s] = result;
-      aim = null;
+      // A start aimed meanwhile on another surface is that surface's, and stays.
       if (s === surface) {
+        aim = null;
         prepare();
         show(result, true);
       }
@@ -308,7 +309,7 @@ export default function race(root: HTMLElement) {
       const [da, db] = nudge[e.key]!;
       const from = aim ?? run?.start ?? RACE_SURFACES[surface].start;
       aim = [round(Math.min(x1, Math.max(x0, from[0] + (da * (x1 - x0)) / 40))), round(Math.min(y1, Math.max(y0, from[1] + (db * (y1 - y0)) / 40)))];
-      out("start").textContent = `${startText(aim)}, press Enter to race`;
+      out("start").textContent = RACE_SAY.aimed(aim);
       if (!playing) draw();
     } else if ((e.key === "Enter" || e.key === " ") && aim) {
       e.preventDefault();

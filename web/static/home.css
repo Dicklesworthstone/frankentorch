@@ -417,6 +417,13 @@
     margin-bottom: -0.4rem;
   }
 }
+/* Until the bar is 1280px wide, its first part is narrower than the data and optimizer buttons side by
+   side (the optimizers ran under the sliders), so they stack there, as the sliders do beside them. */
+@media (min-width: 1040px) and (max-width: 1279px) {
+  .console-sets {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 @media (min-width: 1280px) {
   .console-dials {
     grid-template-columns: 1fr 1fr;
@@ -546,7 +553,12 @@
     border-top: 1px solid var(--line);
   }
 }
+/* On a phone the numbers are one column of rows, each figure beside its words (two columns of these from
+   about 450px were too narrow for the words). */
 @media (max-width: 599px) {
+  .stats {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .stats li {
     border-left: 0;
     border-top: 1px solid var(--line);
@@ -587,7 +599,6 @@
   scroll-margin-top: 2rem;
 }
 .opener .lede {
-  max-width: 44rem;
   margin-top: 1.5rem;
 }
 .kick.small {
@@ -1327,7 +1338,8 @@
     top: 6rem;
   }
 }
-.stack-detail h3 {
+/* The crate's name: a heading in the panel on show, a paragraph in the copies that keep its room. */
+.stack-detail :is(h3, .sd-name) {
   margin-top: 0.3rem;
   font: 700 1.2rem/1.2 var(--mono);
   color: #fff;
@@ -1387,6 +1399,7 @@
 .tmap-box {
   position: relative;
   aspect-ratio: 100 / 42;
+  container: tmap / inline-size;
 }
 .tile {
   position: absolute;
@@ -1487,6 +1500,47 @@
     font-size: 0.66rem;
   }
 }
+/* The tiles grow with the box and their text doesn't, so a tile's name shows only in a box wide enough to
+   hold it above the count: hw<n> and hn<n> hide it below n rem, in the wide and the narrow layout. The
+   build (treemap in chapters/api.ts) picks each tile's class and checks that its rule is here. */
+@media (min-width: 700px) {
+  @container tmap (width < 40rem) { .tile.hw40 b { display: none; } }
+  @container tmap (width < 42rem) { .tile.hw42 b { display: none; } }
+  @container tmap (width < 44rem) { .tile.hw44 b { display: none; } }
+  @container tmap (width < 46rem) { .tile.hw46 b { display: none; } }
+  @container tmap (width < 48rem) { .tile.hw48 b { display: none; } }
+  @container tmap (width < 50rem) { .tile.hw50 b { display: none; } }
+  @container tmap (width < 52rem) { .tile.hw52 b { display: none; } }
+  @container tmap (width < 54rem) { .tile.hw54 b { display: none; } }
+  @container tmap (width < 56rem) { .tile.hw56 b { display: none; } }
+  @container tmap (width < 58rem) { .tile.hw58 b { display: none; } }
+  @container tmap (width < 60rem) { .tile.hw60 b { display: none; } }
+  @container tmap (width < 62rem) { .tile.hw62 b { display: none; } }
+  @container tmap (width < 64rem) { .tile.hw64 b { display: none; } }
+  @container tmap (width < 66rem) { .tile.hw66 b { display: none; } }
+  @container tmap (width < 68rem) { .tile.hw68 b { display: none; } }
+  @container tmap (width < 70rem) { .tile.hw70 b { display: none; } }
+  @container tmap (width < 72rem) { .tile.hw72 b { display: none; } }
+  @container tmap (width < 74rem) { .tile.hw74 b { display: none; } }
+  @container tmap (width < 76rem) { .tile.hw76 b { display: none; } }
+  @container tmap (width < 78rem) { .tile.hw78 b { display: none; } }
+  @container tmap (width < 80rem) { .tile.hw80 b { display: none; } }
+  .tile.hw90 b { display: none; }
+}
+@media (max-width: 699px) {
+  @container tmap (width < 18rem) { .tile.hn18 b { display: none; } }
+  @container tmap (width < 20rem) { .tile.hn20 b { display: none; } }
+  @container tmap (width < 22rem) { .tile.hn22 b { display: none; } }
+  @container tmap (width < 24rem) { .tile.hn24 b { display: none; } }
+  @container tmap (width < 26rem) { .tile.hn26 b { display: none; } }
+  @container tmap (width < 28rem) { .tile.hn28 b { display: none; } }
+  @container tmap (width < 30rem) { .tile.hn30 b { display: none; } }
+  @container tmap (width < 32rem) { .tile.hn32 b { display: none; } }
+  @container tmap (width < 34rem) { .tile.hn34 b { display: none; } }
+  @container tmap (width < 36rem) { .tile.hn36 b { display: none; } }
+  @container tmap (width < 38rem) { .tile.hn38 b { display: none; } }
+  .tile.hn40 b { display: none; }
+}
 
 /* ---------- The lab: digits ---------- */
 .lab {
@@ -1541,6 +1595,10 @@
   font-size: 0.76rem;
   line-height: 1.35;
   color: var(--muted);
+}
+/* The time's caption gains "in this tab" after a run; its room is kept (see .sized). */
+.lab-stats > div > .sized {
+  display: grid;
 }
 @media (max-width: 520px) {
   .lab-stats {
@@ -1602,8 +1660,10 @@
   align-items: center;
   gap: 0.7rem 1rem;
 }
-.lab-status {
+.lab-actions > .sized {
   flex: 1 1 16rem;
+}
+.lab-status {
   font-size: 0.86rem;
   line-height: 1.45;
   color: var(--soft);
@@ -1686,6 +1746,14 @@ button.cm-cell:hover,
 }
 .cm-pick:not(:empty) {
   margin-top: 0.9rem;
+}
+/* No room is kept for a square's digits until one is pressed; from then on the room for the most a square
+   lists stays (see .sized), so pressing another square, or training again, moves nothing below. */
+.fig-digits .cm-pick.sizer {
+  display: none;
+}
+.fig-digits[data-picked] .cm-pick.sizer {
+  display: block;
 }
 .cm-pick .micro {
   margin-bottom: 0.5rem;
@@ -1998,6 +2066,13 @@ button.cm-cell:hover,
     align-items: start;
   }
 }
+/* The banana valley is square and the narrow bowl 2.4 times as wide as it is tall. The plot keeps the
+   square's room for both, the bowl at its top, so switching surfaces moves nothing below it. */
+.nt-room {
+  aspect-ratio: 1;
+  max-width: 40rem;
+  min-width: 0;
+}
 .nt-plot {
   position: relative;
   max-width: 40rem;
@@ -2012,6 +2087,15 @@ button.cm-cell:hover,
   border-radius: 1rem;
   background: #0b0918;
   cursor: crosshair;
+}
+/* The frame is the canvas's own outline, so a click's focus keeps it, and the keyboard's ring replaces it. */
+.nt-plot canvas:focus:not(:focus-visible) {
+  outline: 1px solid color-mix(in srgb, var(--chapter) 35%, transparent);
+  outline-offset: -1px;
+}
+.nt-plot canvas:focus-visible {
+  outline: 2px solid var(--chapter);
+  outline-offset: 3px;
 }
 .fig-newton[data-busy] .nt-plot::after {
   content: "";
@@ -2269,6 +2353,20 @@ button.cm-cell:hover,
     display: none;
   }
 }
+/* Below 360 px the filter lab's readouts set a little smaller, so "−2.00", "TRAINING" and "5.1e-23" stay
+   inside their boxes. */
+@media (max-width: 359px) {
+  .kgrid span {
+    font-size: 0.72rem;
+  }
+  .fl-stats .micro {
+    font-size: 0.62rem;
+    letter-spacing: 0.08em;
+  }
+  .fl-stats b {
+    font-size: 0.9rem;
+  }
+}
 .fl-loss svg {
   display: block;
   width: 100%;
@@ -2294,9 +2392,10 @@ button.cm-cell:hover,
   display: grid;
   gap: 1.2rem;
 }
+/* Beside the plot, the standings keep room for a whole row (20.6rem: rank, name and step size, bar, result). */
 @media (min-width: 1000px) {
   .rc {
-    grid-template-columns: minmax(0, 36rem) minmax(19rem, 1fr);
+    grid-template-columns: minmax(0, 36rem) minmax(21rem, 1fr);
     gap: 1.6rem;
     align-items: start;
   }
@@ -2366,17 +2465,6 @@ button.cm-cell:hover,
   display: inline-block;
   min-width: calc(3ch + 0.45em);
   text-align: right;
-}
-/* The sentence under the filter lab is shorter while a run plays; its room stays. Three lines hold the
-   finished sentence down to a 355 px window; below 375 px the room is four, so the run the figure plays
-   when it mounts doesn't shrink and regrow it. */
-.fig-filter .lab-status {
-  min-height: 4.35em;
-}
-@media (max-width: 374px) {
-  .fig-filter .lab-status {
-    min-height: 5.8em;
-  }
 }
 .rc-board {
   display: grid;
@@ -2473,7 +2561,6 @@ button.cm-cell:hover,
   border-radius: 2px;
 }
 .rc-sum {
-  min-height: 2.9em;
   font-size: 0.88rem;
   line-height: 1.45;
   color: var(--soft);
@@ -2495,6 +2582,12 @@ button.cm-cell:hover,
   }
   .rc-board .nm small {
     display: none;
+  }
+}
+/* Below 360 px the standings' fixed columns give up a little room, so a row is no wider than the column. */
+@media (max-width: 359px) {
+  .rc-board button {
+    grid-template-columns: 1.1rem 6rem minmax(1.5rem, 1fr) 4.6rem;
   }
 }
 
@@ -2537,6 +2630,16 @@ button.cm-cell:hover,
   }
   .sc-grid .sc-range {
     font-size: 0.6rem;
+  }
+}
+/* Three to a row, a card is narrower than its longest range line ("0.0167 → 0.0224") below 390 px, so the
+   line may break, at a space, into two even lines; every card keeps room for two, so a new period never
+   changes the figure's height. */
+@media (max-width: 389px) {
+  .sc-grid .sc-range {
+    min-height: 2.4em;
+    white-space: normal;
+    text-wrap: balance;
   }
 }
 @media (min-width: 1000px) {
@@ -2629,6 +2732,22 @@ button.cm-cell:hover,
   font-size: 0.84rem;
   line-height: 1.45;
   color: var(--soft);
+}
+
+/* ---------- Words that change, in room kept for the longest ----------
+   A status line or readout and copies of it holding the other things it can say, all in one grid cell (see
+   `sized` in parts.ts). Only the first is seen or read out, and the cell is as tall as the tallest at any
+   width and text size, so pressing a control never moves what is below it. */
+.sized {
+  display: grid;
+}
+.sized > * {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+.sized > .sizer {
+  visibility: hidden;
+  pointer-events: none;
 }
 
 /* ---------- Controls ---------- */
@@ -2790,6 +2909,20 @@ button.tag:hover {
   color: #fff;
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--chapter) 45%, transparent);
 }
+/* The four programs share one cell under the tabs. The hidden ones are laid out but out of sight, out of
+   reach of the keyboard and the pointer, and hidden from screen readers, so the cell keeps the room of the
+   longest program (the training loop, on show first) and a tab moves nothing below it. */
+.fig-pair > .fig-body {
+  display: grid;
+}
+.fig-pair .pair-panel {
+  grid-area: 2 / 1;
+  min-width: 0;
+}
+.fig-pair .pair-panel[hidden] {
+  display: block !important;
+  visibility: hidden;
+}
 .pair-grid {
   display: grid;
   gap: 1rem;
@@ -2866,9 +2999,22 @@ button.tag:hover {
   font-size: 0.9rem;
   color: var(--muted);
 }
+/* With nothing asked, the count reads as the build wrote it and the list is empty. Once a family or a search
+   is on show the list keeps its full height, rows at its top, and the count the room of its longest
+   sentence (see .sized), so another family, the next letter or a typo moves nothing below. */
+.fig-lookup .look-count ~ .sizer {
+  display: none;
+}
+.fig-lookup:is(:has(.look input:not(:placeholder-shown)), :has([data-family][aria-pressed="true"])) .look-count ~ .sizer {
+  display: block;
+}
+.fig-lookup:is(:has(.look input:not(:placeholder-shown)), :has([data-family][aria-pressed="true"])) .look-hits {
+  min-height: 24rem;
+}
 .look-hits {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr));
+  align-content: start;
   gap: 0.35rem 1rem;
   max-height: 24rem;
   overflow: auto;
@@ -3024,7 +3170,9 @@ code.spark path {
   gap: 0 2.6rem;
   margin-top: 0.7rem;
 }
-@media (min-width: 900px) {
+/* Two columns of families once the card spans the inventory's width (.inv-layers, from 1000px); narrower,
+   a column is too narrow for a family's name beside its squares. */
+@media (min-width: 1000px) {
   .fams {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     grid-template-rows: repeat(var(--rows, 6), auto);
@@ -3080,6 +3228,20 @@ code.spark path {
   background: none;
   font-size: 0.72rem;
   color: var(--muted);
+}
+/* A card narrower than 30rem (one column of the inventory, before it spans the width at 1000px) has no
+   room for a family's name beside its squares, so each family stacks: name, squares, examples. */
+.inv-layers {
+  container: layers / inline-size;
+}
+@container layers (width < 30rem) {
+  .fams li {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.4rem;
+  }
+  .fam-head {
+    grid-row: auto;
+  }
 }
 /* On a phone the families read as a bar chart: count and name, then the squares. The example names
    stay in the accessible text and in the lookup above. */
@@ -3658,8 +3820,10 @@ code.spark path {
   padding-top: 1.1rem;
   border-top: 1px solid var(--line);
 }
-.case-status {
+.case-run > .sized {
   flex: 1 1 22rem;
+}
+.case-status {
   font-size: 0.86rem;
   color: var(--muted);
 }

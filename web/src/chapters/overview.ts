@@ -6,7 +6,8 @@ import { POOL, POW, REM, show } from "../casebook";
 import * as facts from "../facts";
 import { escape, repo } from "../layout";
 import { pct } from "../labs";
-import { figure, icon, section } from "../parts";
+import { figure, icon, section, sized } from "../parts";
+import { cratesStamp } from "../stamp";
 import type { LabInput } from "./lab";
 import { ROWS } from "./speed";
 
@@ -125,6 +126,7 @@ function stackFigure() {
   const apart = all.filter((c) => !c.deps.length && !usedBy(c.dir).length);
   const stacked = all.filter((c) => !apart.includes(c));
   const top = Math.max(...stacked.map((c) => c.layer));
+  const policy = (c: facts.Crate) => (c.unsafe === "deny" ? `${POLICY.deny} (${c.allows})` : POLICY[c.unsafe]);
   const node = (c: facts.Crate) => {
     const pub = facts.published[c.package];
     const data = [
@@ -134,7 +136,7 @@ function stackFigure() {
       `data-role="${escape(c.role)}"`,
       `data-lines="${facts.fmt(c.lines)}"`,
       `data-tests="${facts.fmt(c.tests)}"`,
-      `data-policy="${c.unsafe === "deny" ? `${POLICY.deny} (${c.allows})` : POLICY[c.unsafe]}"`,
+      `data-policy="${policy(c)}"`,
       `data-unsafe="${c.unsafe}"`,
       pub ? `data-pub="${pub}"` : "",
     ].join(" ");
@@ -146,10 +148,21 @@ function stackFigure() {
       return `<li class="layer">${here.map(node).join("")}</li>`;
     })
     .join("");
+  // The panel for a crate, as figures/stack.ts fills it in when the crate is picked. The panel opens on
+  // ft-api; under it the build keeps room for every other crate's (see `sized` in parts.ts), so picking one
+  // moves nothing below. Only the panel on show is marked for the script, and only it is a link and a heading.
+  // The script lists a crate's users in the order the page shows the crates.
+  const inPage = [...Array.from({ length: top + 1 }, (_, i) => stacked.filter((c) => c.layer === top - i).sort((a, b) => rank(a.dir) - rank(b.dir))).flat(), ...apart];
+  const detail = (c: facts.Crate, live: boolean) => {
+    const out = (name: string) => (live ? ` data-out="${name}"` : "");
+    const users = live ? usedBy(c.dir) : inPage.filter((u) => u.deps.includes(c.dir)).map((u) => u.dir);
+    const name = live ? `<h3${out("name")}>${c.dir}</h3>` : `<p class="sd-name">${c.dir}</p>`;
+    const link = `Open ${c.dir} on GitHub${icon("out")}`;
+    return `<p class="micro">Selected</p>${name}<p class="sd-role"${out("role")}>${escape(c.role)}</p>
+<dl class="sd-facts"><div><dt>Lines</dt><dd${out("lines")}>${facts.fmt(c.lines)}</dd></div><div><dt>Tests</dt><dd${out("tests")}>${facts.fmt(c.tests)}</dd></div><div class="wide"><dt>Unsafe code</dt><dd${out("policy")}>${policy(c)}</dd></div><div class="wide"><dt>Builds on</dt><dd${out("deps")}>${c.deps.join(", ") || "nothing else in the workspace"}</dd></div><div class="wide"><dt>Used by</dt><dd${out("users")}>${users.join(", ") || "nothing in the workspace"}</dd></div><div class="wide"><dt>crates.io</dt><dd${out("pub")}>${facts.published[c.package] ?? "from git"}</dd></div></dl>
+${live ? `<a class="more"${out("link")} href="${repo}/tree/main/crates/${c.dir}">${link}</a>` : `<span class="more">${link}</span>`}`;
+  };
   const api = all.find((c) => c.dir === "ft-api")!;
-  const detail = `<p class="micro">Selected</p><h3 data-out="name">ft-api</h3><p class="sd-role" data-out="role">${escape(api.role)}</p>
-<dl class="sd-facts"><div><dt>Lines</dt><dd data-out="lines">${facts.fmt(api.lines)}</dd></div><div><dt>Tests</dt><dd data-out="tests">${facts.fmt(api.tests)}</dd></div><div class="wide"><dt>Unsafe code</dt><dd data-out="policy">${POLICY[api.unsafe]}</dd></div><div class="wide"><dt>Builds on</dt><dd data-out="deps">${api.deps.join(", ")}</dd></div><div class="wide"><dt>Used by</dt><dd data-out="users">${usedBy("ft-api").join(", ")}</dd></div><div class="wide"><dt>crates.io</dt><dd data-out="pub">${facts.published[api.package] ?? "from git"}</dd></div></dl>
-<a class="more" data-out="link" href="${repo}/tree/main/crates/ft-api">Open ft-api on GitHub${icon("out")}</a>`;
   return figure({
     name: "stack",
     todo: "Point at a crate to see what it stands on",
@@ -158,8 +171,9 @@ function stackFigure() {
     body: `<div class="stack"><div class="stack-map"><svg class="wires" aria-hidden="true"></svg><ol class="layers">${rows}</ol>
 <div class="apart"><p class="micro">Beside the stack: GPU crates you call directly</p><div class="layer">${apart.map(node).join("")}</div></div>
 <p class="legend"><span class="u-forbid">forbids unsafe</span><span class="u-deny">denies it, with marked exceptions</span><span class="u-allow">GPU driver boundary</span><span class="w-down">builds on</span><span class="w-up">used by</span></p></div>
-<aside class="stack-detail" aria-live="polite">${detail}</aside></div>`,
-    note: `Read from each crate's \`Cargo.toml\` and sources at commit \`${facts.head}\`. A line joins a crate to the ones it depends on directly, unless another of its dependencies already brings that one in.`,
+<aside class="stack-detail" aria-live="polite">${sized({ tag: "div", className: "", first: detail(api, false) }, detail(api, true), all.filter((c) => c !== api).map((c) => detail(c, false)))}</aside></div>`,
+    // facts.ts reads the working tree, so a build from edited crates says so.
+    note: `Read from each crate's \`Cargo.toml\` and sources at commit \`${facts.head}\`${cratesStamp().includes("+") ? ", plus uncommitted changes" : ""}. A line joins a crate to the ones it depends on directly, unless another of its dependencies already brings that one in.`,
   });
 }
 

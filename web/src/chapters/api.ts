@@ -1,9 +1,12 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { codebox, output, pairLines, snippet } from "../code";
 import * as facts from "../facts";
 import { escape } from "../layout";
-import { idle, listOf } from "../lookup";
-import { FAMILIES, RACERS, SCHEDULES, SCHEDULE_FIRST, scheduleCall, scheduleCards, schedulePaths, schedulePeak, type ScheduleRun } from "../labs";
-import { chapterClose, chapterOpen, copy, figure, icon, range, section, type Chapter } from "../parts";
+import { COUNT_SAY, idle, listOf } from "../lookup";
+import { FAMILIES, RACERS, SCHEDULES, SCHEDULES_SAY, SCHEDULE_FIRST, scheduleCall, scheduleCards, schedulePaths, schedulePeak, type ScheduleDetail, type ScheduleRun } from "../labs";
+import { chapterClose, chapterOpen, copy, figure, icon, range, section, sized, type Chapter } from "../parts";
+import { cratesStamp } from "../stamp";
 import { OTHER, families, squarify, type Tile } from "../treemap";
 
 const chapter: Chapter = {
@@ -165,10 +168,64 @@ function pair() {
     name: "pair",
     todo: "Find each line's twin",
     kind: "example",
+    className: "fig-pair",
     body: tabs + panels,
     note: "Each FrankenTorch example is a complete program, compiled and run before the site is built; under it is what it printed.",
   });
 }
+
+/* A tile's name has to fit the tile, and a tile's size in rem follows the map's box, which runs from
+   about 38 to 80 rem wide in the wide layout and from about 16 to 38 rem in the narrow one, while the
+   text keeps its size. So the build works out, for each tile, the narrowest box that holds its name above
+   its count, and home.css hides the name (as on the smallest tiles, the name stays in the tooltip and the
+   accessible label) in any box narrower than that: class hw<rem> in the wide layout, hn<rem> in the narrow. */
+
+/** Inter's advance at weight 650, in em, measured in Chrome. A character not here counts as a W. */
+const ADVANCE: Record<string, number> = {
+  " ": 0.22, A: 0.703, B: 0.644, C: 0.725, D: 0.699, E: 0.603, F: 0.577, G: 0.735, H: 0.716, I: 0.255, J: 0.558, K: 0.677, L: 0.553,
+  M: 0.888, N: 0.723, O: 0.748, P: 0.628, Q: 0.748, R: 0.647, S: 0.646, T: 0.631, U: 0.704, V: 0.697, W: 0.989, X: 0.689, Y: 0.682,
+  Z: 0.631, a: 0.547, b: 0.592, c: 0.55, d: 0.592, e: 0.557, f: 0.36, g: 0.592, h: 0.579, i: 0.239, j: 0.24, k: 0.543, l: 0.239,
+  m: 0.876, n: 0.579, o: 0.575, p: 0.592, q: 0.592, r: 0.365, s: 0.512, t: 0.359, u: 0.579, v: 0.547, w: 0.807, x: 0.532, y: 0.547, z: 0.515,
+};
+/** Text's width in em, with 0.04 em a character for engines that set each one on a whole pixel. */
+const textEm = (s: string) => [...s].reduce((n, c) => n + (ADVANCE[c] ?? 0.989) + 0.04, 0);
+/** How home.css sets a tile, in rem: its padding, and the sizes of its name and its count. */
+interface TileLook {
+  pad: [y: number, x: number];
+  name: number;
+  count: number;
+}
+/**
+ * Whether a w × h rem tile holds its name above its count: 2 px borders, the name wrapped at spaces in lines
+ * of 1.2, 0.2rem between, the count in one line. A word longer than its line may run into the right padding
+ * to a pixel short of the border.
+ */
+function holdsName(label: string, w: number, h: number, look: TileLook) {
+  const room = w - 0.25 - 2 * look.pad[1];
+  const words = label.split(" ").map((word) => textEm(word) * look.name);
+  if (Math.max(...words) > room + look.pad[1] - 0.0625) return false;
+  let lines = 1;
+  let line = 0;
+  for (const word of words) {
+    const next = line ? line + textEm(" ") * look.name + word : word;
+    if (line && next > room) {
+      lines++;
+      line = word;
+    } else line = next;
+  }
+  return lines * 1.2 * look.name + 0.2 + look.count <= h - 0.25 - 2 * look.pad[0];
+}
+/** Each layout's narrowest box, in rem, and the box widths a name can be hidden below (the last: everywhere). */
+const TILE_BOXES = {
+  wide: { min: 37.5, steps: [...Array.from({ length: 21 }, (_, i) => 40 + 2 * i), 90] },
+  narrow: { min: 15.6, steps: Array.from({ length: 12 }, (_, i) => 18 + 2 * i) },
+};
+/** The box width below which a tile can't hold its name (0 for none). Tile sizes are in hundredths of the box's width. */
+function nameFrom(label: string, t: { w: number; h: number }, look: TileLook, box: { min: number; steps: number[] }) {
+  const holds = (width: number) => holdsName(label, (t.w * width) / 100, (t.h * width) / 100, look);
+  return holds(box.min) ? 0 : (box.steps.find(holds) ?? box.steps.at(-1)!);
+}
+const homeCss = readFileSync(join(import.meta.dir, "../../static/home.css"), "utf8");
 
 /** The session's methods by family, as a treemap whose tiles search the lookup below them. */
 function treemap() {
@@ -186,7 +243,16 @@ function treemap() {
       const style = `--c:${f.label === OTHER ? "#82958b" : hues[i % hues.length]};--x:${pc(a.x, 100)};--y:${pc(a.y, 42)};--w:${pc(a.w, 100)};--h:${pc(a.h, 42)};--nx:${pc(b.x, 100)};--ny:${pc(b.y, 125)};--nw:${pc(b.w, 100)};--nh:${pc(b.h, 125)}`;
       // Small tiles show the count alone; the name is in the tooltip and the accessible label. The narrow
       // layout sizes its tiles differently, so it has its own classes.
-      const size = (a.w * a.h < 38 ? " xs" : a.w * a.h < 90 ? " sm" : "") + (b.w < 24 || b.h < 8 ? " nxs" : b.w < 34 || b.h < 12 ? " nsm" : "");
+      const xs = a.w * a.h < 38;
+      const sm = !xs && a.w * a.h < 90;
+      const nxs = b.w < 24 || b.h < 8;
+      const nsm = !nxs && (b.w < 34 || b.h < 12);
+      // A tile's height in hundredths of the box's width: the wide box is 42 hundredths tall, the narrow 125.
+      const hw = xs ? 0 : nameFrom(f.label, { w: a.w, h: a.h }, { pad: [0.5, 0.6], name: sm ? 0.7 : 0.8, count: sm ? 0.78 : 0.95 }, TILE_BOXES.wide);
+      const hn = nxs ? 0 : nameFrom(f.label, { w: b.w, h: b.h }, { pad: [0.4, 0.45], name: nsm ? 0.6 : 0.7, count: 0.78 }, TILE_BOXES.narrow);
+      for (const c of [hw && `hw${hw}`, hn && `hn${hn}`])
+        if (c && !homeCss.includes(`.tile.${c} b`)) throw Error(`api: home.css has no rule for the treemap's class ${c}`);
+      const size = (xs ? " xs" : sm ? " sm" : "") + (nxs ? " nxs" : nsm ? " nsm" : "") + (hw ? ` hw${hw}` : "") + (hn ? ` hn${hn}` : "");
       // The accessible name starts with exactly what the tile shows, then says what pressing it does.
       const label = `${f.label} ${facts.fmt(f.n)}`;
       const inner = `<b>${escape(f.label)}</b> <span>${facts.fmt(f.n)}</span>`;
@@ -201,10 +267,23 @@ function lookup() {
     name: "lookup",
     todo: "Find any op, or browse by family",
     kind: "live",
+    className: "fig-lookup",
     body: `${treemap()}<div class="look" role="search"><label class="q">${icon("search")}<span class="sr">Search the API</span><input type="search" name="q" placeholder="conv2d, lstm, solve, cross_entropy…" autocomplete="off" spellcheck="false" enterkeyhint="search"></label>
 <div class="suggest" role="group" aria-label="Try">${["conv2d", "lstm", "attention", "solve", "cross_entropy", "fft", "adamw", "cosine"].map((s) => `<button type="button" class="tag" data-try="${s}">${s}</button>`).join("")}</div></div>
-<p class="look-count" aria-live="polite">${escape(idle(listOf(facts.lookupNames).length))}</p><noscript><p class="look-count">The lookup needs JavaScript.</p></noscript><ul class="look-hits"></ul>`,
-    note: `${facts.fmt(facts.apiMethods.length)} session methods, ${facts.modules.length} modules, ${facts.optimizers.length} optimizers and ${facts.schedulers.length} schedulers, read from the source at commit \`${facts.head}\` when this page was built.`,
+${sized(
+      { className: "look-count", attrs: 'aria-live="polite"' },
+      escape(idle(listOf(facts.lookupNames).length)),
+      // What it can say while a family or a search is on show: every family, and the longest suggestion as a search.
+      [
+        COUNT_SAY.loading,
+        COUNT_SAY.failed,
+        ...families(facts.apiMethods).map((f) => COUNT_SAY.family(f.n, f.label)),
+        COUNT_SAY.found(8888, "cross_entropy"),
+        COUNT_SAY.none("cross_entropy"),
+      ].map(escape),
+    )}<noscript><p class="look-count">The lookup needs JavaScript.</p></noscript><ul class="look-hits"></ul>`,
+    // facts.ts reads the working tree, so a build from edited crates says so.
+    note: `${facts.fmt(facts.apiMethods.length)} session methods, ${facts.modules.length} modules, ${facts.optimizers.length} optimizers and ${facts.schedulers.length} schedulers, read from the source at commit \`${facts.head}\`${cratesStamp().includes("+") ? ", plus uncommitted changes," : ""} when this page was built.`,
   });
 }
 
@@ -332,13 +411,18 @@ function inventory(run: ScheduleRun) {
   return `<ul class="inventory">${cards.join("")}</ul>`;
 }
 
-function schedulesFigure(run: ScheduleRun) {
+function schedulesFigure(run: ScheduleRun, room: ScheduleDetail[]) {
   // The section says "all fifteen schedulers" in words. build.ts checks that the run steps every one in
   // ft-optim; this stops the build if their number changes under the words.
   if (facts.schedulers.length !== 15) throw Error(`api: ft-optim has ${facts.schedulers.length} schedulers; the copy says fifteen`);
   const first = run.schedules.find((s) => s.name === SCHEDULE_FIRST)!;
   const { code, note } = scheduleCall(first);
   const shown = `${run.period} epochs`;
+  // The selected schedule's detail; the build keeps room under it for every schedule's at its longest.
+  const detail = (d: ScheduleDetail, period: string, live: boolean) => {
+    const out = (name: string) => (live ? ` data-out="${name}"` : "");
+    return `<p class="micro">The call, at a period of <span${out("period")}>${period}</span> epochs · <span${out("peak")}>${escape(d.peak)}</span></p><code${out("call")}>${escape(d.code)}</code><p class="sc-note"${out("note")}>${escape(d.note)}</p>`;
+  };
   return figure({
     name: "schedules",
     todo: "Slide the period and every schedule is stepped again",
@@ -346,13 +430,17 @@ function schedulesFigure(run: ScheduleRun) {
     className: "fig-schedules",
     body: `<div class="sc-top">${range("period", "Period", SCHEDULES.min, SCHEDULES.max, 1, run.period, shown)}<p class="sc-axis micro">Learning rate, 0 to ${run.lr}, over ${run.epochs} epochs. Faint lines mark each period.</p></div>
 <ul class="sc-grid">${scheduleCards(run)}</ul>
-<div class="sc-detail"><p class="micro">The call, at a period of <span data-out="period">${run.period}</span> epochs · <span data-out="peak">${schedulePeak(first)}</span></p><code data-out="call">${escape(code)}</code><p class="sc-note" data-out="note">${escape(note)}</p></div>
-<p class="sc-status" data-out="status" aria-live="polite">Stepped through ${run.epochs} epochs when this site was built, by the same engine. Press a schedule to see its call.</p>`,
+<div class="sc-detail">${sized(
+      { tag: "div", className: "" },
+      detail({ peak: schedulePeak(first), code, note }, String(run.period), true),
+      room.map((d) => detail(d, String(SCHEDULES.max), false)),
+    )}</div>
+${sized({ className: "sc-status", attrs: 'data-out="status" aria-live="polite"' }, SCHEDULES_SAY.recorded(run.epochs), [SCHEDULES_SAY.done(run.epochs, 8888)])}`,
     note: `Each schedule drives \`SGD::new(params, ${run.lr}).momentum(0.9)\` and is read back with \`get_lr\` once an epoch. \`ReduceLROnPlateau\` watches a real loss, dashed: SGD training on the lab's narrow bowl at the rate the scheduler sets, ${SCHEDULES.steps_per_epoch} steps an epoch.`,
   });
 }
 
-function render(schedules: ScheduleRun) {
+function render(schedules: ScheduleRun, scheduleRoom: ScheduleDetail[]) {
   return [
     chapterOpen(chapter),
     section({
@@ -383,7 +471,7 @@ function render(schedules: ScheduleRun) {
       eyebrow: "Learning-rate schedules",
       title: "All fifteen schedulers, *stepped live*.",
       kicker: "Warmups, cosines, restarts, cycles and plateaus, each one ft-optim's own scheduler driving a real optimizer. Change the period and the engine runs all fifteen again.",
-      body: schedulesFigure(schedules),
+      body: schedulesFigure(schedules, scheduleRoom),
     }),
     chapterClose,
   ].join("\n");

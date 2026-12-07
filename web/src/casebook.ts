@@ -43,6 +43,18 @@ export const ZERO = { x: [1, 2], torch: [-0, -0] };
 export const CDIST = { rows: 8, cols: 16, before: 5.96e-8 };
 export const DRAWS = 400;
 
+/**
+ * What the casebook's status line says. The page writes these; the build writes the first and keeps room for
+ * the longest of the rest (`sized` in parts.ts), so the line holds its height through a run.
+ */
+export const CASEBOOK_SAY = {
+  recorded: "Computed by the engine when this site was built. Run it again to recompute them in this tab, with new random draws.",
+  running: "Running the six cases in this tab…",
+  done: (ms: number, agree: number, checks: number, old: number) =>
+    `Computed in this tab in ${ms.toFixed(1)} ms. The fixed engine agrees with PyTorch in ${agree} of ${checks} checks; the old addcdiv order matched ${old} of ${DRAWS} new draws.`,
+  failed: (problem: string) => `${problem} Press the button to try again.`,
+};
+
 /* ---------- The shortcuts, as FrankenTorch used to compute them ---------- */
 export const shortcut = {
   pow: () => POW.base.map((x, i) => Math.exp(POW.exp[i]! * Math.log(x))),

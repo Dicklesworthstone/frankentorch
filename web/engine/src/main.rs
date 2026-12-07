@@ -18,7 +18,8 @@
 //! ```
 //!
 //! Floats that JSON cannot carry (NaN, ±inf) travel as the strings "NaN",
-//! "Infinity" and "-Infinity" in both directions.
+//! "Infinity" and "-Infinity" in both directions. A request can also write −0 as
+//! "-0", since JavaScript's JSON.stringify writes it as 0; a response writes it as -0.0.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
@@ -100,7 +101,8 @@ fn nums(values: &[f64]) -> Value {
     Value::Array(values.iter().copied().map(num).collect())
 }
 /// A value to five significant figures: plenty to draw with, and a fraction of the size in JSON.
-/// Used only for what the page draws; counts, readouts and fingerprints use the exact values.
+/// Used for what the page draws and for per-step readouts it rounds to two figures (the filter lab's
+/// kernel and gap); counts, results and fingerprints use the exact values.
 fn short(v: f64) -> Value {
     if !v.is_finite() {
         return num(v);

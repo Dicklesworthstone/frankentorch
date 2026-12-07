@@ -37,10 +37,14 @@ async function mount(el: HTMLElement, loading: Promise<Figure>) {
     el.append(note);
   }
 }
+// Figures already started: one report can list a figure more than once (in, out and in again), and each
+// figure mounts once.
+const started = new WeakSet<Element>();
 const near = new IntersectionObserver(
   (entries) => {
     for (const e of entries) {
-      if (!e.isIntersecting) continue;
+      if (!e.isIntersecting || started.has(e.target)) continue;
+      started.add(e.target);
       near.unobserve(e.target);
       const el = e.target as HTMLElement;
       // A figure drawn by the markup and the CSS alone has no code to mount.

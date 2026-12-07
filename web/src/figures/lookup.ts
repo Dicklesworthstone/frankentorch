@@ -1,12 +1,10 @@
 /** Look up an op: every public name, searched the way people type PyTorch names, or listed by family. */
 import { config } from "../client/engine";
-import { fmt } from "../labs";
-import { KIND, idle, listOf, norm, type Names } from "../lookup";
+import { COUNT_SAY, KIND, SHOWN, idle, listOf, norm, type Names } from "../lookup";
 import { familyOf } from "../treemap";
 import { $, getJson, setAttr, setText, whenIdle } from "./lib";
 
 const escape = (s: string) => s.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
-const SHOWN = 60;
 
 export default function lookup(root: HTMLElement) {
   const input = $<HTMLInputElement>(root, "input");
@@ -42,14 +40,14 @@ export default function lookup(root: HTMLElement) {
       // With nothing asked, the count is left as it is until the names arrive. At first that is the
       // sentence the build wrote, which is the one they bring, so the figure doesn't change size on mount.
       if (state === "loading" && !family && !q) return;
-      count.textContent = state === "loading" ? "Loading the names…" : "The list of names didn't load. Reloading the page usually brings it back.";
+      count.textContent = state === "loading" ? COUNT_SAY.loading : COUNT_SAY.failed;
       hits.innerHTML = "";
       return;
     }
     if (family) {
       // Exactly the methods the tile counted: the same rule sorted them at build time.
       const members = all.filter((n) => n.kind === KIND.methods && familyOfEntry(n) === family).sort((a, b) => a.name.localeCompare(b.name));
-      count.textContent = `${fmt(members.length)} session methods in ${family}${members.length > SHOWN ? `, the first ${SHOWN} shown` : ""}. Type to search instead.`;
+      count.textContent = COUNT_SAY.family(members.length, family);
       list(members, escape);
       return;
     }
@@ -68,9 +66,7 @@ export default function lookup(root: HTMLElement) {
       })
       .sort((a, b) => a.rank - b.rank || a.n.name.localeCompare(b.n.name))
       .map((r) => r.n);
-    count.textContent = found.length
-      ? `${fmt(found.length)} ${found.length === 1 ? "name" : "names"} match${found.length === 1 ? "es" : ""} “${input.value.trim()}”${found.length > SHOWN ? `, the first ${SHOWN} shown` : ""}.`
-      : `Nothing matches “${input.value.trim()}”. Try a shorter piece of the name, like “norm” or “pool”.`;
+    count.textContent = found.length ? COUNT_SAY.found(found.length, input.value.trim()) : COUNT_SAY.none(input.value.trim());
     const mark = (name: string) => {
       const i = name.toLowerCase().replace(/_/g, "").indexOf(q);
       if (i < 0) return escape(name);

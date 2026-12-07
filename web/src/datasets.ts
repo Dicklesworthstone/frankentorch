@@ -33,6 +33,28 @@ export interface Config {
 }
 export const DEFAULT: Config = { dataset: "spiral", optimizer: "adam", hidden: 16, lr: 0.03 };
 
+/**
+ * What the hero's status line says. The page writes these; the build writes the first and keeps room under
+ * it for the longest of the rest (`sized` in parts.ts), so the line holds its height through a run.
+ */
+export const RUNS = {
+  recorded: "Recorded when this site was built, by the same engine. Train again and the fingerprint comes back identical.",
+  training: "Training in this tab…",
+  fetching: (mb: string) => `Fetching the engine (${mb} MB, once), then training in this tab…`,
+  /** A finished run: `twin` is the earlier run with the same settings, if there is one. */
+  done: (n: number, ms: number | undefined, twin?: { run: number; same: boolean; recorded?: boolean }) => {
+    const took = ms ? `${Math.round(ms)} ms in this tab. ` : "";
+    if (!twin) return `<b>Run ${n}</b>: ${took}${n > 1 ? "New settings, new weights. " : ""}Press Train again to repeat this exact run.`;
+    return `<b>Run ${n}</b>: ${took}${
+      twin.same
+        ? `<span class="same">Fingerprint identical to run ${twin.run}${twin.recorded ? ", which the build recorded" : ""}.</span>`
+        : `<span class="diff">Fingerprint differs from run ${twin.run}.</span>`
+    }`;
+  },
+  failed: (problem: string) => `${problem} Press Train again to retry.`,
+  unloaded: "The recorded run didn't load. Press Train again to train one here.",
+};
+
 /** Accuracy over 200 points moves in steps of 0.5%, so it keeps a decimal where it has one: 199 right is 99.5%, not 100%. */
 export const percent = (accuracy: number) => `${Math.round(accuracy * 1000) / 10}%`;
 

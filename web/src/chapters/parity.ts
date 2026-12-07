@@ -1,7 +1,7 @@
-import { CDIST, DRAWS, POOL, POW, REM, ZERO, addcdivTally, cdistWorst, compare, shortcut, show, type Draws, type Engine } from "../casebook";
+import { CASEBOOK_SAY, CDIST, DRAWS, POOL, POW, REM, ZERO, addcdivTally, cdistWorst, compare, shortcut, show, type Draws, type Engine } from "../casebook";
 import * as facts from "../facts";
 import { escape, repo } from "../layout";
-import { chapterClose, chapterOpen, copy, figure, footItem, icon, section, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, copy, figure, footItem, icon, section, sized, type Chapter } from "../parts";
 
 const chapter: Chapter = {
   id: "parity",
@@ -104,7 +104,12 @@ ${rows
   )
   .join("")}
 </div>
-<div class="case-run"><button type="button" class="btn sm" data-act="rerun">${icon("redo")}Run it again with new draws</button><p class="case-status" aria-live="polite">Computed by the engine when this site was built. Run it again to recompute them in this tab, with new random draws.</p></div>`;
+<div class="case-run"><button type="button" class="btn sm" data-act="rerun">${icon("redo")}Run it again with new draws</button>${sized(
+    { className: "case-status", attrs: 'aria-live="polite"' },
+    CASEBOOK_SAY.recorded,
+    // A run's sentence with the most digits it can have.
+    [CASEBOOK_SAY.running, CASEBOOK_SAY.done(888.8, 88, 88, DRAWS)],
+  )}</div>`;
   return figure({
     name: "casebook",
     todo: "A naive formula, PyTorch, and FrankenTorch on the same inputs",

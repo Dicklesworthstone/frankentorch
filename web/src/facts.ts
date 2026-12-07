@@ -148,7 +148,11 @@ const ROLES: Record<string, string> = {
   "ft-optim": "Optimizers and schedulers",
   "ft-data": "Datasets, samplers, DataLoader",
 };
-/** Checked against crates.io on 2026-12-04. Published names are the `frankentorch-*` packages. */
+/**
+ * Checked against crates.io on 2026-12-06, by each crate's package name: the `frankentorch-*` packages,
+ * and ft-kernel-metal under its own name. (ft-core and ft-kernel-cpu there are older releases of what are
+ * now frankentorch-core and frankentorch-kernel-cpu.)
+ */
 export const published: Record<string, string> = {
   "frankentorch-api": "0.1.0",
   "frankentorch-autograd": "0.1.0",
@@ -156,6 +160,7 @@ export const published: Record<string, string> = {
   "frankentorch-dispatch": "0.1.0",
   "frankentorch-kernel-cpu": "0.1.1",
   "frankentorch-runtime": "0.1.0",
+  "ft-kernel-metal": "0.1.0",
 };
 const workspace = read(join(repoRoot, "Cargo.toml"));
 const memberBlock = workspace.match(/members = \[([^\]]*)\]/)?.[1] ?? "";

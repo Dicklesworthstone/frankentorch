@@ -82,6 +82,28 @@ export const pct = (v: number) => `${(Math.round(v * 1000) / 10).toFixed(1)}%`;
  */
 export const fmt = (n: number) => (Number.isSafeInteger(n) && (n > 0 || Object.is(n, 0)) ? String(n).replace(/\B(?=(\d{3})+$)/g, ",") : n.toLocaleString("en-US"));
 
+/**
+ * What the digits lab's status line and time readout say. The page writes these; the build writes the first
+ * and keeps room for the longest of the rest (`sized` in parts.ts), so neither changes height on a run.
+ */
+export const DIGITS_SAY = {
+  /** `fp` is markup: the build marks the fingerprint so a retrain can rewrite it. */
+  recorded: (fp: string) => `Trained when this site was built, by the same engine. Weights fingerprint ${fp}.`,
+  training: (count: number) => `Training on ${fmt(count)} digits in this tab…`,
+  done: (n: number, ms: number, same: boolean) =>
+    `<b>Run ${n}</b>: ${fmt(Math.round(ms))} ms in this tab. ${same ? `<span class="same">Weights identical to the ones the build trained, bit for bit.</span>` : `<span class="diff">The weights differ from the build's.</span>`}`,
+  failed: (problem: string) => `${problem} Press the button to try again.`,
+  unloaded: (problem: string) => `${problem} Reloading the page usually brings it back.`,
+  /** Under the time: the build's run, then one trained in this tab. */
+  steps: `${DIGITS.steps} steps of Adam`,
+  stepsHere: `${DIGITS.steps} steps of Adam, in this tab`,
+  /** Over the test digits a square of the matrix lists, of which the first `PICKED` are shown. */
+  picked: (written: number, read: number, n: number) =>
+    `Written ${written}, read ${read}: ${fmt(n)} test digit${n === 1 ? "" : "s"}${n > PICKED ? `, the first ${PICKED} here` : ""}. Press one to put it on the pad.`,
+};
+/** How many of a square's test digits the matrix shows. */
+export const PICKED = 24;
+
 /** The digits read-out with nothing read: the page clears to this when it mounts, and the build writes it. */
 export const UNREAD = { top: "·", conf: "Draw a digit" } as const;
 
@@ -296,11 +318,23 @@ export function raceSummary(run: RaceRun) {
   const order = standings(run);
   const done = order.filter((r) => r.reached !== null).length;
   const top = order[0]!;
-  return top.reached !== null
-    ? `${top.name} first, in ${stepCount(top.reached)}. ${done} of ${run.racers.length} under the line.`
-    : `${top.name} got closest in ${stepCount(run.steps)}, to f = ${sci(top.last)}. A hard start: try one nearer a valley.`;
+  return top.reached !== null ? RACE_SAY.won(top.name, top.reached, done, run.racers.length) : RACE_SAY.closest(top.name, run.steps, sci(top.last));
 }
 export const startText = (s: [number, number]) => `(${signed(String(s[0]))}, ${signed(String(s[1]))})`;
+/**
+ * What the race's sentence and its start say. The page writes these; the build writes the first and keeps
+ * room for the longest of the rest (`sized` in parts.ts), so neither changes height as the race is used.
+ */
+export const RACE_SAY = {
+  won: (name: string, steps: number, done: number, of: number) => `${name} first, in ${stepCount(steps)}. ${done} of ${of} under the line.`,
+  closest: (name: string, steps: number, f: string) => `${name} got closest in ${stepCount(steps)}, to f = ${f}. A hard start: try one nearer a valley.`,
+  racing: "Racing all fifteen in this tab…",
+  playing: (start: [number, number]) => `All fifteen racing from ${startText(start)}…`,
+  /** A start moved with the arrow keys, not yet raced from. */
+  aimed: (start: [number, number]) => `${startText(start)}, press Enter to race`,
+  /** The start with the most characters a click or the keys can give: two places, a minus, a whole number. */
+  widest: [-4.75, -4.75] as [number, number],
+};
 
 /* ---------- Learn a filter ---------- */
 
@@ -312,6 +346,8 @@ export const KERNELS: Record<KernelName, { label: string; long: string; k: numbe
   emboss: { label: "Emboss", long: "emboss", k: [-2, -1, 0, -1, 1, 1, 0, 1, 2] },
   blur: { label: "Blur", long: "Gaussian blur", k: [1, 2, 1, 2, 4, 2, 1, 2, 1].map((v) => v / 16) },
 };
+/** A kernel's long name as the caption under its picture, which starts a line ("Sharpen", not "sharpen"). */
+export const kernelCaption = (k: KernelName) => KERNELS[k].long.charAt(0).toUpperCase() + KERNELS[k].long.slice(1);
 export type FilterImage = "mascot" | "digits";
 export const FILTER_IMAGES: [FilterImage, string][] = [
   ["digits", "Handwriting"],
@@ -349,7 +385,7 @@ export interface FilterRun {
   losses: (number | string)[];
   /** The learned kernel after each step, 9 values a step, to five figures. */
   kernels: (number | string)[];
-  /** Each step's largest gap between a learned weight and the kernel's, from the exact weights. */
+  /** Each step's largest gap between a learned weight and the kernel's, worked out from the exact weights, to five figures. */
   gaps: (number | string)[];
   frames: { step: number; image: string }[];
   learned: number[];
@@ -368,13 +404,24 @@ export function filterReadouts(run: Pick<FilterRun, "losses" | "kernels" | "gaps
   const k = Math.max(0, Math.min(step, run.losses.length - 1));
   return { step: fmt(k), loss: sci(run.losses[k]!), gap: sci(run.gaps[k]!), learned: run.kernels.slice(9 * k, 9 * k + 9) };
 }
-/** The sentence under the filter lab once a run has played. */
-export function filterSummary(run: FilterRun, kernel: KernelName) {
+/** The sentence under the filter lab once a run has played, with how long it took when it was trained in this tab. */
+export function filterSummary(run: FilterRun, kernel: KernelName, ms?: number) {
   const end = filterReadouts(run, run.losses.length - 1);
-  return n(run.gaps.at(-1)!) < 1e-3
-    ? `Found the ${KERNELS[kernel].long} kernel from the two pictures alone: every weight within ${end.gap} of the real one after ${end.step} steps.`
-    : `Matched the ${KERNELS[kernel].long} kernel's output to a loss of ${end.loss} in ${end.step} steps, every weight within ${end.gap} of the real one.`;
+  return FILTER_SAY.done(kernel, n(run.gaps.at(-1)!) < 1e-3, end, ms);
 }
+/**
+ * What the filter lab's status line says. The page writes these; the build writes the first and keeps room
+ * for the longest of the rest (`sized` in parts.ts), so the line holds its height through a run.
+ */
+export const FILTER_SAY = {
+  training: "Training in this tab…",
+  learning: "Learning the kernel from the two pictures…",
+  done: (kernel: KernelName, found: boolean, end: { loss: string; gap: string; step: string }, ms?: number) =>
+    (found
+      ? `Found the ${KERNELS[kernel].long} kernel from the two pictures alone: every weight within ${end.gap} of the real one after ${end.step} steps.`
+      : `Matched the ${KERNELS[kernel].long} kernel's output to a loss of ${end.loss} in ${end.step} steps, every weight within ${end.gap} of the real one.`) +
+    (ms === undefined ? "" : ` Trained in this tab in ${Math.round(ms)} ms.`),
+};
 /** Whether a kernel's outputs straddle zero (its weights sum to 0), so the page draws them in two colours. */
 export const signedKernel = (k: number[]) => Math.abs(k.reduce((a, b) => a + b, 0)) < 1e-9;
 
@@ -485,6 +532,14 @@ export const scheduleRange = (s: Schedule) => `${rateText(s.first)} → ${rateTe
 export const schedulePeak = (s: Schedule) => `peak ${rateText(s.peak)}, ends at ${rateText(s.last)}`;
 /** The schedule the figure opens on, whose call it shows. */
 export const SCHEDULE_FIRST = "OneCycleLR";
+/** What the schedules' status line says. The build writes the first and keeps room for the other (`sized` in parts.ts). */
+export const SCHEDULES_SAY = {
+  recorded: (epochs: number) => `Stepped through ${epochs} epochs when this site was built, by the same engine. Press a schedule to see its call.`,
+  done: (epochs: number, ms: number) => `All 15 stepped through ${epochs} epochs in this tab, ${Math.round(ms)} ms.`,
+};
+/** A schedule's detail as the figure shows it: its peak and end, its call and the note on the call. */
+export const scheduleDetail = (s: Schedule) => ({ peak: schedulePeak(s), ...scheduleCall(s) });
+export type ScheduleDetail = ReturnType<typeof scheduleDetail>;
 /** The fifteen small multiples. The build writes them and the page rewrites their paths and numbers for each period. */
 export function scheduleCards(run: ScheduleRun, selected: string = SCHEDULE_FIRST) {
   const ticks = scheduleTicks(run.period, run.epochs);
@@ -513,10 +568,14 @@ export function newtonReadouts(run: NewtonRun) {
     "g-steps": fmt(run.gd_steps),
     // A start on the minimum itself gives f = 0 on both sides, written alike.
     "g-f": num(gl[2]) === 0 ? "0" : num(gl[2]) < 1e-10 ? num(gl[2]).toExponential(1) : num(gl[2]).toPrecision(2),
-    /** The Hessian at Newton's first step, as the cells of a 2 × 2 grid: whole numbers from 100 up. */
+    /** The Hessian at Newton's first step, as the cells of a 2 × 2 grid: whole numbers from 100 up, with a real minus sign. */
     hessian: run.newton[0]!.hessian
       .map(num)
-      .map((v) => `<span>${Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1)}</span>`)
+      .map((v) => {
+        const t = Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1);
+        // A value that rounds to zero is written "0.0", never "−0.0".
+        return `<span>${Number(t) === 0 ? t.replace("-", "") : signed(t)}</span>`;
+      })
       .join(""),
   };
 }

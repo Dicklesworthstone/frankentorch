@@ -85,7 +85,9 @@ expect(/identical to run 1, which the build recorded/.test(runs), `retraining re
 
 // The method map: the build counted each family's methods for its tile, and the page sorts the names it
 // downloads into families again when a tile is pressed. Each tile lists as many as it shows.
-await page.evaluate(() => document.getElementById("lookup")?.scrollIntoView());
+// Every jump below is instant: once a check has focused something on the page, the site's CSS scrolls
+// smoothly, and a click made mid-scroll can leave a figure off screen, where it pauses.
+await page.evaluate(() => document.getElementById("lookup")?.scrollIntoView({ behavior: "instant" }));
 await page.waitForSelector('[data-fig="lookup"][data-ready]', { timeout: 60_000 });
 const tiles = await page.evaluate(() =>
   [...document.querySelectorAll<HTMLElement>('[data-fig="lookup"] [data-family]')].map((t) => [t.dataset.family!, t.querySelector("span")?.textContent ?? ""] as const),
@@ -107,7 +109,7 @@ expect(tiles.length > 0 && miscounted.length === 0, `each of the ${tiles.length}
 // to mount and then for a sign that only a live answer from the engine leaves.
 // Playwright sends the function's source to the page, so the mode travels as its argument.
 const ledgerSays = (mode: string) => (document.querySelector('[data-fig="tape"] [data-out="ledger"]')?.textContent ?? "").includes(`mode initialized to ${mode}`);
-await page.evaluate(() => document.getElementById("tape")?.scrollIntoView());
+await page.evaluate(() => document.getElementById("tape")?.scrollIntoView({ behavior: "instant" }));
 await page.waitForSelector('[data-fig="tape"][data-ready]', { timeout: 60_000 });
 const fp = '[data-fig="tape"] [data-out="fp"]';
 await page.waitForFunction(ledgerSays, "Strict", { timeout: 60_000 });
@@ -122,7 +124,7 @@ expect(hardened, `the tape ran live in both modes${hardened ? "" : `: ${await pa
 const hardenedFp = await page.textContent(fp);
 expect(hardened && !!strict && strict === hardenedFp, `strict and hardened tapes share a fingerprint (${strict} and ${hardenedFp})`);
 
-await page.evaluate(() => document.getElementById("casebook")?.scrollIntoView());
+await page.evaluate(() => document.getElementById("casebook")?.scrollIntoView({ behavior: "instant" }));
 await page.waitForSelector('[data-fig="casebook"][data-ready]', { timeout: 60_000 });
 await page.click('[data-fig="casebook"] [data-act="rerun"]');
 await page.waitForFunction(() => !document.querySelector('[data-fig="casebook"]')?.hasAttribute("data-busy"), null, { timeout: 60_000 });
@@ -132,7 +134,7 @@ expect(/^Computed in this tab/.test(status) && mismatches === 0, `fresh casebook
 
 // The lab. On mount the digits figure puts the test set's first digit on the pad and asks the engine to read it.
 const digit = (out: string) => `[data-fig="digits"] [data-out="${out}"]`;
-await page.evaluate(() => document.getElementById("digits")?.scrollIntoView());
+await page.evaluate(() => document.getElementById("digits")?.scrollIntoView({ behavior: "instant" }));
 await page.waitForSelector('[data-fig="digits"][data-ready]', { timeout: 60_000 });
 const read = await page.waitForFunction((sel) => /sure, and it is a \d/.test(document.querySelector(sel)?.textContent ?? ""), digit("conf"), { timeout: 60_000 }).then(
   () => true,
@@ -143,10 +145,22 @@ await page.click('[data-fig="digits"] [data-act="train"]');
 await page.waitForFunction((sel) => /Run 1/.test(document.querySelector(sel)?.textContent ?? ""), digit("status"), { timeout: 60_000 });
 const trained = (await page.textContent(digit("status"))) ?? "";
 expect(/identical to the ones the build trained/.test(trained), `training on real handwriting in the tab reproduces the build's weights ("${trained.trim()}")`);
-const blobs = await page.evaluate(() => [...document.querySelectorAll<HTMLAnchorElement>('[data-fig="weights"] a[data-file]')].map((a) => a.href));
-expect(blobs.length === 2 && blobs.every((h) => h.startsWith("blob:")), "the downloads switch to the files the tab wrote");
+// The downloads figure starts only when it comes near, as when a reader scrolls on to it; it then serves
+// the files the tab just wrote, however the two figures' starts fell around the training.
+await page.evaluate(() => document.querySelector('[data-fig="weights"]')?.scrollIntoView({ behavior: "instant" }));
+await page.waitForSelector('[data-fig="weights"][data-ready]', { timeout: 60_000 });
+const switched = await page
+  .waitForFunction(() => {
+    const hrefs = [...document.querySelectorAll<HTMLAnchorElement>('[data-fig="weights"] a[data-file]')].map((a) => a.href);
+    return hrefs.length === 2 && hrefs.every((h) => h.startsWith("blob:"));
+  }, null, { timeout: 10_000 })
+  .then(
+    () => true,
+    () => false,
+  );
+expect(switched, "the downloads switch to the files the tab wrote");
 
-await page.evaluate(() => document.getElementById("newton")?.scrollIntoView());
+await page.evaluate(() => document.getElementById("newton")?.scrollIntoView({ behavior: "instant" }));
 await page.waitForSelector('[data-fig="newton"][data-ready]', { timeout: 60_000 });
 const hessian = '[data-fig="newton"] [data-out="hessian"]';
 await page.waitForFunction((sel) => (document.querySelector(sel)?.textContent ?? "").length > 0, hessian);
@@ -167,7 +181,7 @@ const moved = await page
 expect(moved, `a click on the surface runs Newton from there, with a new Hessian (${before} → ${await page.textContent(hessian)})`);
 
 // The filter lab: a new kernel is learned in the tab, back to within a hair of the real one.
-await page.evaluate(() => document.getElementById("filter")?.scrollIntoView());
+await page.evaluate(() => document.getElementById("filter")?.scrollIntoView({ behavior: "instant" }));
 await page.waitForSelector('[data-fig="filter"][data-ready]', { timeout: 60_000 });
 // The recorded run's fingerprint, once its file is in: read before then, it is null, and any run differs from that.
 await page.waitForFunction(() => document.querySelector('[data-fig="filter"]')?.hasAttribute("data-fp"), null, { timeout: 60_000 });
@@ -186,7 +200,7 @@ const filterNow = await page.getAttribute('[data-fig="filter"]', "data-fp");
 expect(learned && gap < 1e-6 && filterNow !== filterFp, `the filter lab learns the blur kernel in the tab, every weight within ${gap} (${filterFp} → ${filterNow})`);
 
 // The race: a click on the surface races all fifteen optimizers from there.
-await page.evaluate(() => document.getElementById("race")?.scrollIntoView());
+await page.evaluate(() => document.getElementById("race")?.scrollIntoView({ behavior: "instant" }));
 await page.waitForSelector('[data-fig="race"][data-ready]', { timeout: 60_000 });
 await page.waitForFunction(() => document.querySelector('[data-fig="race"]')?.hasAttribute("data-fp"), null, { timeout: 60_000 });
 const raceFp = await page.getAttribute('[data-fig="race"]', "data-fp");
@@ -204,7 +218,7 @@ const from = (await page.textContent('[data-fig="race"] [data-out="start"]')) ??
 expect(raced && rows === 15 && from !== "(−0.3, −0.6)", `a click on the surface races all ${rows} optimizers live from ${from} (${raceFp} → ${await page.getAttribute('[data-fig="race"]', "data-fp")})`);
 
 // Every scheduler, stepped again in the tab at a new period.
-await page.evaluate(() => document.getElementById("schedules")?.scrollIntoView());
+await page.evaluate(() => document.getElementById("schedules")?.scrollIntoView({ behavior: "instant" }));
 await page.waitForSelector('[data-fig="schedules"][data-ready]', { timeout: 60_000 });
 const schedFp = await page.getAttribute('[data-fig="schedules"]', "data-fp");
 await page.locator('[data-fig="schedules"] input[type="range"]').fill("12");
@@ -223,7 +237,7 @@ expect(restepped && !!schedNow && schedNow !== schedFp, `the schedules are stepp
 const chapters = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-chapter]")].map((c) => c.dataset.chapter!));
 const unmarked: string[] = [];
 for (const id of chapters) {
-  await page.evaluate((id) => document.getElementById(id)?.scrollIntoView(), id);
+  await page.evaluate((id) => document.getElementById(id)?.scrollIntoView({ behavior: "instant" }), id);
   const marked = await page
     .waitForFunction(
       (id) => {

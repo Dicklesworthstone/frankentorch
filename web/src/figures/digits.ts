@@ -3,7 +3,7 @@
  * with the gradient of that answer at each pixel. Training and every prediction run in the engine.
  */
 import { call, config } from "../client/engine";
-import { DIGITS, UNREAD, accuracyCurve, confusionGrid, digitsRequest, fmt, pct, unpackDigits, type Digits, type DigitsRun, type Prediction } from "../labs";
+import { DIGITS_SAY, PICKED, UNREAD, accuracyCurve, confusionGrid, digitsRequest, fmt, pct, unpackDigits, type Digits, type DigitsRun, type Prediction } from "../labs";
 import { $, $$, blocked, getJson, hold, problem, setText, whenIdle } from "./lib";
 
 /** The newest network, for the downloads figure, which may mount before or after this one. */
@@ -13,7 +13,8 @@ const num = (v: number | string) => (typeof v === "number" ? v : Number(v));
 export default function digits(root: HTMLElement) {
   const out = (name: string) => $(root, `[data-out="${name}"]`);
   const pad = $<HTMLCanvasElement>(root, ".pad canvas");
-  const ctx = pad.getContext("2d")!;
+  // Read back a few times a second while a stroke goes on: kept in memory, each read is a copy, not a wait on the GPU.
+  const ctx = pad.getContext("2d", { willReadFrequently: true })!;
   const seen = $<HTMLCanvasElement>(root, '[data-view="seen"]');
   const grad = $<HTMLCanvasElement>(root, '[data-view="grad"]');
   const trainBtn = $<HTMLButtonElement>(root, '[data-act="train"]');
@@ -91,10 +92,15 @@ export default function digits(root: HTMLElement) {
     if (!drawing || !e.isPrimary) return;
     drawing = false;
     last = null;
+    // The read due mid-stroke would only send the same drawing again.
+    clearTimeout(timer);
+    timer = 0;
     void predict(counts());
   };
   pad.addEventListener("pointerup", end);
   pad.addEventListener("pointercancel", end);
+  // A stroke whose pointer the pad loses without an up or a cancel ends too, or the pen would stay down.
+  pad.addEventListener("lostpointercapture", end);
   function stroke(a: [number, number], b: [number, number]) {
     ctx.strokeStyle = "#f4f7f5";
     ctx.lineCap = ctx.lineJoin = "round";
@@ -220,11 +226,11 @@ export default function digits(root: HTMLElement) {
         box.replaceChildren();
         const head = document.createElement("p");
         head.className = "micro";
-        head.textContent = `Written ${t}, read ${p}: ${fmt(hits.length)} test digit${hits.length === 1 ? "" : "s"}${hits.length > 24 ? ", the first 24 here" : ""}. Press one to put it on the pad.`;
+        head.textContent = DIGITS_SAY.picked(t, p, hits.length);
         box.append(head);
         const row = document.createElement("div");
         row.className = "thumbs";
-        for (const i of hits.slice(0, 24)) {
+        for (const i of hits.slice(0, PICKED)) {
           const tb = document.createElement("button");
           tb.type = "button";
           tb.className = "thumb";
@@ -237,6 +243,8 @@ export default function digits(root: HTMLElement) {
           row.append(tb);
         }
         box.append(row);
+        // From the first square pressed on, the room for a square's digits stays, through other squares and new runs.
+        root.setAttribute("data-picked", "");
         for (const o of $$(root, ".cm-cell")) o.classList.toggle("picked", o === b);
       });
   }
@@ -258,21 +266,20 @@ export default function digits(root: HTMLElement) {
     if (blocked(trainBtn) || !data) return;
     hold(trainBtn, true);
     root.setAttribute("data-busy", "");
-    out("status").textContent = `Training on ${fmt(data.train.y.length)} digits in this tab…`;
+    out("status").textContent = DIGITS_SAY.training(data.train.y.length);
     try {
       const { result, ms } = await call<DigitsRun>(digitsRequest(data.train, data.test));
       runs++;
       showRun(result);
       out("ms").textContent = `${(ms / 1000).toFixed(2)} s`;
-      out("ms-what").textContent = `${DIGITS.steps} steps of Adam, in this tab`;
-      const same = result.fingerprint === recordedFp;
-      out("status").innerHTML = `<b>Run ${runs}</b>: ${fmt(Math.round(ms))} ms in this tab. ${same ? `<span class="same">Weights identical to the ones the build trained, bit for bit.</span>` : `<span class="diff">The weights differ from the build's.</span>`}`;
+      out("ms-what").textContent = DIGITS_SAY.stepsHere;
+      out("status").innerHTML = DIGITS_SAY.done(runs, ms, result.fingerprint === recordedFp);
       latest.run = result;
       document.dispatchEvent(new CustomEvent("ft:digits", { detail: result }));
       if (shownTest !== null) showTest(shownTest);
       else void predict(counts());
     } catch (error) {
-      out("status").textContent = `${problem(error)} Press the button to try again.`;
+      out("status").textContent = DIGITS_SAY.failed(problem(error));
     } finally {
       hold(trainBtn, false);
       root.removeAttribute("data-busy");
@@ -304,7 +311,7 @@ export default function digits(root: HTMLElement) {
       else showTest(0);
     },
     (error) => {
-      out("status").textContent = `${problem(error)} Reloading the page usually brings it back.`;
+      out("status").textContent = DIGITS_SAY.unloaded(problem(error));
     },
   );
 }

@@ -4,7 +4,7 @@
  * until its output matches. This plays the run back: the learned image, the nine weights and the loss.
  */
 import { call, config } from "../client/engine";
-import { FILTER, FILTER_FIRST, KERNELS, filterReadouts, filterRequest, filterSummary, kernelCells, lossPath, signedKernel, type FilterData, type FilterImage, type FilterRun, type KernelName, type Picture } from "../labs";
+import { FILTER, FILTER_FIRST, FILTER_SAY, KERNELS, filterReadouts, kernelCaption, filterRequest, filterSummary, kernelCells, lossPath, signedKernel, type FilterData, type FilterImage, type FilterRun, type KernelName, type Picture } from "../labs";
 import { $, $$, blocked, getJson, hold, problem, reduced, segmented, setAttr, setText } from "./lib";
 
 const PLAY_MS = 6000;
@@ -103,10 +103,7 @@ export default function filter(root: HTMLElement) {
       frameShown = f;
       paint(pic("learned"), bytes(r.frames[f]!.image), lut);
     }
-    if (final) {
-      const ms = took.get(r);
-      setText(status, filterSummary(r, kernel) + (ms === undefined ? "" : ` Trained in this tab in ${Math.round(ms)} ms.`));
-    }
+    if (final) setText(status, filterSummary(r, kernel, took.get(r)));
   }
 
   /** Shows a run: the pictures and the target kernel, then the learning from its first step (or its end, with reduced motion). */
@@ -120,7 +117,7 @@ export default function filter(root: HTMLElement) {
       // The build wrote the first run's kernel, name and curve into the page already.
       if (r !== data!.run || statics) {
         out("target-k").innerHTML = kernelCells(r.kernel);
-        out("long").textContent = KERNELS[kernel].long;
+        out("long").textContent = kernelCaption(kernel);
         curve.setAttribute("d", lossPath(r.losses));
       }
       statics = r;
@@ -138,7 +135,7 @@ export default function filter(root: HTMLElement) {
     root.setAttribute("data-playing", "");
     elapsed = 0;
     at(0, false);
-    status.textContent = "Learning the kernel from the two pictures…";
+    status.textContent = FILTER_SAY.learning;
     resume();
   }
 
@@ -195,7 +192,7 @@ export default function filter(root: HTMLElement) {
     }
     root.setAttribute("data-busy", "");
     hold(again, true);
-    status.textContent = "Training in this tab…";
+    status.textContent = FILTER_SAY.training;
     try {
       const { result, ms } = await call<FilterRun>({ ...filterRequest(picture(image), kernel), seed });
       // Kept even when a later choice has taken over: picking this one again then shows it without training.

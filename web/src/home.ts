@@ -6,11 +6,11 @@ import { parity, type CasebookInput } from "./chapters/parity";
 import { replay } from "./chapters/replay";
 import { speed } from "./chapters/speed";
 import { start } from "./chapters/start";
-import { DATASETS, DEFAULT, OPTIMIZERS, RATES, STEPS, percent } from "./datasets";
+import { DATASETS, DEFAULT, OPTIMIZERS, RATES, RUNS, STEPS, percent } from "./datasets";
 import { pct } from "./labs";
 import * as facts from "./facts";
 import { escape, repo } from "./layout";
-import { CHAPTER_ORDER, copy, icon, range, seg, type Chapter } from "./parts";
+import { CHAPTER_ORDER, copy, icon, range, seg, sized, type Chapter } from "./parts";
 
 export const chapters: Chapter[] = [api.chapter, lab.chapter, replay.chapter, parity.chapter, guards.chapter, speed.chapter, start.chapter];
 if (chapters.map((c) => c.id).join() !== CHAPTER_ORDER.join()) throw Error("home: the chapters are out of CHAPTER_ORDER's order");
@@ -74,7 +74,15 @@ ${chip("c-net", "Network", `<span data-out="net">2→${DEFAULT.hidden}→${DEFAU
 <button type="button" class="btn go sm" data-again>${icon("redo")}Train again</button>
 </div>
 </div>
-<p class="runs" data-out="runs" aria-live="polite">Recorded when this site was built, by the same engine. Train again and the fingerprint comes back identical.</p>
+${sized({ className: "runs", attrs: 'data-out="runs" aria-live="polite"' }, RUNS.recorded, [
+  RUNS.training,
+  RUNS.fetching(mb),
+  // Runs and times with the most digits a visit sees.
+  RUNS.done(88, 8888),
+  RUNS.done(88, 8888, { run: 88, same: true, recorded: true }),
+  RUNS.done(88, 8888, { run: 88, same: false }),
+  RUNS.unloaded,
+])}
 <p class="hero-note">${copy(`${STEPS} full-batch steps of \`bce_with_logits_loss\` on 200 points, run by the FrankenTorch crates compiled to WebAssembly (${mb} MB) in a Web Worker. The fingerprint hashes every weight's bits.`)}</p>
 </div>
 </section>`;
@@ -95,5 +103,5 @@ function stats(o: HomeInput) {
 }
 
 export function home(o: HomeInput) {
-  return [hero(o), stats(o), overview.render(o.lab), api.render(o.lab.schedules), lab.render(o.lab), replay.render(o.tape), parity.render(o.casebook), guards.render(o.inplace), speed.render(), start.render()].join("\n");
+  return [hero(o), stats(o), overview.render(o.lab), api.render(o.lab.schedules, o.lab.scheduleRoom), lab.render(o.lab), replay.render(o.tape), parity.render(o.casebook), guards.render(o.inplace), speed.render(), start.render()].join("\n");
 }

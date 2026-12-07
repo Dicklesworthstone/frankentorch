@@ -289,8 +289,11 @@ export default function newton(root: HTMLElement) {
       const { result } = await call<NewtonRun>(newtonRequest(which, start));
       if (mine !== ticket) return;
       runs[which] = result;
-      aim = null;
-      if (which === surface) show();
+      // A start aimed meanwhile on the other surface is that surface's, and stays.
+      if (which === surface) {
+        aim = null;
+        show();
+      }
     } catch (error) {
       // Not written over the other surface's readouts, picked meanwhile.
       if (mine === ticket && which === surface) out("n-f").textContent = problem(error);

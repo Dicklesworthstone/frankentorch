@@ -3,7 +3,7 @@
  * run the build recorded with the same engine, so the field is never empty while the engine loads.
  */
 import { config, call, warm } from "../client/engine";
-import { DEFAULT, EXTENT, OPTIMIZERS, RATES, START_RATE, STEPS, percent, request, unpack, type Config, type Dataset, type OptimizerName, type Points, type Run } from "../datasets";
+import { DEFAULT, EXTENT, OPTIMIZERS, RATES, RUNS, START_RATE, STEPS, percent, request, unpack, type Config, type Dataset, type OptimizerName, type Points, type Run } from "../datasets";
 import { $, blocked, getJson, hold, problem, reduced, seen, segmented, setAttr, setText, slider } from "./lib";
 
 const BG = [5, 8, 6];
@@ -169,13 +169,12 @@ export default function trainer(root: HTMLElement) {
     const last = history.at(-1)!;
     const n = history.length;
     const twin = history.slice(0, -1).findLastIndex((h) => h.key === last.key);
-    const ms = last.ms ? `${Math.round(last.ms)} ms in this tab. ` : "";
     if (twin >= 0) {
       const same = history[twin]!.fp === last.fp;
-      out("runs").innerHTML = `<b>Run ${n}</b>: ${ms}${same ? `<span class="same">Fingerprint identical to run ${twin + 1}${history[twin]!.recorded ? ", which the build recorded" : ""}.</span>` : `<span class="diff">Fingerprint differs from run ${twin + 1}.</span>`}`;
+      out("runs").innerHTML = RUNS.done(n, last.ms, { run: twin + 1, same, recorded: history[twin]!.recorded });
       flag(same ? "Identical" : "Differs", same ? "ok" : "bad");
     } else {
-      out("runs").innerHTML = `<b>Run ${n}</b>: ${ms}${n > 1 ? "New settings, new weights. " : ""}Press Train again to repeat this exact run.`;
+      out("runs").innerHTML = RUNS.done(n, last.ms);
       flag("New run");
     }
   }
@@ -188,7 +187,7 @@ export default function trainer(root: HTMLElement) {
     hold(again, true);
     out("net").textContent = label(c);
     flag("Training", "busy");
-    out("runs").textContent = warm ? "Training in this tab…" : `Fetching the engine (${root.dataset.mb} MB, once), then training in this tab…`;
+    out("runs").textContent = warm ? RUNS.training : RUNS.fetching(root.dataset.mb!);
     try {
       const chosen = (await sets())[c.dataset];
       if (ticket !== pending) return;
@@ -200,7 +199,7 @@ export default function trainer(root: HTMLElement) {
       report();
     } catch (error) {
       if (ticket === pending) {
-        out("runs").textContent = `${problem(error)} Press Train again to retry.`;
+        out("runs").textContent = RUNS.failed(problem(error));
         flag("Not run", "bad");
       }
     } finally {
@@ -254,7 +253,7 @@ export default function trainer(root: HTMLElement) {
     },
     (error) => {
       console.warn("The recorded run didn't load", error);
-      if (!pending) out("runs").textContent = "The recorded run didn't load. Press Train again to train one here.";
+      if (!pending) out("runs").textContent = RUNS.unloaded;
     },
   );
 }

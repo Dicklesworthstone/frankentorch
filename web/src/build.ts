@@ -11,6 +11,7 @@ import {
   FILTER_FIRST,
   PYTORCH_CHECK,
   RACE_FIRST,
+  SCHEDULES,
   SURFACES,
   digitsRequest,
   filterRequest,
@@ -18,6 +19,7 @@ import {
   newtonRequest,
   packDigits,
   raceRequest,
+  scheduleDetail,
   schedulesRequest,
   type DigitsRun,
   type FilterData,
@@ -27,6 +29,7 @@ import {
   type Picture,
   type Prediction,
   type RaceRun,
+  type ScheduleDetail,
   type ScheduleRun,
   type Surface,
 } from "./labs";
@@ -113,6 +116,18 @@ const raceRun = await engine<RaceRun>(raceRequest(RACE_FIRST));
 const pictures: Record<FilterImage, Picture> = { digits: mosaic(digits.test), mascot: loadMascot() };
 const filterRun = await engine<FilterRun>(filterRequest(pictures[FILTER_FIRST.image], FILTER_FIRST.kernel));
 const schedulesRun = await engine<ScheduleRun>(schedulesRequest());
+// Each schedule's detail at its longest over every period the slider can set (the numbers in a call grow
+// and shrink with the period), so the figure keeps room for whichever is shown: about 0.7 s of engine time.
+const scheduleRoom = new Map<string, ScheduleDetail>();
+for (let period = SCHEDULES.min; period <= SCHEDULES.max; period++) {
+  const run = period === schedulesRun.period ? schedulesRun : await engine<ScheduleRun>(schedulesRequest(period));
+  for (const s of run.schedules) {
+    const now = scheduleDetail(s);
+    const kept = scheduleRoom.get(s.name);
+    if (!kept) scheduleRoom.set(s.name, now);
+    else for (const k of ["peak", "code", "note"] as const) if (now[k].length > kept[k].length) kept[k] = now[k];
+  }
+}
 // The page says every optimizer and every scheduler in ft-optim runs live; the build stops if ft-optim
 // gains one the race or the schedules don't run.
 for (const [what, ran, all] of [
@@ -121,7 +136,7 @@ for (const [what, ran, all] of [
 ] as const)
   if ([...ran].sort().join() !== [...all].sort().join())
     throw Error(`The engine runs ${what} ${[...ran].sort().join(", ")}, but ft-optim has ${[...all].sort().join(", ")}; update RACERS in labs.ts or SCHEDULERS in the engine.`);
-console.log(`Engine ran ${9 + Object.keys(newtonRuns).length} requests in ${(performance.now() - t0).toFixed(0)} ms.`);
+console.log(`Engine ran ${9 + Object.keys(newtonRuns).length + (SCHEDULES.max - SCHEDULES.min)} requests in ${(performance.now() - t0).toFixed(0)} ms.`);
 const filterData: FilterData = {
   pictures: Object.fromEntries(
     Object.entries(pictures).map(([k, p]) => [k, { width: p.width, height: p.height, pixels: Buffer.from(p.pixels).toString("base64") }]),
@@ -225,7 +240,7 @@ page({
     casebook: { engine: parityResult, draws: buildDraws },
     tape,
     inplace,
-    lab: { digits: digitsRun, test: digits.test, trainCount: digits.train.y.length, newton: newtonRuns, files: labFiles, sample, race: raceRun, filter: filterRun, schedules: schedulesRun },
+    lab: { digits: digitsRun, test: digits.test, trainCount: digits.train.y.length, newton: newtonRuns, files: labFiles, sample, race: raceRun, filter: filterRun, schedules: schedulesRun, scheduleRoom: [...scheduleRoom.values()] },
   }),
   nav: homeNav,
   head: `${js}<link rel="stylesheet" href="${asset("/home.css")}"><link rel="modulepreload" href="${entries.home}"><script type="application/json" id="ft-config">${JSON.stringify(config)}</script><script type="module" src="${entries.home}" onerror="document.documentElement.classList.remove('js')"></script>`,

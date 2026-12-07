@@ -23,3 +23,17 @@ export const listOf = (names: Names) =>
 
 /** What the count says with nothing typed and no family pressed. */
 export const idle = (count: number) => `${fmt(count)} names. Type to search them, or press a family above.`;
+
+/** How many names a list shows at most. */
+export const SHOWN = 60;
+/**
+ * What the count says while a family or a search is on show. The page writes these; the build keeps room
+ * for the longest under the count while one is on show (`sized` in parts.ts, `.fig-lookup` in home.css).
+ */
+export const COUNT_SAY = {
+  loading: "Loading the names…",
+  failed: "The list of names didn't load. Reloading the page usually brings it back.",
+  family: (n: number, family: string) => `${fmt(n)} session methods in ${family}${n > SHOWN ? `, the first ${SHOWN} shown` : ""}. Type to search instead.`,
+  found: (n: number, query: string) => `${fmt(n)} ${n === 1 ? "name" : "names"} match${n === 1 ? "es" : ""} “${query}”${n > SHOWN ? `, the first ${SHOWN} shown` : ""}.`,
+  none: (query: string) => `Nothing matches “${query}”. Try a shorter piece of the name, like “norm” or “pool”.`,
+};

@@ -1,10 +1,10 @@
 /** The tape: the engine's own backward report, walked one step at a time over the graph it ran. */
 import { call } from "../client/engine";
-import { escape, ledgerCount, orderItems, queueText } from "../tape";
+import { TAPE_SAY, escape, ledgerCount, orderItems, queueText, type TapeNode } from "../tape";
 import { $, $$, blocked, hold, problem, reduced, segmented, setHTML, setText, sleep } from "./lib";
 
 interface Tape {
-  nodes: { id: number; name: string; op: string; inputs: number[] }[];
+  nodes: TapeNode[];
   values: Record<string, (number | string)[]>;
   grads: Record<string, (number | string)[]>;
   steps: { node: number; rule: string; len: number }[];
@@ -13,8 +13,6 @@ interface Tape {
   evidence: { kind: string; summary: string }[];
   fingerprint: string;
 }
-const fmt = (v: number | string) => (typeof v === "string" ? v : Object.is(v, -0) ? "−0" : Math.abs(v) < 1e-12 ? "0" : String(+v.toPrecision(4)).replaceAll("-", "−"));
-const vec = (xs: (number | string)[] | undefined) => (xs ? `[${xs.map(fmt).join(", ")}]` : "none");
 
 export default function tape(root: HTMLElement) {
   const out = (name: string) => $(root, `[data-out="${name}"]`);
@@ -47,16 +45,14 @@ export default function tape(root: HTMLElement) {
     setText(out("k"), String(k));
     setText(out("n"), String(data.steps.length));
     if (!k) {
-      setHTML(out("node"), "Press <b>Step</b> to start at the loss.");
-      setText(out("rule"), "The report names a rule for every step.");
+      setHTML(out("node"), TAPE_SAY.node);
+      setText(out("rule"), TAPE_SAY.rule);
       setText(out("grad"), "");
     } else {
       const s = data.steps[k - 1]!;
-      const node = data.nodes.find((n) => n.id === s.node)!;
-      const kind = node.op === "parameter" ? "a parameter" : node.op === "input" || node.op === "target" ? "an input" : `the ${node.op}`;
-      out("node").innerHTML = `Node ${s.node}, <b>${escape(node.name)}</b>: ${escape(kind)}`;
+      out("node").innerHTML = TAPE_SAY.nodeAt(s, data.nodes);
       out("rule").textContent = s.rule;
-      out("grad").innerHTML = `Gradient: <span class="num">${escape(vec(data.grads[String(s.node)]))}</span>`;
+      out("grad").innerHTML = TAPE_SAY.gradAt(s, data.grads);
     }
     $$<HTMLLIElement>(root, "[data-out=order] li").forEach((li, i) => {
       const id = data!.order[i]!;

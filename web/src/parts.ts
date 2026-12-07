@@ -125,5 +125,25 @@ export const seg = (name: string, label: string, options: [value: string, text: 
 export const range = (name: string, label: string, min: number, max: number, step: number, value: number, shown: string) =>
   `<label class="range" data-range="${name}"><span><b id="range-${name}">${escape(label)}</b><span class="val" aria-hidden="true">${escape(shown)}</span></span><input type="range" autocomplete="off" aria-labelledby="range-${name}" min="${min}" max="${max}" step="${step}" value="${value}" aria-valuetext="${escape(shown)}" style="--p:${((value - min) / (max - min)) * 100}%"></label>`;
 
+/**
+ * An element whose words change as its figure is used (a status line, a readout), kept as tall as the most
+ * it can say. `live` is the element the figure's script writes to, with its first words; each of `room` is
+ * other markup it can show (with the longest numbers it can hold). The first words and each of `room` are
+ * set in copies of the element in the same grid cell, out of sight and hidden from screen readers, so the
+ * cell is as tall as the tallest of them at any width or text size, and a new message, or the first one
+ * written over, never moves what is below. See `.sized` in home.css. A copy carries the element's class and
+ * none of its other attributes, and its markup loses the `data-out` marks the script looks for; `first` is
+ * the copy of the first words, where that takes more (one without a heading or a link).
+ */
+export function sized(o: { tag?: string; className: string; attrs?: string; wrap?: string; first?: string }, live: string, room: string[]) {
+  const tag = o.tag ?? "p";
+  const wrap = o.wrap ?? "div";
+  const copies = [...new Set([o.first ?? live, ...room].map((r) => r.replace(/ data-out="[^"]*"/g, "")))].filter(Boolean);
+  const own = o.className ? ` class="${o.className}"` : "";
+  return `<${wrap} class="sized"><${tag}${own}${o.attrs ? ` ${o.attrs}` : ""}>${live}</${tag}>${copies
+    .map((r) => `<${tag} class="${o.className ? `${o.className} ` : ""}sizer" aria-hidden="true">${r}</${tag}>`)
+    .join("")}</${wrap}>`;
+}
+
 /** Copy-to-clipboard for a code box; site.js wires every `[data-copy]`. */
 export const copyButton = `<button type="button" class="copy" data-copy>${icon("copy")}<span>Copy</span></button>`;

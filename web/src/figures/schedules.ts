@@ -4,7 +4,7 @@
  * the fifteen curves, their numbers and the selected one's Rust are rewritten from its answer.
  */
 import { call } from "../client/engine";
-import { SCHEDULES, SCHEDULE_FIRST, scheduleCall, schedulePeak, schedulePaths, scheduleRange, scheduleTicks, schedulesRequest, type ScheduleRun } from "../labs";
+import { SCHEDULES, SCHEDULES_SAY, SCHEDULE_FIRST, scheduleCall, schedulePeak, schedulePaths, scheduleRange, scheduleTicks, schedulesRequest, type ScheduleRun } from "../labs";
 import { $, $$, problem, setText, slider } from "./lib";
 
 export default function schedules(root: HTMLElement) {
@@ -63,7 +63,7 @@ export default function schedules(root: HTMLElement) {
     try {
       const { result, ms } = await call<ScheduleRun>(schedulesRequest(period));
       if (wanted === null) draw(result);
-      out("status").textContent = `All 15 stepped through ${result.epochs} epochs in this tab, ${Math.round(ms)} ms.`;
+      out("status").textContent = SCHEDULES_SAY.done(result.epochs, ms);
     } catch (error) {
       out("status").textContent = problem(error);
     } finally {
