@@ -2066,13 +2066,6 @@ button.cm-cell:hover,
     align-items: start;
   }
 }
-/* The banana valley is square and the narrow bowl 2.4 times as wide as it is tall. The plot keeps the
-   square's room for both, the bowl at its top, so switching surfaces moves nothing below it. */
-.nt-room {
-  aspect-ratio: 1;
-  max-width: 40rem;
-  min-width: 0;
-}
 .nt-plot {
   position: relative;
   max-width: 40rem;

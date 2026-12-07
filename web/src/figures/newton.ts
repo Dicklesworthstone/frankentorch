@@ -265,7 +265,7 @@ export default function newton(root: HTMLElement) {
 
   function report(run: NewtonRun) {
     const r = newtonReadouts(run);
-    for (const name of ["n-steps", "n-f", "g-steps", "g-f"] as const) setText(out(name), r[name]);
+    for (const name of ["n-steps", "n-word", "n-f", "g-steps", "g-word", "g-f"] as const) setText(out(name), r[name]);
     setHTML(out("hessian"), r.hessian);
     setText(out("formula"), SURFACES[surface].formula);
     root.toggleAttribute("data-stopped", Boolean(run.stopped));

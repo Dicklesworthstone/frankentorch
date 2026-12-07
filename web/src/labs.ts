@@ -142,7 +142,8 @@ export type Surface = "rosenbrock" | "bowl";
 
 export const SURFACES: Record<Surface, { label: string; formula: string; window: [number, number, number, number]; start: [number, number]; min: [number, number]; lr: number }> = {
   rosenbrock: { label: "Banana valley", formula: "(1 − a)² + 100 (b − a²)²", window: [-2, 2, -1, 3], start: [-1.2, 1], min: [1, 1], lr: 0.001 },
-  bowl: { label: "Narrow bowl", formula: "(a² + 25 b²) / 2", window: [-3, 3, -1.25, 1.25], start: [-2.5, 1], min: [0, 0], lr: 0.07 },
+  // Square, as the banana valley's and the race's bowl, so switching surfaces keeps the plot's size.
+  bowl: { label: "Narrow bowl", formula: "(a² + 25 b²) / 2", window: [-3, 3, -3, 3], start: [-2.5, 1], min: [0, 0], lr: 0.07 },
 };
 export const GD_STEPS = 2000;
 
@@ -562,10 +563,13 @@ export function newtonReadouts(run: NewtonRun) {
   const num = (v: number | string) => (typeof v === "number" ? v : Number(v));
   const last = run.newton.at(-1)!;
   const gl = run.gd.at(-1)!;
+  const word = (k: number) => (k === 1 ? "step" : "steps");
   return {
     "n-steps": String(run.newton.length - 1),
+    "n-word": word(run.newton.length - 1),
     "n-f": num(last.f) === 0 ? "0" : num(last.f).toExponential(1),
     "g-steps": fmt(run.gd_steps),
+    "g-word": word(run.gd_steps),
     // A start on the minimum itself gives f = 0 on both sides, written alike.
     "g-f": num(gl[2]) === 0 ? "0" : num(gl[2]) < 1e-10 ? num(gl[2]).toExponential(1) : num(gl[2]).toPrecision(2),
     /** The Hessian at Newton's first step, as the cells of a 2 × 2 grid: whole numbers from 100 up, with a real minus sign. */

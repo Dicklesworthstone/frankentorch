@@ -302,10 +302,10 @@ function newtonFigure(o: LabInput) {
     className: "fig-newton",
     body: `<div class="nt-top">${tabs}${formulaLine(SURFACES.rosenbrock.formula, Object.values(SURFACES).map((s) => s.formula))}</div>
 <div class="nt">
-<div class="nt-room"><div class="nt-plot"><canvas width="640" height="640" tabindex="0" aria-label="Contours of the surface, with Newton's path in teal and gradient descent's in orange. Tap or click to start both from that point; with the keyboard, the arrow keys move the start and Enter runs from it."></canvas><noscript><p>The plot needs JavaScript.</p></noscript></div></div>
+<div class="nt-plot"><canvas width="640" height="640" tabindex="0" aria-label="Contours of the surface, with Newton's path in teal and gradient descent's in orange. Tap or click to start both from that point; with the keyboard, the arrow keys move the start and Enter runs from it."></canvas><noscript><p>The plot needs JavaScript.</p></noscript></div>
 <div class="nt-side">
-<div class="nt-card newton"><p class="micro"><span class="key nt-key-n"></span>Newton, exact Hessian</p><b><span data-out="n-steps">${r["n-steps"]}</span> steps</b><span>to f = <span data-out="n-f">${r["n-f"]}</span></span></div>
-<div class="nt-card gd"><p class="micro"><span class="key nt-key-g"></span>Gradient descent</p><b><span data-out="g-steps">${r["g-steps"]}</span> steps</b><span>to f = <span data-out="g-f">${r["g-f"]}</span></span></div>
+<div class="nt-card newton"><p class="micro"><span class="key nt-key-n"></span>Newton, exact Hessian</p><b><span data-out="n-steps">${r["n-steps"]}</span> <span data-out="n-word">${r["n-word"]}</span></b><span>to f = <span data-out="n-f">${r["n-f"]}</span></span></div>
+<div class="nt-card gd"><p class="micro"><span class="key nt-key-g"></span>Gradient descent</p><b><span data-out="g-steps">${r["g-steps"]}</span> <span data-out="g-word">${r["g-word"]}</span></b><span>to f = <span data-out="g-f">${r["g-f"]}</span></span></div>
 <div class="nt-hess"><p class="micro">Hessian at Newton's first step</p><div class="mat" data-out="hessian">${r.hessian}</div><p class="nt-note">From <code>tensor_functional_hessian</code>: a backward pass through a backward pass.</p></div>
 </div>
 </div>`,
