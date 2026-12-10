@@ -8163,12 +8163,13 @@ impl Module for RMSNorm {
         }
 
         if matches!(session.tensor_dtype(input)?, DType::F16 | DType::BF16) {
-            return session.functional_rms_norm(
+            let output = session.functional_rms_norm(
                 input,
                 self.normalized_shape.clone(),
                 Some(self.weight),
                 self.eps,
-            );
+            )?;
+            return guard_norm_output(session, output, input, Some(self.weight), None);
         }
         norm_computation_dtype(session, input, &self.normalized_shape, [self.weight])?;
 
@@ -8214,7 +8215,11 @@ impl Module for RMSNorm {
         let weight_kd = session.tensor_unsqueeze(weight_flat, 0)?;
         let weight_b = session.tensor_expand(weight_kd, vec![batch_dims, norm_dims])?;
         let y_flat = session.tensor_mul(normed, weight_b)?;
-        session.tensor_reshape(y_flat, input_shape)
+        let output = session.tensor_reshape(y_flat, input_shape)?;
+        // Reshaping strided activations and promoting half activations can
+        // materialize copies. Backward must still validate the original values
+        // used to produce the normalized activations and affine gradients.
+        guard_norm_output(session, output, input, Some(self.weight), None)
     }
 
     fn parameters(&self) -> Vec<TensorNodeId> {

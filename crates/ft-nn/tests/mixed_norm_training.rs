@@ -1,8 +1,9 @@
 //! Mixed-precision normalization with trainable affine parameters.
 use ft_api::FrankenTorchSession;
-use ft_autograd::{AutogradError, TensorNodeId};
-use ft_core::{DType, DenseTensor, Device, ExecutionMode};
+use ft_autograd::{AutogradError, BackwardOptions, TensorNodeId};
+use ft_core::{DType, DenseTensor, Device, ExecutionMode, TensorMeta};
 use ft_nn::{GroupNorm, InstanceNorm1d, LayerNorm, Module, RMSNorm};
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
 fn activation(s: &mut FrankenTorchSession, dtype: DType) -> TensorNodeId {
     // Deviations exceed the F16 squaring range. All inputs themselves are
@@ -253,5 +254,214 @@ fn unbatched_nonaffine_instance_norm_preserves_half_activations() {
             s.tensor_values_lossy_f64(out).unwrap(),
             [1.0, -1.0, -1.0, 1.0]
         );
+    }
+}
+
+const RMS_INPUT: [f64; 8] = [0.5, -1.25, 2.0, 0.75, -0.25, 1.5, -2.5, 1.0];
+const RMS_SEED: [f64; 8] = [0.25, -1.0, 0.5, 0.75, 2.0, -0.5, 1.25, -0.75];
+
+fn rms_strided_input(
+    s: &mut FrankenTorchSession,
+    dtype: DType,
+    requires_grad: bool,
+) -> TensorNodeId {
+    let mut physical = vec![256.0; 17];
+    for (index, value) in RMS_INPUT.into_iter().enumerate() {
+        physical[1 + 2 * index] = value;
+    }
+    let storage = DenseTensor::from_contiguous_values(physical, vec![17], Device::Cpu)
+        .unwrap()
+        .to_dtype(dtype)
+        .unwrap();
+    let meta = TensorMeta::from_shape_and_strides(
+        vec![2, 2, 2],
+        vec![8, 4, 2],
+        1,
+        dtype,
+        Device::Cpu,
+    )
+    .unwrap();
+    let input = DenseTensor::from_typed_storage(meta, storage.typed_storage().clone()).unwrap();
+    assert!(!input.meta().is_contiguous());
+    s.tensor_variable_from_storage(input, requires_grad)
+}
+
+fn rms_weighted_loss(
+    s: &mut FrankenTorchSession,
+    output: TensorNodeId,
+    dtype: DType,
+) -> TensorNodeId {
+    let output = s.tensor_to_dtype(output, dtype).unwrap();
+    let seed = DenseTensor::from_contiguous_values(RMS_SEED.to_vec(), vec![2, 2, 2], Device::Cpu)
+        .unwrap()
+        .to_dtype(dtype)
+        .unwrap();
+    let seed = s.tensor_variable_from_storage(seed, false);
+    let weighted = s.tensor_mul(output, seed).unwrap();
+    s.tensor_sum(weighted).unwrap()
+}
+
+fn replace_norm_operand(s: &mut FrankenTorchSession, node: TensorNodeId) {
+    let snapshot = s.tensor_snapshot(node).unwrap();
+    let replacement = DenseTensor::from_contiguous_values(
+        vec![2.0; s.tensor_values_len(node).unwrap()],
+        snapshot.meta().shape().to_vec(),
+        snapshot.meta().device(),
+    )
+    .unwrap()
+    .to_dtype(snapshot.meta().dtype())
+    .unwrap();
+    s.tensor_load_state(&[(node, replacement)]).unwrap();
+}
+
+#[test]
+fn rms_norm_guards_original_strided_and_promoted_operands_before_backward_side_effects() {
+    for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+        for dtype in [DType::F16, DType::BF16, DType::F32, DType::F64] {
+            let parameter_dtype = if dtype == DType::F64 { dtype } else { DType::F32 };
+            for input_grad in [false, true] {
+                for change_weight in [false, true] {
+                    // The weight's value is needed only for the input adjoint.
+                    if change_weight && !input_grad {
+                        continue;
+                    }
+                    let mut s = FrankenTorchSession::new(mode);
+                    let input = rms_strided_input(&mut s, dtype, input_grad);
+                    let model =
+                        RMSNorm::new_with_dtype(&mut s, vec![2, 2], 0.125, parameter_dtype)
+                            .unwrap();
+                    let output = model.forward(&mut s, input).unwrap();
+                    let loss = rms_weighted_loss(&mut s, output, parameter_dtype);
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let observed = Arc::clone(&calls);
+                    s.tensor_register_hook(loss, move |_| {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        Ok(None)
+                    })
+                    .unwrap();
+                    let changed = if change_weight { model.weight() } else { input };
+                    replace_norm_operand(&mut s, changed);
+                    let nodes = s.autograd_graph_node_count();
+                    for create_graph in [false, true] {
+                        let error = s
+                            .tensor_backward_with_options(
+                                loss,
+                                BackwardOptions::for_mode(mode).with_create_graph(create_graph),
+                            )
+                            .unwrap_err();
+                        assert!(
+                            matches!(error,
+                                AutogradError::BorrowedInputVersionMismatch { node, .. }
+                                    if node == changed),
+                            "dtype={dtype:?}, input_grad={input_grad}, weight={change_weight}: {error:?}",
+                        );
+                        assert_eq!(s.autograd_graph_node_count(), nodes);
+                        assert_eq!(calls.load(Ordering::SeqCst), 0);
+                        for node in [input, model.weight()] {
+                            assert!(s.tensor_accumulated_gradient(node).unwrap().is_none());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rms_norm_weight_only_training_does_not_guard_unused_weight_values() {
+    let eps = 0.125;
+    let mut expected = [0.0; 4];
+    for (row, seed) in RMS_INPUT.chunks_exact(4).zip(RMS_SEED.chunks_exact(4)) {
+        let inv = (row.iter().map(|x| x * x).sum::<f64>() / 4.0 + eps)
+            .sqrt()
+            .recip();
+        for index in 0..4 {
+            expected[index] += row[index] * inv * seed[index];
+        }
+    }
+    for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+        for dtype in [DType::F16, DType::BF16, DType::F32, DType::F64] {
+            let parameter_dtype = if dtype == DType::F64 { dtype } else { DType::F32 };
+            let mut s = FrankenTorchSession::new(mode);
+            let input = rms_strided_input(&mut s, dtype, false);
+            let model =
+                RMSNorm::new_with_dtype(&mut s, vec![2, 2], eps, parameter_dtype).unwrap();
+            let output = model.forward(&mut s, input).unwrap();
+            let loss = rms_weighted_loss(&mut s, output, parameter_dtype);
+            replace_norm_operand(&mut s, model.weight());
+            let report = s.tensor_backward(loss).unwrap();
+            assert!(report.gradient(input).is_none());
+            close(report.gradient(model.weight()).unwrap(), &expected, 2e-6);
+
+            let untracked = s.with_no_grad(|s| model.forward(s, input)).unwrap();
+            assert!(!s.tensor_requires_grad(untracked).unwrap());
+            assert_eq!(s.tensor_dtype(untracked).unwrap(), dtype);
+        }
+    }
+}
+
+#[test]
+fn rms_norm_saved_input_guard_preserves_curvature_and_survives_create_graph() {
+    let eps = 0.125;
+    let weights = [0.75, -1.0, 0.5, 1.25];
+    let direction = [0.5, -0.25, 1.0, -0.75, 1.25, 0.5, -0.5, 0.25];
+    let mut expected_gradient = Vec::new();
+    let mut expected_hessian_vector = Vec::new();
+    // Independent derivative of sum_j a_j*x_j / sqrt(mean(x^2)+eps).
+    // The nonuniform seed and direction exercise all cross-coordinate terms.
+    for row in 0..2 {
+        let x = &RMS_INPUT[row * 4..row * 4 + 4];
+        let seed = &RMS_SEED[row * 4..row * 4 + 4];
+        let v = &direction[row * 4..row * 4 + 4];
+        let inv = (x.iter().map(|x| x * x).sum::<f64>() / 4.0 + eps)
+            .sqrt()
+            .recip();
+        let a: Vec<f64> = seed.iter().zip(weights).map(|(g, w)| g * w).collect();
+        let ax = a.iter().zip(x).map(|(a, x)| a * x).sum::<f64>();
+        let xv = x.iter().zip(v).map(|(x, v)| x * v).sum::<f64>();
+        let av = a.iter().zip(v).map(|(a, v)| a * v).sum::<f64>();
+        for index in 0..4 {
+            expected_gradient.push(a[index] * inv - x[index] * ax * inv.powi(3) / 4.0);
+            expected_hessian_vector.push(
+                -(a[index] * xv + v[index] * ax + x[index] * av) * inv.powi(3) / 4.0
+                    + 3.0 * x[index] * ax * xv * inv.powi(5) / 16.0,
+            );
+        }
+    }
+    for mode in [ExecutionMode::Strict, ExecutionMode::Hardened] {
+        for dtype in [DType::F32, DType::F64] {
+            let mut s = FrankenTorchSession::new(mode);
+            let input = rms_strided_input(&mut s, dtype, true);
+            let model = RMSNorm::new_with_dtype(&mut s, vec![2, 2], eps, dtype).unwrap();
+            s.tensor_update_param_values(model.weight(), weights.to_vec()).unwrap();
+            let output = model.forward(&mut s, input).unwrap();
+            let loss = rms_weighted_loss(&mut s, output, dtype);
+            let first = s
+                .tensor_autograd_grad_report(&[loss], &[input], None, true, true)
+                .unwrap();
+            close(first.gradient(input).unwrap(), &expected_gradient, 2e-6);
+            let gradient = first.gradient_node(input).unwrap();
+            let second = s
+                .tensor_autograd_grad_report(
+                    &[gradient],
+                    &[input],
+                    Some(&[direction.to_vec()]),
+                    true,
+                    false,
+                )
+                .unwrap();
+            close(second.gradient(input).unwrap(), &expected_hessian_vector, 3e-6);
+            replace_norm_operand(&mut s, input);
+            assert!(matches!(
+                s.tensor_autograd_grad_report(
+                    &[gradient],
+                    &[input],
+                    Some(&[direction.to_vec()]),
+                    true,
+                    false,
+                ),
+                Err(AutogradError::BorrowedInputVersionMismatch { node, .. }) if node == input
+            ));
+        }
     }
 }
