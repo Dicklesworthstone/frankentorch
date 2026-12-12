@@ -5,6 +5,9 @@
 //! a driver context until a future compute backend can own its full lifecycle.
 #![allow(unsafe_code)]
 
+pub mod compute;
+pub use compute::{ComputeContext, DeviceBuffer, PinnedBuffer};
+
 use std::ffi::{CStr, c_char, c_int};
 use std::fmt;
 

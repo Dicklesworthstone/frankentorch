@@ -8,6 +8,7 @@ repository = "https://github.com/Dicklesworthstone/frankentorch"
 
 [dependencies]
 libloading = "0.8"
+bytemuck = { workspace = true }
 
 [lints]
 workspace = true
