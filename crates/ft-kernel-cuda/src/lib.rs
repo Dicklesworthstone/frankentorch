@@ -6,7 +6,7 @@
 #![allow(unsafe_code)]
 
 pub mod compute;
-pub use compute::{ComputeContext, DeviceBuffer, PinnedBuffer};
+pub use compute::{ComputeContext, DeviceBuffer, Function, Grid, KernelArg, MathMode, Module, PinnedBuffer};
 
 use std::ffi::{CStr, c_char, c_int};
 use std::fmt;

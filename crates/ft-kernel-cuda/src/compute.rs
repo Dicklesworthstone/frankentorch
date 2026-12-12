@@ -22,6 +22,7 @@ type ModuleUnload = unsafe extern "C" fn(*mut c_void) -> c_int;
 type ModuleFunction = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const std::ffi::c_char) -> c_int;
 type LaunchKernel = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void, *mut *mut c_void) -> c_int;
 type CtxSync = unsafe extern "C" fn() -> c_int;
+type FuncAttribute = unsafe extern "C" fn(*mut c_int, c_int, *mut c_void) -> c_int;
 
 struct Api {
     _library: libloading::Library,
@@ -40,6 +41,7 @@ struct Api {
     module_function: ModuleFunction,
     launch_kernel: LaunchKernel,
     ctx_sync: CtxSync,
+    func_attribute: FuncAttribute,
 }
 
 fn check(code: c_int, operation: &'static str) -> Result<(), Error> {
@@ -85,6 +87,7 @@ impl Api {
                 module_function: sym!(ModuleFunction, b"cuModuleGetFunction\0"),
                 launch_kernel: sym!(LaunchKernel, b"cuLaunchKernel\0"),
                 ctx_sync: sym!(CtxSync, b"cuCtxSynchronize\0"),
+                func_attribute: sym!(FuncAttribute, b"cuFuncGetAttribute\0"),
                 _library: library,
             })
         }
@@ -167,6 +170,9 @@ impl ComputeContext {
             // SAFETY: Valid current context; driver initializes ptr on success.
             check(unsafe { (self.0.api.mem_alloc)(&mut ptr, bytes) }, "cuMemAlloc_v2")?;
         }
+        if bytes != 0 && ptr == 0 {
+            return Err(Error::Context("cuMemAlloc_v2 returned null pointer".into()));
+        }
         Ok(DeviceBuffer { owner: self.0.clone(), ptr, len, _type: PhantomData })
     }
 
@@ -178,6 +184,9 @@ impl ComputeContext {
             let _current = self.0.current()?;
             // SAFETY: Driver initializes ptr to an aligned page-locked allocation.
             check(unsafe { (self.0.api.mem_alloc_host)(&mut ptr, bytes) }, "cuMemAllocHost_v2")?;
+        }
+        if bytes != 0 && ptr.is_null() {
+            return Err(Error::Context("cuMemAllocHost_v2 returned null pointer".into()));
         }
         let ptr = NonNull::new(ptr.cast::<T>()).unwrap_or_else(NonNull::dangling);
         // CUDA memory is uninitialized: initialize every element before
@@ -366,6 +375,15 @@ pub struct Function {
     module: Arc<ModuleInner>,
     raw: *mut c_void,
 }
+impl Function {
+    pub fn max_threads_per_block(&self) -> Result<u32, Error> {
+        let _guard = self.module.owner.current()?;
+        let mut threads = 0;
+        // SAFETY: Function is retained by module Arc and the output is valid.
+        check(unsafe { (self.module.owner.api.func_attribute)(&mut threads, 0, self.raw) }, "cuFuncGetAttribute")?;
+        u32::try_from(threads).map_err(|_| Error::Kernel("negative thread capacity".into()))
+    }
+}
 impl Module {
     pub fn function(&self, name: &str) -> Result<Function, Error> {
         let name = std::ffi::CString::new(name)
@@ -385,14 +403,14 @@ impl ComputeContext {
             .map_err(|_| Error::Kernel("PTX source contains NUL".into()))?;
         let _guard = self.0.current()?;
         let mut log = vec![0u8; 8192];
-        let mut length = log.len();
+        let mut length = u32::try_from(log.len()).map_err(|_| Error::SizeOverflow("JIT log"))?;
         let mut optimization = match mode { MathMode::Safe => 0u32, MathMode::Fast => 4 };
         // CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
         // CU_JIT_OPTIMIZATION_LEVEL.
         let mut options = [5i32, 6, 7];
         let mut values = [
             log.as_mut_ptr().cast::<c_void>(),
-            (&mut length as *mut usize).cast::<c_void>(),
+            (&mut length as *mut u32).cast::<c_void>(),
             (&mut optimization as *mut u32).cast::<c_void>(),
         ];
         let mut raw = std::ptr::null_mut();
@@ -418,6 +436,10 @@ impl ComputeContext {
             return Err(Error::Context("kernel belongs to another context".into()));
         }
         Grid::new(grid.blocks, grid.threads)?;
+        let count = u64::from(grid.threads.0) * u64::from(grid.threads.1) * u64::from(grid.threads.2);
+        if count > u64::from(function.max_threads_per_block()?) {
+            return Err(Error::Launch("block exceeds kernel thread capacity".into()));
+        }
         let _guard = self.0.current()?;
         let mut values: Vec<u64> = args.iter().copied().map(KernelArg::bits).collect();
         let mut pointers: Vec<*mut c_void> = values.iter_mut()
@@ -464,6 +486,7 @@ done:
         let context = gateway.create_context().unwrap();
         let module = context.load_ptx(PTX, MathMode::Safe).unwrap();
         let function = module.function("increment").unwrap();
+        assert!(function.max_threads_per_block().unwrap() >= 4);
         let buffer = DeviceBuffer::from_slice(&context, &[1u32, 2, 3, 4]).unwrap();
         let grid = Grid::new((1, 1, 1), (4, 1, 1)).unwrap();
         // SAFETY: Exactly four live u32 elements, each written by one thread.
