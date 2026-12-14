@@ -937,6 +937,7 @@ dependencies = [
 name = "ft-kernel-cuda"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "libloading",
 ]
 

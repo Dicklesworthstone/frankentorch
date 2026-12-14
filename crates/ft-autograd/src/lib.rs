@@ -18603,15 +18603,16 @@ impl TensorTape {
                 }
                 TensorNodeOp::Silu { input } => {
                     // d(silu)/dx = s(x) * (1 + x*(1 - s(x))), s = sigmoid.
-                    // sigmoid is composed from cg primitives so the
-                    // derivative is itself differentiable.
+                    // Use a sigmoid node, as in PyTorch's infinitely
+                    // differentiable backward. Expanding it as 1/(1+exp(-x))
+                    // loses finite tail curvature when the quotient's
+                    // derivative underflows, and creates 0*Inf after exp
+                    // overflows. The sigmoid node retains its stable adjoint.
                     let shape = self.nodes[input.0].tensor.meta().shape().to_vec();
                     let numel = Self::checked_shape_numel(&shape, "silu backward shape overflow")?;
                     let ones = self.leaf(vec![1.0; numel], shape, false)?;
-                    let neg_x = self.cg_neg(input)?;
-                    let exp_neg = self.cg_exp(neg_x)?;
-                    let one_plus = self.cg_add(ones, exp_neg)?;
-                    let sig = self.cg_div(ones, one_plus)?;
+                    let x = self.cg_to_f64(input)?;
+                    let sig = self.sigmoid(x, ExecutionMode::Strict)?.0;
                     let one_minus_sig = self.cg_sub(ones, sig)?;
                     let x_term = self.cg_mul(input, one_minus_sig)?;
                     let inner = self.cg_add(ones, x_term)?;
@@ -19298,20 +19299,19 @@ impl TensorTape {
                 TensorNodeOp::Mish { input } => {
                     // mish(x) = x * tanh(softplus(x));
                     // d/dx = tanh(sp) + x * sigmoid(x) * (1 - tanh(sp)^2),  sp = softplus(x).
-                    // Let u = 1 + exp(x) = exp(sp). Then tanh(sp) = (u^2-1)/(u^2+1) and
-                    // sigmoid(x) = exp(x)/u, both composable from cg primitives. Building the
-                    // derivative this way keeps the gradient node dependent on the input, so
-                    // double-backward is correct instead of silently zero (was a detached leaf).
+                    // Match PyTorch's infinitely_differentiable_mish_backward:
+                    // exp().log1p().tanh() preserves negative tails and avoids
+                    // the premature overflow of a squared-exponential identity.
+                    // Retain log1p(exp(x)), including its higher-order overflow
+                    // semantics, rather than substituting thresholded softplus.
                     let shape = self.nodes[input.0].tensor.meta().shape().to_vec();
                     let numel = Self::checked_shape_numel(&shape, "mish backward shape overflow")?;
                     let one = self.leaf(vec![1.0; numel], shape, false)?;
-                    let ex = self.cg_exp(input)?; // exp(x)
-                    let u = self.cg_add(one, ex)?; // 1 + exp(x)
-                    let u_sq = self.cg_mul(u, u)?;
-                    let num = self.cg_sub(u_sq, one)?; // u^2 - 1
-                    let den = self.cg_add(u_sq, one)?; // u^2 + 1
-                    let tanh_sp = self.cg_div(num, den)?; // tanh(softplus(x))
-                    let sigmoid = self.cg_div(ex, u)?; // exp(x)/(1+exp(x))
+                    let ex = self.cg_exp(input)?;
+                    let softplus = self.log1p(ex, ExecutionMode::Strict)?.0;
+                    let tanh_sp = self.tanh(softplus, ExecutionMode::Strict)?.0;
+                    let x = self.cg_to_f64(input)?;
+                    let sigmoid = self.sigmoid(x, ExecutionMode::Strict)?.0;
                     let tanh_sq = self.cg_mul(tanh_sp, tanh_sp)?;
                     let one_minus_t2 = self.cg_sub(one, tanh_sq)?;
                     let x_sig = self.cg_mul(input, sigmoid)?;

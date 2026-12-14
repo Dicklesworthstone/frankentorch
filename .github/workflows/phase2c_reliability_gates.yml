@@ -187,6 +187,7 @@ jobs:
 
       - name: Typed embeddings, activations, and higher-order attention
         run: |
+          cargo test --locked -j 1 -p frankentorch-autograd --test activation_curvature
           cargo test --locked -j 1 -p ft-nn --test embedding_token_inputs --test session_embedding_training --test typed_activation_training
           cargo test --locked -j 1 -p frankentorch-api --test attention_higher_order_training
 
