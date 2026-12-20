@@ -1,17 +1,32 @@
 // Architecture-specific kernels retain their runtime CPU-feature checks.
 // Only the opt-in portable SIMD backend requires a nightly toolchain.
 #![deny(unsafe_code)]
+#![cfg_attr(not(feature = "global-pool"), forbid(unsafe_code))]
 #![cfg_attr(feature = "nightly-simd", feature(portable_simd))]
 
+pub mod caller_profile;
+pub mod deterministic_reduction;
+#[cfg(feature = "global-pool")]
+pub mod pool;
+
+#[cfg(feature = "global-pool")]
+pub use legacy_global_pool::*;
+
+#[cfg(feature = "global-pool")]
+#[allow(unused_imports)]
+use legacy_global_pool::{SDPA_BR_LARGE, SDPA_BR_SMALL, gemm, lu_trsm_row_accum, sdpa_br_pick};
+
+#[cfg(feature = "global-pool")]
+#[rustfmt::skip]
+#[path = "."]
+mod legacy_global_pool {
 use std::fmt;
 #[cfg(feature = "nightly-simd")]
 use std::simd::Simd;
 
-pub mod deterministic_reduction;
 #[cfg(target_arch = "x86_64")]
 mod dynamic_int8_x86;
 mod masked_conv2d;
-pub mod pool;
 
 /// Probe shim for the shared f32 transpose-GEMM. `frankentorch-06csx`.
 ///
@@ -89,7 +104,7 @@ pub struct DgemmBtSubCensusEntry {
 }
 
 #[allow(unsafe_code, clippy::items_after_test_module)]
-mod gemm {
+pub(super) mod gemm {
     use super::DgemmBtSubCensusEntry;
     use rayon::prelude::*;
 
@@ -6642,11 +6657,11 @@ static SDPA_BR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// Sentinel stored in [`SDPA_BR`] meaning "choose adaptively".
 const SDPA_BR_AUTO: usize = 0;
 /// Historical tile. Also the floor: never coarsen below it.
-const SDPA_BR_SMALL: usize = 64;
+pub(super) const SDPA_BR_SMALL: usize = 64;
 /// Coarser tile. Amortizes the per-block `kh`/`vh` repack (`matrixmultiply` has no prepack
 /// API) over 2x the query rows. MEASURED +2.29% (null-corrected, 34/41 paired wins, sign-p
 /// < 0.001, cv 4.1%, worker hz2) on the large-v3-turbo shape.
-const SDPA_BR_LARGE: usize = 128;
+pub(super) const SDPA_BR_LARGE: usize = 128;
 /// Blocks per thread we insist on keeping before coarsening the tile.
 const SDPA_BR_TASKS_PER_THREAD: usize = 4;
 
@@ -6661,7 +6676,7 @@ const SDPA_BR_TASKS_PER_THREAD: usize = 4;
 /// * otherwise coarsen only if `num_bh * ceil(seq_q / BR_LARGE) >= TASKS_PER_THREAD * threads`.
 ///
 /// **Bit-exact either way**: `BR` can only change scheduling.
-fn sdpa_br_pick(seq_q: usize, num_bh: usize, threads: usize) -> usize {
+pub(super) fn sdpa_br_pick(seq_q: usize, num_bh: usize, threads: usize) -> usize {
     let threads = threads.max(1);
     if num_bh >= threads {
         return SDPA_BR_LARGE;
@@ -27626,7 +27641,7 @@ pub fn set_lu_trsm_row_accum(on: bool) -> bool {
     LU_TRSM_ROW_ACCUM.swap(on, std::sync::atomic::Ordering::Relaxed)
 }
 
-fn lu_trsm_row_accum() -> bool {
+pub(super) fn lu_trsm_row_accum() -> bool {
     LU_TRSM_ROW_ACCUM.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -85308,4 +85323,5 @@ mod tests {
         }
     }
     }
+}
 }

@@ -14,15 +14,20 @@ include = ["src/**", "benches/**", "Cargo.toml", "LICENSE", "README.md"]
 name = "ft_kernel_cpu"
 
 [features]
-default = []
+default = ["global-pool"]
+# Isolated caller-owned-parallelism profile (zero rayon/matrixmultiply global pools).
+# Enable by depending with `default-features = false` (optionally `features = ["caller-profile"]`).
+caller-profile = []
+# Legacy global-pool kernels backed by rayon and matrixmultiply.
+global-pool = ["dep:rayon", "dep:matrixmultiply"]
 # Opt in to std::simd on nightly; stable builds retain wide and CPU intrinsics.
 nightly-simd = []
 
 [dependencies]
 ft-core = { workspace = true }
 libm = { workspace = true }
-matrixmultiply = "0.3.11"
-rayon = "1.12"
+matrixmultiply = { version = "0.3.11", optional = true }
+rayon = { version = "1.12", optional = true }
 wide = "1.5"
 
 [dev-dependencies]
@@ -31,45 +36,477 @@ proptest = "1.11.0"
 rusty-fork = "0.3.1"
 criterion = { workspace = true }
 
+[[test]]
+name = "caller_profile_acceptance"
+
+[[test]]
+name = "cholesky_triangle"
+required-features = ["global-pool"]
+
+[[test]]
+name = "dynamic_int8_exact"
+required-features = ["global-pool"]
+
+[[test]]
+name = "population_affine"
+required-features = ["global-pool"]
+
+[[test]]
+name = "sdpa_poly_exp_setter"
+required-features = ["global-pool"]
+
 [[bench]]
 name = "sdpa_br"
 harness = false
+required-features = ["global-pool"]
 
 [[bench]]
 name = "sgemm_tile_shape"
 harness = false
+required-features = ["global-pool"]
 
 [[bench]]
 name = "gemm_bench"
 harness = false
+required-features = ["global-pool"]
 
 [[bench]]
 name = "winograd_bench"
 harness = false
+required-features = ["global-pool"]
 
 [[bench]]
 name = "elementwise_bench"
 harness = false
+required-features = ["global-pool"]
 
 [[bench]]
 name = "softmax_bench"
 harness = false
+required-features = ["global-pool"]
 
 [[bench]]
 name = "linalg_bench"
 harness = false
+required-features = ["global-pool"]
 
 [[bench]]
 name = "sort_bench"
 harness = false
+required-features = ["global-pool"]
 
 [[bench]]
 name = "topk_bench"
 harness = false
+required-features = ["global-pool"]
 
 [[bench]]
 name = "scan_ab"
 harness = false
+required-features = ["global-pool"]
+
+[[example]]
+name = "caller_profile_verify"
+
+[[example]]
+name = "argext_cb"
+required-features = ["global-pool"]
+
+[[example]]
+name = "argmax_time"
+required-features = ["global-pool"]
+
+[[example]]
+name = "atan2_f32_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "avx2_pool_icount"
+required-features = ["global-pool"]
+
+[[example]]
+name = "banded_stage1_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "banded_tridiag_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "batched_eigh_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "broadcast_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "cat_parallel_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "cdist_p1_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "cholesky_golden"
+required-features = ["global-pool"]
+
+[[example]]
+name = "cholesky_nb_sweep"
+required-features = ["global-pool"]
+
+[[example]]
+name = "cholesky_panel_arms"
+required-features = ["global-pool"]
+
+[[example]]
+name = "cholesky_phase_split"
+required-features = ["global-pool"]
+
+[[example]]
+name = "col_dw_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "col_golden"
+required-features = ["global-pool"]
+
+[[example]]
+name = "complex_cb_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "conv2d_dweight_stream_gate_sweep"
+required-features = ["global-pool"]
+
+[[example]]
+name = "conv2d_f32_masked_dinput_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "conv2d_f32_vs_f64_backward_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "conv2d_forward_width_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "conv2d_generic_phase_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "conv2d_ones_route_census"
+required-features = ["global-pool"]
+
+[[example]]
+name = "conv2d_outch_efficiency_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "conv2d_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "conv3d_generic_phase_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "conv3d_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "convbwd_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "ct_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "ctp_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "ctpbwd_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "cummax_dim_headtohead"
+required-features = ["global-pool"]
+
+[[example]]
+name = "cumprod_anchored_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "cumprod_backward_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "cumsum_backward_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "depthwise_conv3d_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "depthwise_conv_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "depthwise_conv_backward_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "depthwise_conv_backward_f32_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "dgemm_bt_sub_tile_cholesky_sweep"
+required-features = ["global-pool"]
+
+[[example]]
+name = "dgemm_sub_tile_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "eig_random_gap"
+required-features = ["global-pool"]
+
+[[example]]
+name = "eig_timing_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "eigh_golden"
+required-features = ["global-pool"]
+
+[[example]]
+name = "eigh_replay_block_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "eigh_stage_profile_run"
+required-features = ["global-pool"]
+
+[[example]]
+name = "eigvals_golden"
+required-features = ["global-pool"]
+
+[[example]]
+name = "eigvalsh_blocked_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "expand_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "gemm_bt_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "gemm_col_floor_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "gemm_golden"
+required-features = ["global-pool"]
+
+[[example]]
+name = "gemm_microkernel_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "gemm_shape_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "gemm_tile_floor_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "gemm_time"
+required-features = ["global-pool"]
+
+[[example]]
+name = "geqrf_nb_interleaved"
+required-features = ["global-pool"]
+
+[[example]]
+name = "geqrf_nb_ladder"
+required-features = ["global-pool"]
+
+[[example]]
+name = "geqrf_nb_sweep"
+required-features = ["global-pool"]
+
+[[example]]
+name = "getri_column_census"
+required-features = ["global-pool"]
+
+[[example]]
+name = "householder_skinny_route_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "idx_time"
+required-features = ["global-pool"]
+
+[[example]]
+name = "inv_golden"
+required-features = ["global-pool"]
+
+[[example]]
+name = "inv_nb_sweep"
+required-features = ["global-pool"]
+
+[[example]]
+name = "inv_phase_split"
+required-features = ["global-pool"]
+
+[[example]]
+name = "isacheck"
+required-features = ["global-pool"]
+
+[[example]]
+name = "linalg_gap_sweep"
+required-features = ["global-pool"]
+
+[[example]]
+name = "lu_f32_vs_f64_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "lu_nb_sweep"
+required-features = ["global-pool"]
+
+[[example]]
+name = "maddubs_peak"
+required-features = ["global-pool"]
+
+[[example]]
+name = "mha_permute_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "norm_dim_p_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "ormqr_fused_update_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "ormqr_phase_decomposition"
+required-features = ["global-pool"]
+
+[[example]]
+name = "outer_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "qr_nb_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "qr_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "qr_stage_profile_run"
+required-features = ["global-pool"]
+
+[[example]]
+name = "qr_stage_split"
+required-features = ["global-pool"]
+
+[[example]]
+name = "reduce_bcast_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "redux2_time"
+required-features = ["global-pool"]
+
+[[example]]
+name = "redux_time"
+required-features = ["global-pool"]
+
+[[example]]
+name = "scatter_add_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "sgemm_2d_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "sgemm_golden"
+required-features = ["global-pool"]
+
+[[example]]
+name = "sgemm_tile_shape_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "slogdet_frame_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "softmax_f32_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "strided_binary_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "svd_bidiag_phase_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "svd_golden"
+required-features = ["global-pool"]
+
+[[example]]
+name = "svd_replay_block_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "svd_scale_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "transpose_blocked_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "tred2_par_min_eigh_sweep"
+required-features = ["global-pool"]
+
+[[example]]
+name = "tred2_split_probe"
+required-features = ["global-pool"]
+
+[[example]]
+name = "two_stage_eig_quant"
+required-features = ["global-pool"]
+
+[[example]]
+name = "unary_cb_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "unary_cb_f32_ab"
+required-features = ["global-pool"]
+
+[[example]]
+name = "unary_thresh_probe"
+required-features = ["global-pool"]
 
 [lints]
 workspace = true
