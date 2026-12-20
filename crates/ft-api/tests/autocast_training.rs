@@ -908,6 +908,12 @@ fn state_restore_storage_bits(tensor: &ft_core::DenseTensor) -> Vec<u64> {
             .map(|value| u64::from(value.to_ne_bytes()[0]))
             .collect(),
         TensorStorage::QUInt8(values) => values.iter().map(|&value| u64::from(value)).collect(),
+        TensorStorage::I32(values) => values
+            .iter()
+            .map(|&value| u64::from(value.cast_unsigned()))
+            .collect(),
+        TensorStorage::I64(values) => values.iter().map(|&value| value.cast_unsigned()).collect(),
+        TensorStorage::Bool(values) => values.iter().map(|&value| u64::from(value)).collect(),
     }
 }
 
@@ -962,8 +968,11 @@ fn state_restore_preserves_all_storage_variants_and_exact_bits() {
         ])),
         TensorStorage::QInt8(Arc::new(vec![-128, -3, 4, 127])),
         TensorStorage::QUInt8(Arc::new(vec![0, 3, 4, 255])),
+        TensorStorage::I32(Arc::new(vec![i32::MIN, -3, 4, i32::MAX])),
+        TensorStorage::I64(Arc::new(vec![i64::MIN, (1_i64 << 53) + 1, -7, i64::MAX])),
+        TensorStorage::Bool(Arc::new(vec![false, true, false, true])),
     ];
-    assert_eq!(samples.len(), 9);
+    assert_eq!(samples.len(), 12);
     for storage in samples {
         let dtype = storage.dtype();
         let zeros = match &storage {
@@ -980,6 +989,9 @@ fn state_restore_preserves_all_storage_variants_and_exact_bits() {
             }
             TensorStorage::QInt8(_) => TensorStorage::QInt8(Arc::new(vec![0; 4])),
             TensorStorage::QUInt8(_) => TensorStorage::QUInt8(Arc::new(vec![0; 4])),
+            TensorStorage::I32(_) => TensorStorage::I32(Arc::new(vec![0; 4])),
+            TensorStorage::I64(_) => TensorStorage::I64(Arc::new(vec![0; 4])),
+            TensorStorage::Bool(_) => TensorStorage::Bool(Arc::new(vec![false; 4])),
         };
         let meta = if dtype.is_quantized() {
             TensorMeta::quantized_from_shape(vec![4], dtype, Device::Cpu, 0.25, 0).unwrap()

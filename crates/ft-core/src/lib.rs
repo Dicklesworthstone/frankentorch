@@ -1009,6 +1009,9 @@ pub enum TensorStorage {
     F64Inline4([f64; 4]),
     F16(Arc<Vec<Float16>>),
     BF16(Arc<Vec<BFloat16>>),
+    I32(Arc<Vec<i32>>),
+    I64(Arc<Vec<i64>>),
+    Bool(Arc<Vec<bool>>),
     QInt8(Arc<Vec<i8>>),
     QUInt8(Arc<Vec<u8>>),
     Complex64(Arc<Vec<Complex64>>),
@@ -1024,6 +1027,9 @@ impl TensorStorage {
             Self::F64Inline4(v) => v.len(),
             Self::F16(v) => v.len(),
             Self::BF16(v) => v.len(),
+            Self::I32(v) => v.len(),
+            Self::I64(v) => v.len(),
+            Self::Bool(v) => v.len(),
             Self::QInt8(v) => v.len(),
             Self::QUInt8(v) => v.len(),
             Self::Complex64(v) => v.len(),
@@ -1043,6 +1049,9 @@ impl TensorStorage {
             Self::F64(_) | Self::F64Inline4(_) => DType::F64,
             Self::F16(_) => DType::F16,
             Self::BF16(_) => DType::BF16,
+            Self::I32(_) => DType::I32,
+            Self::I64(_) => DType::I64,
+            Self::Bool(_) => DType::Bool,
             Self::QInt8(_) => DType::QInt8,
             Self::QUInt8(_) => DType::QUInt8,
             Self::Complex64(_) => DType::Complex64,
@@ -1084,6 +1093,30 @@ impl TensorStorage {
     }
 
     #[must_use]
+    pub fn as_i32(&self) -> Option<&[i32]> {
+        match self {
+            Self::I32(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_i64(&self) -> Option<&[i64]> {
+        match self {
+            Self::I64(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_bool(&self) -> Option<&[bool]> {
+        match self {
+            Self::Bool(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn as_qint8(&self) -> Option<&[i8]> {
         match self {
             Self::QInt8(v) => Some(v.as_slice()),
@@ -1115,9 +1148,10 @@ impl TensorStorage {
         }
     }
 
-    /// Convert storage to f64 values, promoting from any float type.
+    /// Convert storage to f64 values, promoting from any numeric/bool type.
     /// Complex types extract the real part.
     #[must_use]
+    #[allow(clippy::cast_precision_loss)]
     pub fn to_f64_vec(&self) -> Vec<f64> {
         match self {
             Self::F64(v) => v.as_ref().clone(),
@@ -1125,6 +1159,9 @@ impl TensorStorage {
             Self::F32(v) => v.iter().map(|&x| f64::from(x)).collect(),
             Self::F16(v) => v.iter().map(|&x| f64::from(x.to_f32())).collect(),
             Self::BF16(v) => v.iter().map(|&x| f64::from(x.to_f32())).collect(),
+            Self::I32(v) => v.iter().map(|&x| f64::from(x)).collect(),
+            Self::I64(v) => v.iter().map(|&x| x as f64).collect(),
+            Self::Bool(v) => v.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect(),
             Self::QInt8(v) => v.iter().map(|&x| f64::from(x)).collect(),
             Self::QUInt8(v) => v.iter().map(|&x| f64::from(x)).collect(),
             Self::Complex64(v) => v.iter().map(|z| f64::from(z.re)).collect(),
@@ -1132,9 +1169,10 @@ impl TensorStorage {
         }
     }
 
-    /// Convert storage to f32 values, promoting from half or demoting from f64.
+    /// Convert storage to f32 values, promoting from half/int/bool or demoting from f64.
     /// Complex types extract the real part.
     #[must_use]
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn to_f32_vec(&self) -> Vec<f32> {
         match self {
             Self::F32(v) => v.as_ref().clone(),
@@ -1142,6 +1180,12 @@ impl TensorStorage {
             Self::F64Inline4(v) => v.iter().map(|&x| x as f32).collect(),
             Self::F16(v) => v.iter().map(|&x| x.to_f32()).collect(),
             Self::BF16(v) => v.iter().map(|&x| x.to_f32()).collect(),
+            Self::I32(v) => v.iter().map(|&x| x as f32).collect(),
+            Self::I64(v) => v.iter().map(|&x| x as f32).collect(),
+            Self::Bool(v) => v
+                .iter()
+                .map(|&b| if b { 1.0_f32 } else { 0.0_f32 })
+                .collect(),
             Self::QInt8(v) => v.iter().map(|&x| f32::from(x)).collect(),
             Self::QUInt8(v) => v.iter().map(|&x| f32::from(x)).collect(),
             Self::Complex64(v) => v.iter().map(|z| z.re).collect(),
@@ -1445,6 +1489,8 @@ impl DenseTensor {
         if !meta.dtype().is_floating_point()
             && !meta.dtype().is_complex()
             && !meta.dtype().is_quantized()
+            && !meta.dtype().is_integer()
+            && !meta.dtype().is_bool()
         {
             return Err(DenseTensorError::UnsupportedDType(meta.dtype()));
         }
@@ -1508,6 +1554,30 @@ impl DenseTensor {
             return Err(DenseTensorError::UnsupportedDType(meta.dtype()));
         }
         Self::from_typed_storage(meta, TensorStorage::BF16(Arc::new(storage)))
+    }
+
+    pub fn from_storage_i32(meta: TensorMeta, storage: Vec<i32>) -> Result<Self, DenseTensorError> {
+        if meta.dtype() != DType::I32 {
+            return Err(DenseTensorError::UnsupportedDType(meta.dtype()));
+        }
+        Self::from_typed_storage(meta, TensorStorage::I32(Arc::new(storage)))
+    }
+
+    pub fn from_storage_i64(meta: TensorMeta, storage: Vec<i64>) -> Result<Self, DenseTensorError> {
+        if meta.dtype() != DType::I64 {
+            return Err(DenseTensorError::UnsupportedDType(meta.dtype()));
+        }
+        Self::from_typed_storage(meta, TensorStorage::I64(Arc::new(storage)))
+    }
+
+    pub fn from_storage_bool(
+        meta: TensorMeta,
+        storage: Vec<bool>,
+    ) -> Result<Self, DenseTensorError> {
+        if meta.dtype() != DType::Bool {
+            return Err(DenseTensorError::UnsupportedDType(meta.dtype()));
+        }
+        Self::from_typed_storage(meta, TensorStorage::Bool(Arc::new(storage)))
     }
 
     pub fn from_storage_qint8(
@@ -1584,6 +1654,33 @@ impl DenseTensor {
     ) -> Result<Self, DenseTensorError> {
         let meta = TensorMeta::from_shape(shape, DType::BF16, device);
         Self::from_storage_bf16(meta, values)
+    }
+
+    pub fn from_contiguous_values_i32(
+        values: Vec<i32>,
+        shape: Vec<usize>,
+        device: Device,
+    ) -> Result<Self, DenseTensorError> {
+        let meta = TensorMeta::from_shape(shape, DType::I32, device);
+        Self::from_storage_i32(meta, values)
+    }
+
+    pub fn from_contiguous_values_i64(
+        values: Vec<i64>,
+        shape: Vec<usize>,
+        device: Device,
+    ) -> Result<Self, DenseTensorError> {
+        let meta = TensorMeta::from_shape(shape, DType::I64, device);
+        Self::from_storage_i64(meta, values)
+    }
+
+    pub fn from_contiguous_values_bool(
+        values: Vec<bool>,
+        shape: Vec<usize>,
+        device: Device,
+    ) -> Result<Self, DenseTensorError> {
+        let meta = TensorMeta::from_shape(shape, DType::Bool, device);
+        Self::from_storage_bool(meta, values)
     }
 
     pub fn from_contiguous_values_complex64(
@@ -1766,6 +1863,42 @@ impl DenseTensor {
         }
     }
 
+    pub fn contiguous_values_i32(&self) -> Result<&[i32], DenseTensorError> {
+        if !self.meta.is_contiguous() {
+            return Err(DenseTensorError::UnsupportedLayout);
+        }
+        let start = self.meta.storage_offset();
+        let end = Self::storage_span_required_len(&self.meta)?;
+        match &self.storage {
+            TensorStorage::I32(v) => Ok(&v[start..end]),
+            _ => Err(DenseTensorError::UnsupportedDType(self.meta.dtype())),
+        }
+    }
+
+    pub fn contiguous_values_i64(&self) -> Result<&[i64], DenseTensorError> {
+        if !self.meta.is_contiguous() {
+            return Err(DenseTensorError::UnsupportedLayout);
+        }
+        let start = self.meta.storage_offset();
+        let end = Self::storage_span_required_len(&self.meta)?;
+        match &self.storage {
+            TensorStorage::I64(v) => Ok(&v[start..end]),
+            _ => Err(DenseTensorError::UnsupportedDType(self.meta.dtype())),
+        }
+    }
+
+    pub fn contiguous_values_bool(&self) -> Result<&[bool], DenseTensorError> {
+        if !self.meta.is_contiguous() {
+            return Err(DenseTensorError::UnsupportedLayout);
+        }
+        let start = self.meta.storage_offset();
+        let end = Self::storage_span_required_len(&self.meta)?;
+        match &self.storage {
+            TensorStorage::Bool(v) => Ok(&v[start..end]),
+            _ => Err(DenseTensorError::UnsupportedDType(self.meta.dtype())),
+        }
+    }
+
     pub fn contiguous_values_complex64(&self) -> Result<&[Complex64], DenseTensorError> {
         if !self.meta.is_contiguous() {
             return Err(DenseTensorError::UnsupportedLayout);
@@ -1856,6 +1989,13 @@ impl DenseTensor {
             TensorStorage::BF16(v) => Ok(v[start..end]
                 .iter()
                 .map(|&x| f64::from(x.to_f32()))
+                .collect()),
+            TensorStorage::I32(v) => Ok(v[start..end].iter().map(|&x| f64::from(x)).collect()),
+            #[allow(clippy::cast_precision_loss)]
+            TensorStorage::I64(v) => Ok(v[start..end].iter().map(|&x| x as f64).collect()),
+            TensorStorage::Bool(v) => Ok(v[start..end]
+                .iter()
+                .map(|&b| if b { 1.0 } else { 0.0 })
                 .collect()),
             TensorStorage::Complex64(v) => {
                 Ok(v[start..end].iter().map(|z| f64::from(z.re)).collect())
@@ -2044,6 +2184,9 @@ impl DenseTensor {
             TensorStorage::F32(values) => gather!(values, F32),
             TensorStorage::F16(values) => gather!(values, F16),
             TensorStorage::BF16(values) => gather!(values, BF16),
+            TensorStorage::I32(values) => gather!(values, I32),
+            TensorStorage::I64(values) => gather!(values, I64),
+            TensorStorage::Bool(values) => gather!(values, Bool),
             TensorStorage::Complex64(values) => gather!(values, Complex64),
             TensorStorage::Complex128(values) => gather!(values, Complex128),
             TensorStorage::QInt8(values) => gather!(values, QInt8),
@@ -2052,9 +2195,15 @@ impl DenseTensor {
         Self::from_typed_storage(meta, storage)
     }
 
-    /// Cast this tensor to a different floating-point or complex dtype.
+    /// Cast this tensor to a different floating-point, discrete (I32/I64/Bool),
+    /// or complex dtype. Quantized targets (`QInt8`/`QUInt8`) remain rejected
+    /// because quantization requires explicit scale and zero-point parameters.
     pub fn to_dtype(&self, dtype: DType) -> Result<Self, DenseTensorError> {
-        if !dtype.is_floating_point() && !dtype.is_complex() {
+        if !dtype.is_floating_point()
+            && !dtype.is_complex()
+            && !dtype.is_integer()
+            && !dtype.is_bool()
+        {
             return Err(DenseTensorError::UnsupportedDType(dtype));
         }
         if self.meta.dtype() == dtype {
@@ -2069,6 +2218,38 @@ impl DenseTensor {
             compact = self.to_contiguous()?;
             &compact
         };
+        let start = source.meta.storage_offset();
+        let end = Self::storage_span_required_len(&source.meta)?;
+
+        // PyTorch CPU (x86_64) float-to-integer truncation semantics:
+        // finite values whose truncated value lies within the signed target
+        // range truncate toward zero; NaN / +/-Inf / out-of-range values yield
+        // the signed minimum sentinel (`i32::MIN` / `i64::MIN`).
+        let f64_to_i32 = |v: f64| -> i32 {
+            let t = v.trunc();
+            if t.is_finite() && (-2_147_483_648.0..=2_147_483_647.0).contains(&t) {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    t as i32
+                }
+            } else {
+                i32::MIN
+            }
+        };
+        let f64_to_i64 = |v: f64| -> i64 {
+            let t = v.trunc();
+            if t.is_finite()
+                && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&t)
+            {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    t as i64
+                }
+            } else {
+                i64::MIN
+            }
+        };
+
         let as_f64 = || {
             if source.meta.dtype().is_quantized() {
                 source.dequantized_values_as_f64()
@@ -2078,8 +2259,15 @@ impl DenseTensor {
         };
         let as_f32 = || -> Result<Vec<f32>, DenseTensorError> {
             #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-            {
-                Ok(as_f64()?.into_iter().map(|value| value as f32).collect())
+            match &source.storage {
+                TensorStorage::F32(v) => Ok(v[start..end].to_vec()),
+                TensorStorage::I32(v) => Ok(v[start..end].iter().map(|&x| x as f32).collect()),
+                TensorStorage::I64(v) => Ok(v[start..end].iter().map(|&x| x as f32).collect()),
+                TensorStorage::Bool(v) => Ok(v[start..end]
+                    .iter()
+                    .map(|&b| if b { 1.0_f32 } else { 0.0_f32 })
+                    .collect()),
+                _ => Ok(as_f64()?.into_iter().map(|value| value as f32).collect()),
             }
         };
         let as_complex128 = || -> Result<Vec<Complex128>, DenseTensorError> {
@@ -2092,16 +2280,138 @@ impl DenseTensor {
                     .collect())
             }
         };
+
         let new_storage = match dtype {
             DType::F64 => TensorStorage::F64(Arc::new(as_f64()?)),
             DType::F32 => TensorStorage::F32(Arc::new(as_f32()?)),
             DType::F16 => {
-                let vals: Vec<Float16> = as_f32()?.into_iter().map(Float16::from_f32).collect();
+                let vals: Vec<Float16> = match &source.storage {
+                    #[allow(clippy::cast_precision_loss)]
+                    TensorStorage::I64(v) => v[start..end]
+                        .iter()
+                        .map(|&x| Float16::from_f64(x as f64))
+                        .collect(),
+                    TensorStorage::I32(v) => v[start..end]
+                        .iter()
+                        .map(|&x| Float16::from_f64(f64::from(x)))
+                        .collect(),
+                    TensorStorage::Bool(v) => v[start..end]
+                        .iter()
+                        .map(|&b| Float16::from_f32(if b { 1.0_f32 } else { 0.0_f32 }))
+                        .collect(),
+                    _ => as_f32()?.into_iter().map(Float16::from_f32).collect(),
+                };
                 TensorStorage::F16(Arc::new(vals))
             }
             DType::BF16 => {
-                let vals: Vec<BFloat16> = as_f32()?.into_iter().map(BFloat16::from_f32).collect();
+                let vals: Vec<BFloat16> = match &source.storage {
+                    #[allow(clippy::cast_precision_loss)]
+                    TensorStorage::I64(v) => v[start..end]
+                        .iter()
+                        .map(|&x| BFloat16::from_f64(x as f64))
+                        .collect(),
+                    TensorStorage::I32(v) => v[start..end]
+                        .iter()
+                        .map(|&x| BFloat16::from_f64(f64::from(x)))
+                        .collect(),
+                    TensorStorage::Bool(v) => v[start..end]
+                        .iter()
+                        .map(|&b| BFloat16::from_f32(if b { 1.0_f32 } else { 0.0_f32 }))
+                        .collect(),
+                    _ => as_f32()?.into_iter().map(BFloat16::from_f32).collect(),
+                };
                 TensorStorage::BF16(Arc::new(vals))
+            }
+            DType::I32 => {
+                let vals: Vec<i32> = match &source.storage {
+                    TensorStorage::I32(v) => v[start..end].to_vec(),
+                    #[allow(clippy::cast_possible_truncation)]
+                    TensorStorage::I64(v) => v[start..end].iter().map(|&x| x as i32).collect(),
+                    TensorStorage::Bool(v) => v[start..end].iter().map(|&b| i32::from(b)).collect(),
+                    TensorStorage::F64(v) => v[start..end].iter().map(|&x| f64_to_i32(x)).collect(),
+                    TensorStorage::F64Inline4(v) => {
+                        v[start..end].iter().map(|&x| f64_to_i32(x)).collect()
+                    }
+                    TensorStorage::F32(v) => v[start..end]
+                        .iter()
+                        .map(|&x| f64_to_i32(f64::from(x)))
+                        .collect(),
+                    TensorStorage::F16(v) => v[start..end]
+                        .iter()
+                        .map(|&x| f64_to_i32(f64::from(x.to_f32())))
+                        .collect(),
+                    TensorStorage::BF16(v) => v[start..end]
+                        .iter()
+                        .map(|&x| f64_to_i32(f64::from(x.to_f32())))
+                        .collect(),
+                    TensorStorage::QInt8(_) | TensorStorage::QUInt8(_) => {
+                        as_f64()?.into_iter().map(f64_to_i32).collect()
+                    }
+                    TensorStorage::Complex64(_) | TensorStorage::Complex128(_) => {
+                        return Err(DenseTensorError::UnsupportedDType(source.meta.dtype()));
+                    }
+                };
+                TensorStorage::I32(Arc::new(vals))
+            }
+            DType::I64 => {
+                let vals: Vec<i64> = match &source.storage {
+                    TensorStorage::I64(v) => v[start..end].to_vec(),
+                    TensorStorage::I32(v) => v[start..end].iter().map(|&x| i64::from(x)).collect(),
+                    TensorStorage::Bool(v) => v[start..end].iter().map(|&b| i64::from(b)).collect(),
+                    TensorStorage::F64(v) => v[start..end].iter().map(|&x| f64_to_i64(x)).collect(),
+                    TensorStorage::F64Inline4(v) => {
+                        v[start..end].iter().map(|&x| f64_to_i64(x)).collect()
+                    }
+                    TensorStorage::F32(v) => v[start..end]
+                        .iter()
+                        .map(|&x| f64_to_i64(f64::from(x)))
+                        .collect(),
+                    TensorStorage::F16(v) => v[start..end]
+                        .iter()
+                        .map(|&x| f64_to_i64(f64::from(x.to_f32())))
+                        .collect(),
+                    TensorStorage::BF16(v) => v[start..end]
+                        .iter()
+                        .map(|&x| f64_to_i64(f64::from(x.to_f32())))
+                        .collect(),
+                    TensorStorage::QInt8(_) | TensorStorage::QUInt8(_) => {
+                        as_f64()?.into_iter().map(f64_to_i64).collect()
+                    }
+                    TensorStorage::Complex64(_) | TensorStorage::Complex128(_) => {
+                        return Err(DenseTensorError::UnsupportedDType(source.meta.dtype()));
+                    }
+                };
+                TensorStorage::I64(Arc::new(vals))
+            }
+            DType::Bool => {
+                let vals: Vec<bool> = match &source.storage {
+                    TensorStorage::Bool(v) => v[start..end].to_vec(),
+                    TensorStorage::I32(v) => v[start..end].iter().map(|&x| x != 0).collect(),
+                    TensorStorage::I64(v) => v[start..end].iter().map(|&x| x != 0).collect(),
+                    TensorStorage::F64(v) => v[start..end].iter().map(|&x| x != 0.0).collect(),
+                    TensorStorage::F64Inline4(v) => {
+                        v[start..end].iter().map(|&x| x != 0.0).collect()
+                    }
+                    TensorStorage::F32(v) => v[start..end].iter().map(|&x| x != 0.0).collect(),
+                    TensorStorage::F16(v) => {
+                        v[start..end].iter().map(|&x| x.to_f32() != 0.0).collect()
+                    }
+                    TensorStorage::BF16(v) => {
+                        v[start..end].iter().map(|&x| x.to_f32() != 0.0).collect()
+                    }
+                    TensorStorage::Complex64(v) => v[start..end]
+                        .iter()
+                        .map(|z| z.re != 0.0 || z.im != 0.0)
+                        .collect(),
+                    TensorStorage::Complex128(v) => v[start..end]
+                        .iter()
+                        .map(|z| z.re != 0.0 || z.im != 0.0)
+                        .collect(),
+                    TensorStorage::QInt8(_) | TensorStorage::QUInt8(_) => {
+                        as_f64()?.into_iter().map(|x| x != 0.0).collect()
+                    }
+                };
+                TensorStorage::Bool(Arc::new(vals))
             }
             DType::Complex64 => {
                 let vals: Vec<Complex64> = if self.meta.dtype().is_complex() {
@@ -2314,6 +2624,15 @@ impl DenseTensor {
                 plan.copy(Arc::make_mut(target).as_mut_slice(), values)
             }
             (TensorStorage::BF16(target), TensorStorage::BF16(values)) => {
+                plan.copy(Arc::make_mut(target).as_mut_slice(), values)
+            }
+            (TensorStorage::I32(target), TensorStorage::I32(values)) => {
+                plan.copy(Arc::make_mut(target).as_mut_slice(), values)
+            }
+            (TensorStorage::I64(target), TensorStorage::I64(values)) => {
+                plan.copy(Arc::make_mut(target).as_mut_slice(), values)
+            }
+            (TensorStorage::Bool(target), TensorStorage::Bool(values)) => {
                 plan.copy(Arc::make_mut(target).as_mut_slice(), values)
             }
             (TensorStorage::Complex64(target), TensorStorage::Complex64(values)) => {
@@ -5614,10 +5933,37 @@ mod tests {
     }
 
     #[test]
-    fn dense_tensor_to_dtype_rejects_non_float() {
-        let dt = DenseTensor::from_contiguous_values(vec![1.0], vec![1], Device::Cpu)
-            .expect("create tensor");
-        assert!(dt.to_dtype(DType::I64).is_err());
+    fn dense_tensor_to_dtype_discrete_and_rejects_quantized() {
+        let dt = DenseTensor::from_contiguous_values(
+            vec![0.0, -0.0, 1.9, -2.7, f64::NAN],
+            vec![5],
+            Device::Cpu,
+        )
+        .expect("create tensor");
+        let as_i32 = dt.to_dtype(DType::I32).expect("cast to i32");
+        assert_eq!(
+            as_i32.contiguous_values_i32().unwrap(),
+            &[0, 0, 1, -2, i32::MIN]
+        );
+        let as_i64 = dt.to_dtype(DType::I64).expect("cast to i64");
+        assert_eq!(
+            as_i64.contiguous_values_i64().unwrap(),
+            &[0, 0, 1, -2, i64::MIN]
+        );
+        let as_bool = dt.to_dtype(DType::Bool).expect("cast to bool");
+        assert_eq!(
+            as_bool.contiguous_values_bool().unwrap(),
+            &[false, false, true, true, true]
+        );
+        // Quantized targets remain rejected by bare to_dtype (require scale/zero_point).
+        assert!(matches!(
+            dt.to_dtype(DType::QInt8),
+            Err(DenseTensorError::UnsupportedDType(DType::QInt8))
+        ));
+        assert!(matches!(
+            dt.to_dtype(DType::QUInt8),
+            Err(DenseTensorError::UnsupportedDType(DType::QUInt8))
+        ));
     }
 
     #[test]
@@ -6202,6 +6548,15 @@ mod tests {
             TensorStorage::BF16(values) => values.iter().map(|v| u128::from(v.to_bits())).collect(),
             TensorStorage::QInt8(values) => values.iter().map(|&v| u128::from(v as u8)).collect(),
             TensorStorage::QUInt8(values) => values.iter().map(|&v| u128::from(v)).collect(),
+            TensorStorage::I32(values) => values
+                .iter()
+                .map(|&v| u128::from(v.cast_unsigned()))
+                .collect(),
+            TensorStorage::I64(values) => values
+                .iter()
+                .map(|&v| u128::from(v.cast_unsigned()))
+                .collect(),
+            TensorStorage::Bool(values) => values.iter().map(|&v| u128::from(v)).collect(),
             TensorStorage::Complex64(values) => values
                 .iter()
                 .map(|v| u128::from(v.re.to_bits()) | (u128::from(v.im.to_bits()) << 32))
@@ -6225,6 +6580,9 @@ mod tests {
             DType::Complex128,
             DType::QInt8,
             DType::QUInt8,
+            DType::I32,
+            DType::I64,
+            DType::Bool,
         ] {
             let storage = match dtype {
                 DType::QInt8 => {
@@ -6233,6 +6591,31 @@ mod tests {
                 DType::QUInt8 => {
                     TensorStorage::QUInt8(Arc::new(vec![99, 2, 7, 99, 10, 20, 99, 30, 40]))
                 }
+                DType::I32 => TensorStorage::I32(Arc::new(vec![
+                    99,
+                    i32::MIN,
+                    -7,
+                    99,
+                    10,
+                    20,
+                    99,
+                    30,
+                    i32::MAX,
+                ])),
+                DType::I64 => TensorStorage::I64(Arc::new(vec![
+                    99,
+                    i64::MIN,
+                    (1_i64 << 53) + 1,
+                    99,
+                    (1_i64 << 53) + 3,
+                    -20,
+                    99,
+                    i64::MAX - 1,
+                    i64::MAX,
+                ])),
+                DType::Bool => TensorStorage::Bool(Arc::new(vec![
+                    true, false, true, true, true, false, false, false, true,
+                ])),
                 _ => DenseTensor::from_contiguous_values_complex128(
                     [99.0, -0.0, nan, 99.0, 1.0, 2.0, 99.0, 3.0, 4.0]
                         .into_iter()

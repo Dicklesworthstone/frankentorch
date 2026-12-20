@@ -41463,6 +41463,14 @@ mod tests {
                 values.iter().map(|&value| u64::from(value as u8)).collect()
             }
             TensorStorage::QUInt8(values) => values.iter().map(|&value| u64::from(value)).collect(),
+            TensorStorage::I32(values) => values
+                .iter()
+                .map(|&value| u64::from(value.cast_unsigned()))
+                .collect(),
+            TensorStorage::I64(values) => {
+                values.iter().map(|&value| value.cast_unsigned()).collect()
+            }
+            TensorStorage::Bool(values) => values.iter().map(|&value| u64::from(value)).collect(),
         }
     }
 

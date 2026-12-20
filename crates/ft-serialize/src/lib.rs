@@ -3068,6 +3068,26 @@ impl st_tensor::View for TensorViewAdapter<'_> {
                 let slice = &v[self.storage_start..self.storage_end];
                 Cow::Owned(slice.to_vec())
             }
+            TensorStorage::I32(v) => {
+                let slice = &v[self.storage_start..self.storage_end];
+                let mut bytes = Vec::with_capacity(self.data_len);
+                for value in slice {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                Cow::Owned(bytes)
+            }
+            TensorStorage::I64(v) => {
+                let slice = &v[self.storage_start..self.storage_end];
+                let mut bytes = Vec::with_capacity(self.data_len);
+                for value in slice {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                Cow::Owned(bytes)
+            }
+            TensorStorage::Bool(v) => {
+                let slice = &v[self.storage_start..self.storage_end];
+                Cow::Owned(slice.iter().map(|&b| u8::from(b)).collect())
+            }
         }
     }
 

@@ -4116,12 +4116,14 @@ pub fn dispatch_tensor_unary_contiguous_typed(
             }
             .into())
         }
-        TensorStorage::QInt8(_) | TensorStorage::QUInt8(_) => {
-            Err(DispatchKeyError::IncompatibleSet {
-                reason: "quantized dtypes are not supported for unary dispatch",
-            }
-            .into())
+        TensorStorage::QInt8(_)
+        | TensorStorage::QUInt8(_)
+        | TensorStorage::I32(_)
+        | TensorStorage::I64(_)
+        | TensorStorage::Bool(_) => Err(DispatchKeyError::IncompatibleSet {
+            reason: "non-floating discrete/quantized dtypes are not supported for unary dispatch",
         }
+        .into()),
     }
 }
 
@@ -4279,8 +4281,15 @@ pub fn dispatch_tensor_binary_contiguous_typed(
                 decision: outcome.decision,
             })
         }
-        // F16/BF16: promote to F32 and re-dispatch
+        // F16/BF16: promote to F32 and re-dispatch; reject non-floating-point dtypes explicitly.
         _ => {
+            if !lhs_storage.dtype().is_floating_point() || !rhs_storage.dtype().is_floating_point()
+            {
+                return Err(DispatchKeyError::IncompatibleSet {
+                    reason: "binary dispatch requires floating-point tensors",
+                }
+                .into());
+            }
             let promoted_lhs = TensorStorage::F32(Arc::new(lhs_storage.to_f32_vec()));
             let promoted_rhs = TensorStorage::F32(Arc::new(rhs_storage.to_f32_vec()));
             let promoted_lhs_meta = lhs_meta.clone().with_dtype(DType::F32);
@@ -4420,6 +4429,9 @@ impl<'a> TryFrom<&'a TensorStorage> for NonComplexTensorStorageRef<'a> {
             TensorStorage::BF16(values) => Ok(Self::BF16(values.as_slice())),
             TensorStorage::Complex64(_)
             | TensorStorage::Complex128(_)
+            | TensorStorage::I32(_)
+            | TensorStorage::I64(_)
+            | TensorStorage::Bool(_)
             | TensorStorage::QInt8(_)
             | TensorStorage::QUInt8(_) => Err(()),
         }
@@ -5717,12 +5729,14 @@ pub fn dispatch_tensor_reduction_contiguous_typed(
             }
             .into())
         }
-        TensorStorage::QInt8(_) | TensorStorage::QUInt8(_) => {
-            Err(DispatchKeyError::IncompatibleSet {
-                reason: "quantized dtypes are not supported for reduction dispatch",
-            }
-            .into())
+        TensorStorage::QInt8(_)
+        | TensorStorage::QUInt8(_)
+        | TensorStorage::I32(_)
+        | TensorStorage::I64(_)
+        | TensorStorage::Bool(_) => Err(DispatchKeyError::IncompatibleSet {
+            reason: "non-floating discrete/quantized dtypes are not supported for reduction dispatch",
         }
+        .into()),
     }
 }
 
@@ -5800,12 +5814,14 @@ pub fn dispatch_tensor_reduction_dim_contiguous_typed(
             }
             .into())
         }
-        TensorStorage::QInt8(_) | TensorStorage::QUInt8(_) => {
-            Err(DispatchKeyError::IncompatibleSet {
-                reason: "quantized dtypes are not supported for reduction dim dispatch",
-            }
-            .into())
+        TensorStorage::QInt8(_)
+        | TensorStorage::QUInt8(_)
+        | TensorStorage::I32(_)
+        | TensorStorage::I64(_)
+        | TensorStorage::Bool(_) => Err(DispatchKeyError::IncompatibleSet {
+            reason: "non-floating discrete/quantized dtypes are not supported for reduction dim dispatch",
         }
+        .into()),
     }
 }
 
@@ -5873,12 +5889,14 @@ pub fn dispatch_tensor_pow_contiguous_typed(
             }
             .into())
         }
-        TensorStorage::QInt8(_) | TensorStorage::QUInt8(_) => {
-            Err(DispatchKeyError::IncompatibleSet {
-                reason: "quantized dtypes are not supported for pow dispatch",
-            }
-            .into())
+        TensorStorage::QInt8(_)
+        | TensorStorage::QUInt8(_)
+        | TensorStorage::I32(_)
+        | TensorStorage::I64(_)
+        | TensorStorage::Bool(_) => Err(DispatchKeyError::IncompatibleSet {
+            reason: "non-floating discrete/quantized dtypes are not supported for pow dispatch",
         }
+        .into()),
     }
 }
 
@@ -5956,12 +5974,14 @@ pub fn dispatch_tensor_clamp_contiguous_typed(
             }
             .into())
         }
-        TensorStorage::QInt8(_) | TensorStorage::QUInt8(_) => {
-            Err(DispatchKeyError::IncompatibleSet {
-                reason: "quantized dtypes are not supported for clamp dispatch",
-            }
-            .into())
+        TensorStorage::QInt8(_)
+        | TensorStorage::QUInt8(_)
+        | TensorStorage::I32(_)
+        | TensorStorage::I64(_)
+        | TensorStorage::Bool(_) => Err(DispatchKeyError::IncompatibleSet {
+            reason: "non-floating discrete/quantized dtypes are not supported for clamp dispatch",
         }
+        .into()),
     }
 }
 
@@ -6016,12 +6036,14 @@ pub fn dispatch_tensor_norm_contiguous_typed(
             }
             .into())
         }
-        TensorStorage::QInt8(_) | TensorStorage::QUInt8(_) => {
-            Err(DispatchKeyError::IncompatibleSet {
-                reason: "quantized dtypes are not supported for norm dispatch",
-            }
-            .into())
+        TensorStorage::QInt8(_)
+        | TensorStorage::QUInt8(_)
+        | TensorStorage::I32(_)
+        | TensorStorage::I64(_)
+        | TensorStorage::Bool(_) => Err(DispatchKeyError::IncompatibleSet {
+            reason: "non-floating discrete/quantized dtypes are not supported for norm dispatch",
         }
+        .into()),
     }
 }
 
@@ -6093,12 +6115,14 @@ pub fn dispatch_tensor_norm_dim_contiguous_typed(
             }
             .into())
         }
-        TensorStorage::QInt8(_) | TensorStorage::QUInt8(_) => {
-            Err(DispatchKeyError::IncompatibleSet {
-                reason: "quantized dtypes are not supported for norm dim dispatch",
-            }
-            .into())
+        TensorStorage::QInt8(_)
+        | TensorStorage::QUInt8(_)
+        | TensorStorage::I32(_)
+        | TensorStorage::I64(_)
+        | TensorStorage::Bool(_) => Err(DispatchKeyError::IncompatibleSet {
+            reason: "non-floating discrete/quantized dtypes are not supported for norm dim dispatch",
         }
+        .into()),
     }
 }
 
@@ -6164,12 +6188,14 @@ pub fn dispatch_tensor_scan_dim_contiguous_typed(
             }
             .into())
         }
-        TensorStorage::QInt8(_) | TensorStorage::QUInt8(_) => {
-            Err(DispatchKeyError::IncompatibleSet {
-                reason: "quantized dtypes are not supported for scan dim dispatch",
-            }
-            .into())
+        TensorStorage::QInt8(_)
+        | TensorStorage::QUInt8(_)
+        | TensorStorage::I32(_)
+        | TensorStorage::I64(_)
+        | TensorStorage::Bool(_) => Err(DispatchKeyError::IncompatibleSet {
+            reason: "non-floating discrete/quantized dtypes are not supported for scan dim dispatch",
         }
+        .into()),
     }
 }
 
@@ -6248,12 +6274,14 @@ pub fn dispatch_tensor_normalize_dim_contiguous_typed(
             }
             .into())
         }
-        TensorStorage::QInt8(_) | TensorStorage::QUInt8(_) => {
-            Err(DispatchKeyError::IncompatibleSet {
-                reason: "quantized dtypes are not supported for normalize dim dispatch",
-            }
-            .into())
+        TensorStorage::QInt8(_)
+        | TensorStorage::QUInt8(_)
+        | TensorStorage::I32(_)
+        | TensorStorage::I64(_)
+        | TensorStorage::Bool(_) => Err(DispatchKeyError::IncompatibleSet {
+            reason: "non-floating discrete/quantized dtypes are not supported for normalize dim dispatch",
         }
+        .into()),
     }
 }
 
@@ -6340,12 +6368,14 @@ pub fn dispatch_tensor_sort_contiguous_typed(
             }
             .into())
         }
-        TensorStorage::QInt8(_) | TensorStorage::QUInt8(_) => {
-            Err(DispatchKeyError::IncompatibleSet {
-                reason: "quantized dtypes are not supported for sort dispatch",
-            }
-            .into())
+        TensorStorage::QInt8(_)
+        | TensorStorage::QUInt8(_)
+        | TensorStorage::I32(_)
+        | TensorStorage::I64(_)
+        | TensorStorage::Bool(_) => Err(DispatchKeyError::IncompatibleSet {
+            reason: "non-floating discrete/quantized dtypes are not supported for sort dispatch",
         }
+        .into()),
     }
 }
 
@@ -6443,12 +6473,14 @@ pub fn dispatch_tensor_topk_contiguous_typed(
             }
             .into())
         }
-        TensorStorage::QInt8(_) | TensorStorage::QUInt8(_) => {
-            Err(DispatchKeyError::IncompatibleSet {
-                reason: "quantized dtypes are not supported for topk dispatch",
-            }
-            .into())
+        TensorStorage::QInt8(_)
+        | TensorStorage::QUInt8(_)
+        | TensorStorage::I32(_)
+        | TensorStorage::I64(_)
+        | TensorStorage::Bool(_) => Err(DispatchKeyError::IncompatibleSet {
+            reason: "non-floating discrete/quantized dtypes are not supported for topk dispatch",
         }
+        .into()),
     }
 }
 
@@ -6654,8 +6686,16 @@ pub fn dispatch_tensor_lerp_contiguous_typed(
                 decision: outcome.decision,
             })
         }
-        // F16/BF16: promote to F32 and re-dispatch
+        // F16/BF16: promote to F32 and re-dispatch; reject non-floating-point dtypes explicitly.
         _ => {
+            if !start_storage.dtype().is_floating_point()
+                || !end_storage.dtype().is_floating_point()
+            {
+                return Err(DispatchKeyError::IncompatibleSet {
+                    reason: "lerp dispatch requires floating-point tensors",
+                }
+                .into());
+            }
             let promoted_start = TensorStorage::F32(Arc::new(start_storage.to_f32_vec()));
             let promoted_end = TensorStorage::F32(Arc::new(end_storage.to_f32_vec()));
             let promoted_meta = meta.clone().with_dtype(DType::F32);

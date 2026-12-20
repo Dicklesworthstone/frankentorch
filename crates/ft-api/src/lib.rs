@@ -2382,6 +2382,48 @@ impl FrankenTorchSession {
         self.tensor_tape.values_f32_borrowed(node)
     }
 
+    /// Create a non-differentiable int32 leaf tensor on CPU.
+    pub fn tensor_variable_i32(
+        &mut self,
+        values: Vec<i32>,
+        shape: Vec<usize>,
+    ) -> Result<TensorNodeId, AutogradError> {
+        self.tensor_tape.leaf_i32(values, shape)
+    }
+
+    /// Create a non-differentiable int64 leaf tensor on CPU.
+    pub fn tensor_variable_i64(
+        &mut self,
+        values: Vec<i64>,
+        shape: Vec<usize>,
+    ) -> Result<TensorNodeId, AutogradError> {
+        self.tensor_tape.leaf_i64(values, shape)
+    }
+
+    /// Create a non-differentiable bool leaf tensor on CPU.
+    pub fn tensor_variable_bool(
+        &mut self,
+        values: Vec<bool>,
+        shape: Vec<usize>,
+    ) -> Result<TensorNodeId, AutogradError> {
+        self.tensor_tape.leaf_bool(values, shape)
+    }
+
+    /// Read exact int32 values in logical row-major order (compacting non-contiguous views).
+    pub fn tensor_values_i32(&self, node: TensorNodeId) -> Result<Vec<i32>, AutogradError> {
+        self.tensor_tape.values_i32(node)
+    }
+
+    /// Read exact int64 values in logical row-major order (compacting non-contiguous views).
+    pub fn tensor_values_i64(&self, node: TensorNodeId) -> Result<Vec<i64>, AutogradError> {
+        self.tensor_tape.values_i64(node)
+    }
+
+    /// Read exact bool values in logical row-major order (compacting non-contiguous views).
+    pub fn tensor_values_bool(&self, node: TensorNodeId) -> Result<Vec<bool>, AutogradError> {
+        self.tensor_tape.values_bool(node)
+    }
+
     /// Int8 dynamic-quantized linear layer `y = x @ w_i8^T + bias`, the
     /// inference-only counterpart of an f32 linear. `x` is an f32 node of shape
     /// `[m, in_features]`; `w_i8`/`w_scales` are symmetric per-output-channel
@@ -2504,30 +2546,27 @@ impl FrankenTorchSession {
 
     /// PyTorch-style alias for casting a tensor to int32.
     ///
-    /// Equivalent to `tensor.int()` in PyTorch.
-    ///
-    /// Tape-level I32 conversion is not yet implemented; this call
-    /// currently returns `AutogradError::DenseTensor(UnsupportedDType(I32))`.
+    /// Equivalent to `tensor.int()` in PyTorch. Returns the input unchanged
+    /// when already `DType::I32`; otherwise returns a detached non-differentiable
+    /// `DType::I32` tensor preserving logical shape and values.
     pub fn tensor_int(&mut self, input: TensorNodeId) -> Result<TensorNodeId, AutogradError> {
         self.tensor_to_dtype(input, DType::I32)
     }
 
     /// PyTorch-style alias for casting a tensor to int64.
     ///
-    /// Equivalent to `tensor.long()` in PyTorch.
-    ///
-    /// Tape-level I64 conversion is not yet implemented; this call
-    /// currently returns `AutogradError::DenseTensor(UnsupportedDType(I64))`.
+    /// Equivalent to `tensor.long()` in PyTorch. Returns the input unchanged
+    /// when already `DType::I64`; otherwise returns a detached non-differentiable
+    /// `DType::I64` tensor preserving full 64-bit integer precision.
     pub fn tensor_long(&mut self, input: TensorNodeId) -> Result<TensorNodeId, AutogradError> {
         self.tensor_to_dtype(input, DType::I64)
     }
 
     /// PyTorch-style alias for casting a tensor to bool.
     ///
-    /// Equivalent to `tensor.bool()` in PyTorch.
-    ///
-    /// Tape-level Bool conversion is not yet implemented; this call
-    /// currently returns `AutogradError::DenseTensor(UnsupportedDType(Bool))`.
+    /// Equivalent to `tensor.bool()` in PyTorch. Returns the input unchanged
+    /// when already `DType::Bool`; otherwise returns a detached non-differentiable
+    /// `DType::Bool` tensor where non-zero/NaN values map to `true` and zeros to `false`.
     pub fn tensor_bool(&mut self, input: TensorNodeId) -> Result<TensorNodeId, AutogradError> {
         self.tensor_to_dtype(input, DType::Bool)
     }
@@ -2581,11 +2620,13 @@ impl FrankenTorchSession {
 
     /// Cast a tensor to the given dtype.
     ///
-    /// Supported floating-point casts: F32, F64, F16, and BF16 (all
-    /// differentiable with identity backward). Integer, bool, complex,
-    /// and quantized targets surface
-    /// `AutogradError::DenseTensor(UnsupportedDType(_))`. Returns the
-    /// input unchanged when the source dtype already matches the target.
+    /// Supported targets: floating-point (`F32`, `F64`, `F16`, `BF16`,
+    /// differentiable when the source is also floating-point) and discrete
+    /// (`I32`, `I64`, `Bool`, always detached with `requires_grad = false`).
+    /// Complex and quantized bare targets surface
+    /// `AutogradError::DenseTensor(UnsupportedDType(_))` (use
+    /// [`Self::tensor_cfloat`] / [`Self::tensor_cdouble`] for complex casts).
+    /// Returns the input unchanged when the source dtype already matches the target.
     pub fn tensor_to_dtype(
         &mut self,
         input: TensorNodeId,
@@ -18039,6 +18080,29 @@ impl FrankenTorchSession {
             }
             ClassificationTarget::Tensor(node) => node,
         };
+        if self.tensor_tape.dtype(target)? == DType::I64 {
+            let labels = self.tensor_tape.values_i64(target)?;
+            let mut values = Vec::with_capacity(labels.len());
+            let mut keep = Vec::with_capacity(labels.len());
+            for label in labels {
+                if Some(label) == ignore_index {
+                    values.push(0);
+                    keep.push(0.0);
+                    continue;
+                }
+                let class = usize::try_from(label)
+                    .ok()
+                    .filter(|&class| class < classes)
+                    .ok_or_else(|| {
+                        Self::incompatible_tensor_args(
+                            "classification loss: target class index out of range",
+                        )
+                    })?;
+                values.push(class);
+                keep.push(1.0);
+            }
+            return Ok(ClassIndices { values, keep });
+        }
         let values = self
             .tensor_tape
             .compact_tensor(target)?
@@ -49802,6 +49866,50 @@ impl FrankenTorchSession {
         Ok(())
     }
 
+    /// Read an index tensor as exact finite integer coordinates for indexing ops.
+    ///
+    /// Accepts `DType::I64`, `DType::I32`, and legacy `DType::F64` index tensors
+    /// (compacting non-contiguous integer views), and rejects `DType::Bool`,
+    /// non-`F64` floats, complex, quantized, and out-of-range 64-bit integer
+    /// coordinates with explicit errors.
+    fn read_index_tensor_values(&self, index: TensorNodeId) -> Result<Vec<f64>, AutogradError> {
+        let dtype = self.tensor_tape.dtype(index)?;
+        match dtype {
+            DType::F64 => {
+                let tensor = self.tensor_tape.compact_tensor(index)?;
+                Ok(tensor.contiguous_values()?.to_vec())
+            }
+            DType::I32 => Ok(self
+                .tensor_tape
+                .values_i32(index)?
+                .into_iter()
+                .map(f64::from)
+                .collect()),
+            DType::I64 => {
+                const MAX_EXACT_F64_INT: i64 = 1_i64 << 53;
+                let values = self.tensor_tape.values_i64(index)?;
+                let mut out = Vec::with_capacity(values.len());
+                for v in values {
+                    if !(-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(&v) {
+                        return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                            ft_dispatch::DispatchKeyError::IncompatibleSet {
+                                reason: "index tensor value out of bounds for input dimension",
+                            },
+                        )));
+                    }
+                    #[allow(clippy::cast_precision_loss)]
+                    out.push(v as f64);
+                }
+                Ok(out)
+            }
+            _ => Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "index tensors must have int32, int64, or float64 dtype",
+                },
+            ))),
+        }
+    }
+
     fn stft_window_values(
         &self,
         window: Option<TensorNodeId>,
@@ -50525,14 +50633,17 @@ impl FrankenTorchSession {
         indices: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
         let input_shape = self.tensor_shape(input)?;
-        let indices_data = self.tensor_tape.values(indices)?;
+        let indices_data = self.read_index_tensor_values(indices)?;
         Self::validate_index_tensor_values(&input_shape, dim, &indices_data)?;
         // No-grad fast path: the tape index_select clones the input + runs a per-element
         // division-based unravel + saves for backward. A gather along `dim` is a CONTIGUOUS
         // block copy (`inner` elements) per (outer, picked-index) — out[o,i,k] = in[o,idx[i],k].
         // Borrow the contiguous storage and parallelize over output blocks (one cheap
         // division per BLOCK, not per element). Bit-exact. Non-contiguous / grad fall through.
-        if !self.tensor_requires_grad(input)? && self.tensor_device(input)? == Device::Cpu {
+        if !self.tensor_requires_grad(input)?
+            && self.tensor_device(input)? == Device::Cpu
+            && indices_data.iter().all(|&v| v >= 0.0)
+        {
             let n_idx = indices_data.len();
             let mid = input_shape[dim];
             let inner: usize = input_shape[dim + 1..].iter().product();
@@ -50646,7 +50757,7 @@ impl FrankenTorchSession {
         values: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
         let input_shape = self.tensor_shape(input)?;
-        let indices_vals = self.tensor_values(indices)?;
+        let indices_vals = self.read_index_tensor_values(indices)?;
         // Don't read `values` as f64 here — `tensor_values`/`tensor_values_len` are F64-only and
         // ERROR on f32 storage (so no-grad f32 `put` crashed). We only need its element count for
         // the length check, so take it from the SHAPE (metadata); each path reads `values` natively.
@@ -50662,19 +50773,33 @@ impl FrankenTorchSession {
         }
 
         let numel = Self::checked_shape_numel(&input_shape, "put: input shape volume overflow")?;
+        let numel_i = isize::try_from(numel).map_err(|_| {
+            AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "put: input volume out of range for platform isize",
+                },
+            ))
+        })?;
 
         // Resolve + bounds-check the (non-differentiable) destination indices.
         let mut idx_usize: Vec<usize> = Vec::with_capacity(indices_vals.len());
         for &idx in &indices_vals {
-            let i = idx as usize;
-            if i >= numel {
+            let mut idx_i = Self::exact_integer_index_to_isize(
+                idx,
+                "put: index values must be finite integers",
+            )?;
+            if idx_i < 0 {
+                idx_i += numel_i;
+            }
+            if idx_i < 0 || idx_i >= numel_i {
                 return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
                     ft_dispatch::DispatchKeyError::IncompatibleSet {
                         reason: "put: index out of bounds",
                     },
                 )));
             }
-            idx_usize.push(i);
+            #[allow(clippy::cast_sign_loss)]
+            idx_usize.push(idx_i as usize);
         }
 
         if self.tensor_requires_grad(input)? || self.tensor_requires_grad(values)? {
@@ -50781,7 +50906,7 @@ impl FrankenTorchSession {
         indices: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
         let input_shape = self.tensor_shape(input)?;
-        let indices_data = self.tensor_tape.values(indices)?;
+        let indices_data = self.read_index_tensor_values(indices)?;
         Self::validate_index_tensor_values(&input_shape, dim, &indices_data)?;
         self.tensor_tape
             .index_select_sparse(input, dim, &indices_data)
@@ -50794,7 +50919,7 @@ impl FrankenTorchSession {
         index: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
         let input_shape = self.tensor_shape(input)?;
-        let index_data = self.tensor_tape.values(index)?;
+        let index_data = self.read_index_tensor_values(index)?;
         Self::validate_index_tensor_values(&input_shape, dim, &index_data)?;
         let index_shape = self.tensor_tape.tensor(index)?.meta().shape().to_vec();
         self.tensor_tape
@@ -50809,7 +50934,7 @@ impl FrankenTorchSession {
         src: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
         let input_shape = self.tensor_shape(input)?;
-        let index_data = self.tensor_tape.values(index)?;
+        let index_data = self.read_index_tensor_values(index)?;
         Self::validate_index_tensor_values(&input_shape, dim, &index_data)?;
         let index_shape = self.tensor_tape.tensor(index)?.meta().shape().to_vec();
         let input_dtype = self.tensor_tape.dtype(input)?;
@@ -50922,7 +51047,7 @@ impl FrankenTorchSession {
         src: TensorNodeId,
     ) -> Result<TensorNodeId, AutogradError> {
         let input_shape = self.tensor_shape(input)?;
-        let index_data = self.tensor_tape.values(index)?;
+        let index_data = self.read_index_tensor_values(index)?;
         Self::validate_index_tensor_values(&input_shape, dim, &index_data)?;
         let index_shape = self.tensor_tape.tensor(index)?.meta().shape().to_vec();
         let input_dtype = self.tensor_tape.dtype(input)?;
@@ -51064,7 +51189,7 @@ impl FrankenTorchSession {
 
         let idx_data: Vec<Vec<f64>> = indices
             .iter()
-            .map(|&idx| self.tensor_tape.values(idx))
+            .map(|&idx| self.read_index_tensor_values(idx))
             .collect::<Result<_, _>>()?;
         let input_dtype = self.tensor_tape.dtype(input)?;
         let values_dtype = self.tensor_tape.dtype(values)?;
@@ -51333,7 +51458,13 @@ impl FrankenTorchSession {
         if let Some(out) = self.try_masked_fill_broadcast(input, mask, value)? {
             return Ok(out);
         }
+        let input_dtype = self.tensor_dtype(input)?;
         let fill_tensor = self.full(shape, value, false)?;
+        let fill_tensor = if input_dtype != DType::F64 {
+            self.tensor_to_dtype(fill_tensor, input_dtype)?
+        } else {
+            fill_tensor
+        };
         self.tensor_where(mask, fill_tensor, input)
     }
 
@@ -51592,7 +51723,7 @@ impl FrankenTorchSession {
             )));
         }
         let index_len = index_shape[0];
-        let idx_vals = self.tensor_values(index)?;
+        let idx_vals = self.read_index_tensor_values(index)?;
         let src_shape = self.tensor_shape(src)?;
         let input_dtype = self.tensor_tape.dtype(input)?;
         let src_dtype = self.tensor_tape.dtype(src)?;
@@ -51884,7 +52015,7 @@ impl FrankenTorchSession {
             )));
         }
         let index_len = index_shape[0];
-        let idx_vals = self.tensor_values(index)?;
+        let idx_vals = self.read_index_tensor_values(index)?;
         let src_shape = self.tensor_shape(src)?;
         let input_dtype = self.tensor_tape.dtype(input)?;
         let src_dtype = self.tensor_tape.dtype(src)?;
@@ -52103,7 +52234,7 @@ impl FrankenTorchSession {
                 },
             )));
         }
-        let idx_vals = self.tensor_values(index)?;
+        let idx_vals = self.read_index_tensor_values(index)?;
         let input_dtype = self.tensor_tape.dtype(input)?;
 
         let ndim = shape.len();
@@ -54992,7 +55123,7 @@ impl FrankenTorchSession {
         }
 
         let dim_size = shape[dim];
-        let idx_vals = self.tensor_values(index)?;
+        let idx_vals = self.read_index_tensor_values(index)?;
 
         let inner_stride: usize = shape[dim + 1..].iter().product();
         let outer_count: usize = shape[..dim].iter().product();
@@ -62614,6 +62745,9 @@ impl FrankenTorchSession {
             TensorStorage::Complex128(values) => TensorStorage::Complex128(Arc::clone(values)),
             TensorStorage::QInt8(values) => TensorStorage::QInt8(Arc::clone(values)),
             TensorStorage::QUInt8(values) => TensorStorage::QUInt8(Arc::clone(values)),
+            TensorStorage::I32(values) => TensorStorage::I32(Arc::clone(values)),
+            TensorStorage::I64(values) => TensorStorage::I64(Arc::clone(values)),
+            TensorStorage::Bool(values) => TensorStorage::Bool(Arc::clone(values)),
         };
         Ok(DenseTensor::from_typed_storage(meta, storage)?)
     }
@@ -68859,10 +68993,13 @@ impl FrankenTorchSession {
     /// The result is a non-differentiable leaf tensor.
     pub fn tensor_nonzero(&mut self, input: TensorNodeId) -> Result<TensorNodeId, AutogradError> {
         let dtype = self.tensor_dtype(input)?;
-        if !matches!(dtype, DType::F64 | DType::F32) {
+        if !matches!(
+            dtype,
+            DType::F64 | DType::F32 | DType::I32 | DType::I64 | DType::Bool
+        ) {
             return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
                 ft_dispatch::DispatchKeyError::IncompatibleSet {
-                    reason: "nonzero requires f32 or f64 tensors",
+                    reason: "nonzero requires f32, f64, i32, i64, or bool tensors",
                 },
             )));
         }
@@ -68957,38 +69094,60 @@ impl FrankenTorchSession {
             }
         }
 
-        // Serial fallback (scalar / non-contiguous / small): clone values then scan one thread.
-        let (values_f64, values_f32) = match dtype {
-            DType::F64 => (Some(self.tensor_values(input)?), None),
-            DType::F32 => (None, Some(self.tensor_values_f32(input)?)),
-            _ => unreachable!("dtype validated above"),
-        };
+        // Serial fallback (scalar / non-contiguous / small / discrete): read logical values then scan.
         let mut indices = Vec::new();
         let mut num_nonzero = 0usize;
-        if let Some(values) = values_f64 {
-            for (flat_idx, &val) in values.iter().enumerate().take(numel) {
-                if val != 0.0 || val.is_nan() {
-                    num_nonzero += 1;
-                    let mut remaining = flat_idx;
-                    for &s in &strides {
-                        let dim_idx = remaining / s;
-                        remaining %= s;
-                        indices.push(dim_idx as f64);
+        let mut push_nonzero = |flat_idx: usize| {
+            num_nonzero += 1;
+            let mut remaining = flat_idx;
+            for &s in &strides {
+                let dim_idx = remaining / s;
+                remaining %= s;
+                indices.push(dim_idx as f64);
+            }
+        };
+        match dtype {
+            DType::F64 => {
+                let values = self.tensor_values(input)?;
+                for (flat_idx, &val) in values.iter().enumerate().take(numel) {
+                    if val != 0.0 || val.is_nan() {
+                        push_nonzero(flat_idx);
                     }
                 }
             }
-        } else if let Some(values) = values_f32 {
-            for (flat_idx, &val) in values.iter().enumerate().take(numel) {
-                if val != 0.0 || val.is_nan() {
-                    num_nonzero += 1;
-                    let mut remaining = flat_idx;
-                    for &s in &strides {
-                        let dim_idx = remaining / s;
-                        remaining %= s;
-                        indices.push(dim_idx as f64);
+            DType::F32 => {
+                let values = self.tensor_values_f32(input)?;
+                for (flat_idx, &val) in values.iter().enumerate().take(numel) {
+                    if val != 0.0 || val.is_nan() {
+                        push_nonzero(flat_idx);
                     }
                 }
             }
+            DType::I32 => {
+                let values = self.tensor_values_i32(input)?;
+                for (flat_idx, &val) in values.iter().enumerate().take(numel) {
+                    if val != 0 {
+                        push_nonzero(flat_idx);
+                    }
+                }
+            }
+            DType::I64 => {
+                let values = self.tensor_values_i64(input)?;
+                for (flat_idx, &val) in values.iter().enumerate().take(numel) {
+                    if val != 0 {
+                        push_nonzero(flat_idx);
+                    }
+                }
+            }
+            DType::Bool => {
+                let values = self.tensor_values_bool(input)?;
+                for (flat_idx, &val) in values.iter().enumerate().take(numel) {
+                    if val {
+                        push_nonzero(flat_idx);
+                    }
+                }
+            }
+            _ => unreachable!("dtype validated above"),
         }
 
         // For 0-d inputs the stride loop pushes nothing, so we cannot
@@ -69008,17 +69167,16 @@ impl FrankenTorchSession {
         input: TensorNodeId,
     ) -> Result<Vec<TensorNodeId>, AutogradError> {
         let dtype = self.tensor_dtype(input)?;
-        let (values_f64, values_f32) = match dtype {
-            DType::F64 => (Some(self.tensor_values(input)?), None),
-            DType::F32 => (None, Some(self.tensor_values_f32(input)?)),
-            _ => {
-                return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
-                    ft_dispatch::DispatchKeyError::IncompatibleSet {
-                        reason: "nonzero requires f32 or f64 tensors",
-                    },
-                )));
-            }
-        };
+        if !matches!(
+            dtype,
+            DType::F64 | DType::F32 | DType::I32 | DType::I64 | DType::Bool
+        ) {
+            return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
+                ft_dispatch::DispatchKeyError::IncompatibleSet {
+                    reason: "nonzero requires f32, f64, i32, i64, or bool tensors",
+                },
+            )));
+        }
         let shape = self.tensor_shape(input)?;
         let ndim = shape.len();
 
@@ -69033,28 +69191,56 @@ impl FrankenTorchSession {
 
         let mut per_dim_indices: Vec<Vec<f64>> = vec![Vec::new(); ndim];
         let numel = Self::checked_shape_numel(&shape, "nonzero_as_tuple: shape volume overflow")?;
-        if let Some(values) = values_f64 {
-            for (flat_idx, &val) in values.iter().enumerate().take(numel) {
-                if val != 0.0 || val.is_nan() {
-                    let mut remaining = flat_idx;
-                    for (d, &s) in strides.iter().enumerate() {
-                        let dim_idx = remaining / s;
-                        remaining %= s;
-                        per_dim_indices[d].push(dim_idx as f64);
+        let mut push_nonzero = |flat_idx: usize| {
+            let mut remaining = flat_idx;
+            for (d, &s) in strides.iter().enumerate() {
+                let dim_idx = remaining / s;
+                remaining %= s;
+                per_dim_indices[d].push(dim_idx as f64);
+            }
+        };
+        match dtype {
+            DType::F64 => {
+                let values = self.tensor_values(input)?;
+                for (flat_idx, &val) in values.iter().enumerate().take(numel) {
+                    if val != 0.0 || val.is_nan() {
+                        push_nonzero(flat_idx);
                     }
                 }
             }
-        } else if let Some(values) = values_f32 {
-            for (flat_idx, &val) in values.iter().enumerate().take(numel) {
-                if val != 0.0 || val.is_nan() {
-                    let mut remaining = flat_idx;
-                    for (d, &s) in strides.iter().enumerate() {
-                        let dim_idx = remaining / s;
-                        remaining %= s;
-                        per_dim_indices[d].push(dim_idx as f64);
+            DType::F32 => {
+                let values = self.tensor_values_f32(input)?;
+                for (flat_idx, &val) in values.iter().enumerate().take(numel) {
+                    if val != 0.0 || val.is_nan() {
+                        push_nonzero(flat_idx);
                     }
                 }
             }
+            DType::I32 => {
+                let values = self.tensor_values_i32(input)?;
+                for (flat_idx, &val) in values.iter().enumerate().take(numel) {
+                    if val != 0 {
+                        push_nonzero(flat_idx);
+                    }
+                }
+            }
+            DType::I64 => {
+                let values = self.tensor_values_i64(input)?;
+                for (flat_idx, &val) in values.iter().enumerate().take(numel) {
+                    if val != 0 {
+                        push_nonzero(flat_idx);
+                    }
+                }
+            }
+            DType::Bool => {
+                let values = self.tensor_values_bool(input)?;
+                for (flat_idx, &val) in values.iter().enumerate().take(numel) {
+                    if val {
+                        push_nonzero(flat_idx);
+                    }
+                }
+            }
+            _ => unreachable!("dtype validated above"),
         }
 
         let mut result = Vec::with_capacity(ndim);
@@ -69174,10 +69360,25 @@ impl FrankenTorchSession {
                     Self::count_nonzero_bits_f32(&v) as f64
                 }
             },
+            DType::I32 => self
+                .tensor_values_i32(input)?
+                .into_iter()
+                .filter(|&v| v != 0)
+                .count() as f64,
+            DType::I64 => self
+                .tensor_values_i64(input)?
+                .into_iter()
+                .filter(|&v| v != 0)
+                .count() as f64,
+            DType::Bool => self
+                .tensor_values_bool(input)?
+                .into_iter()
+                .filter(|&v| v)
+                .count() as f64,
             _ => {
                 return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
                     ft_dispatch::DispatchKeyError::IncompatibleSet {
-                        reason: "count_nonzero requires f32 or f64 tensors",
+                        reason: "count_nonzero requires f32, f64, i32, i64, or bool tensors",
                     },
                 )));
             }
@@ -70546,6 +70747,7 @@ impl FrankenTorchSession {
                 if it.meta().is_contiguous() && mt.meta().is_contiguous() {
                     // mask -> bool in one parallel pass (native dtype, no f64 upcast).
                     let mask_true: Option<Vec<bool>> = match self.tensor_dtype(mask)? {
+                        DType::Bool => Some(mt.contiguous_values_bool()?.to_vec()),
                         DType::F32 => Some(
                             mt.contiguous_values_f32()?
                                 .par_iter()
@@ -70646,7 +70848,10 @@ impl FrankenTorchSession {
         // to the selected flat positions, identical to the previous custom-op
         // gradient. The old tensor_apply_function path upcast the result to f64.
         // frankentorch-u78p.
-        let mask_vals = self.tensor_values_lossy_f64(mask)?;
+        let mask_vals = self
+            .tensor_tape
+            .compact_tensor(mask)?
+            .contiguous_values_as_f64()?;
         let kept_idx: Vec<f64> = mask_vals
             .iter()
             .enumerate()
@@ -71355,8 +71560,8 @@ impl FrankenTorchSession {
                 },
             )));
         }
-        let (idx_vals, idx_meta) = self.tensor_values_meta(indices)?;
-        let idx_shape = idx_meta.shape().to_vec();
+        let idx_vals = self.read_index_tensor_values(indices)?;
+        let idx_shape = self.tensor_shape(indices)?;
         let total = idx_vals.len();
         let mut output = vec![0.0; total * num_classes];
         for (i, &idx) in idx_vals.iter().enumerate() {
@@ -74841,10 +75046,10 @@ impl FrankenTorchSession {
         let input_dtype = self.tensor_tape.dtype(input)?;
         let mask_dtype = self.tensor_tape.dtype(mask)?;
         let source_dtype = self.tensor_tape.dtype(source)?;
-        if mask_dtype != input_dtype || source_dtype != input_dtype {
+        if (mask_dtype != DType::Bool && mask_dtype != input_dtype) || source_dtype != input_dtype {
             return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Key(
                 ft_dispatch::DispatchKeyError::IncompatibleSet {
-                    reason: "masked_scatter requires input, mask, and source to share dtype",
+                    reason: "masked_scatter requires input and source to share dtype and mask to be bool or match input dtype",
                 },
             )));
         }
@@ -74859,10 +75064,12 @@ impl FrankenTorchSession {
             )));
         }
 
-        // Read the mask as f64 regardless of its float dtype — `values` is F64-only and
-        // ERRORED (UnsupportedDType(F32)) for an f32 mask (FT requires mask dtype == input
-        // dtype, so f32 input => f32 mask => crash). The mask is 0/1 so lossy f64 is exact.
-        let mask_vals = self.tensor_tape.values_lossy_f64(mask)?;
+        // Read the mask as f64 regardless of its dtype (Bool or matching float) after compacting
+        // any non-contiguous view. The mask predicate is truthy != 0.0.
+        let mask_vals = self
+            .tensor_tape
+            .compact_tensor(mask)?
+            .contiguous_values_as_f64()?;
         let shape = self.tensor_shape(input)?;
         let input_numel =
             Self::checked_shape_numel(&shape, "masked_scatter: input shape volume overflow")?;
@@ -105457,6 +105664,18 @@ impl Tensor {
         self.ctx.session.borrow().tensor_values_f32(self.node_id)
     }
 
+    pub fn values_i32(&self) -> Result<Vec<i32>, AutogradError> {
+        self.ctx.session.borrow().tensor_values_i32(self.node_id)
+    }
+
+    pub fn values_i64(&self) -> Result<Vec<i64>, AutogradError> {
+        self.ctx.session.borrow().tensor_values_i64(self.node_id)
+    }
+
+    pub fn values_bool(&self) -> Result<Vec<bool>, AutogradError> {
+        self.ctx.session.borrow().tensor_values_bool(self.node_id)
+    }
+
     pub fn item(&self) -> Result<f64, AutogradError> {
         self.ctx.session.borrow().tensor_item(self.node_id)
     }
@@ -105467,6 +105686,43 @@ impl Tensor {
             .session
             .borrow_mut()
             .tensor_to_dtype(self.node_id, dtype)?;
+        Ok(self.ctx.wrap(id))
+    }
+
+    pub fn int(&self) -> Result<Self, AutogradError> {
+        self.to_dtype(DType::I32)
+    }
+
+    pub fn long(&self) -> Result<Self, AutogradError> {
+        self.to_dtype(DType::I64)
+    }
+
+    pub fn bool(&self) -> Result<Self, AutogradError> {
+        self.to_dtype(DType::Bool)
+    }
+
+    pub fn float(&self) -> Result<Self, AutogradError> {
+        self.to_dtype(DType::F32)
+    }
+
+    pub fn double(&self) -> Result<Self, AutogradError> {
+        self.to_dtype(DType::F64)
+    }
+
+    pub fn half(&self) -> Result<Self, AutogradError> {
+        self.to_dtype(DType::F16)
+    }
+
+    pub fn bfloat16(&self) -> Result<Self, AutogradError> {
+        self.to_dtype(DType::BF16)
+    }
+
+    pub fn type_as(&self, other: &Self) -> Result<Self, AutogradError> {
+        let id = self
+            .ctx
+            .session
+            .borrow_mut()
+            .tensor_type_as(self.node_id, other.node_id)?;
         Ok(self.ctx.wrap(id))
     }
 
@@ -168777,12 +169033,49 @@ mod tests {
     }
 
     #[test]
-    fn tensor_to_dtype_rejects_int_target() {
+    fn tensor_to_dtype_discrete_targets_and_rejects_unsupported() {
         let mut s = FrankenTorchSession::new(ExecutionMode::Strict);
-        let a = s.tensor_variable(vec![1.0, 2.0], vec![2], false).unwrap();
-        assert!(s.tensor_to_dtype(a, DType::I32).is_err());
-        assert!(s.tensor_to_dtype(a, DType::I64).is_err());
-        assert!(s.tensor_to_dtype(a, DType::Bool).is_err());
+        let a = s
+            .tensor_variable(vec![-2.9, 0.0, 1.7], vec![3], true)
+            .unwrap();
+
+        let as_i32 = s.tensor_to_dtype(a, DType::I32).unwrap();
+        assert_eq!(s.tensor_dtype(as_i32).unwrap(), DType::I32);
+        assert_eq!(s.tensor_values_i32(as_i32).unwrap(), vec![-2, 0, 1]);
+        assert!(!s.tensor_requires_grad(as_i32).unwrap());
+        assert_eq!(s.tensor_to_dtype(as_i32, DType::I32).unwrap(), as_i32);
+
+        let as_i64 = s.tensor_to_dtype(a, DType::I64).unwrap();
+        assert_eq!(s.tensor_dtype(as_i64).unwrap(), DType::I64);
+        assert_eq!(s.tensor_values_i64(as_i64).unwrap(), vec![-2, 0, 1]);
+        assert!(!s.tensor_requires_grad(as_i64).unwrap());
+        assert_eq!(s.tensor_to_dtype(as_i64, DType::I64).unwrap(), as_i64);
+
+        let as_bool = s.tensor_to_dtype(a, DType::Bool).unwrap();
+        assert_eq!(s.tensor_dtype(as_bool).unwrap(), DType::Bool);
+        assert_eq!(
+            s.tensor_values_bool(as_bool).unwrap(),
+            vec![true, false, true]
+        );
+        assert!(!s.tensor_requires_grad(as_bool).unwrap());
+        assert_eq!(s.tensor_to_dtype(as_bool, DType::Bool).unwrap(), as_bool);
+
+        for unsupported in [
+            DType::QInt8,
+            DType::QUInt8,
+            DType::Complex64,
+            DType::Complex128,
+        ] {
+            assert!(
+                matches!(
+                    s.tensor_to_dtype(a, unsupported),
+                    Err(AutogradError::DenseTensor(
+                        ft_core::DenseTensorError::UnsupportedDType(dt)
+                    )) if dt == unsupported
+                ),
+                "expected UnsupportedDType({unsupported:?})"
+            );
+        }
     }
 
     #[test]
@@ -180365,46 +180658,55 @@ mod tests {
     fn test_tensor_int_long() {
         let mut s = FrankenTorchSession::new(ExecutionMode::Strict);
         let x = s
-            .tensor_variable(vec![1.5, 2.7, 3.1], vec![3], false)
+            .tensor_variable(vec![-2.9, 1.5, 2.7, 3.1], vec![4], true)
             .unwrap();
-        let int_result = s.tensor_int(x);
-        let long_result = s.tensor_long(x);
-        assert!(
-            matches!(
-                int_result,
-                Err(AutogradError::DenseTensor(
-                    ft_core::DenseTensorError::UnsupportedDType(DType::I32)
-                ))
-            ),
-            "tensor_int should exist and return UnsupportedDType(I32) until tape-level I32 conversion lands"
+        let as_int = s.tensor_int(x).unwrap();
+        let as_long = s.tensor_long(x).unwrap();
+
+        assert_eq!(s.tensor_dtype(as_int).unwrap(), DType::I32);
+        assert_eq!(s.tensor_shape(as_int).unwrap(), vec![4]);
+        assert_eq!(s.tensor_values_i32(as_int).unwrap(), vec![-2, 1, 2, 3]);
+        assert!(!s.tensor_requires_grad(as_int).unwrap());
+        assert!(s.tensor_grad_fn(as_int).unwrap().is_none());
+
+        assert_eq!(s.tensor_dtype(as_long).unwrap(), DType::I64);
+        assert_eq!(s.tensor_shape(as_long).unwrap(), vec![4]);
+        assert_eq!(s.tensor_values_i64(as_long).unwrap(), vec![-2, 1, 2, 3]);
+        assert!(!s.tensor_requires_grad(as_long).unwrap());
+        assert!(s.tensor_grad_fn(as_long).unwrap().is_none());
+
+        // Same-dtype alias returns the existing node unchanged.
+        assert_eq!(s.tensor_int(as_int).unwrap(), as_int);
+        assert_eq!(s.tensor_long(as_long).unwrap(), as_long);
+        let type_as_long = s.tensor_type_as(x, as_long).unwrap();
+        assert_eq!(s.tensor_dtype(type_as_long).unwrap(), DType::I64);
+        assert_eq!(
+            s.tensor_values_i64(type_as_long).unwrap(),
+            vec![-2, 1, 2, 3]
         );
-        assert!(
-            matches!(
-                long_result,
-                Err(AutogradError::DenseTensor(
-                    ft_core::DenseTensorError::UnsupportedDType(DType::I64)
-                ))
-            ),
-            "tensor_long should exist and return UnsupportedDType(I64) until tape-level I64 conversion lands"
-        );
+        assert_eq!(s.tensor_type_as(as_long, as_long).unwrap(), as_long);
     }
 
     #[test]
     fn test_tensor_bool() {
         let mut s = FrankenTorchSession::new(ExecutionMode::Strict);
         let x = s
-            .tensor_variable(vec![0.0, 1.0, 2.0], vec![3], false)
+            .tensor_variable(
+                vec![0.0, -0.0, 1.0, -2.5, f64::NAN, f64::INFINITY],
+                vec![6],
+                true,
+            )
             .unwrap();
-        let bool_result = s.tensor_bool(x);
-        assert!(
-            matches!(
-                bool_result,
-                Err(AutogradError::DenseTensor(
-                    ft_core::DenseTensorError::UnsupportedDType(DType::Bool)
-                ))
-            ),
-            "tensor_bool should exist and return UnsupportedDType(Bool) until tape-level Bool conversion lands"
+        let as_bool = s.tensor_bool(x).unwrap();
+        assert_eq!(s.tensor_dtype(as_bool).unwrap(), DType::Bool);
+        assert_eq!(s.tensor_shape(as_bool).unwrap(), vec![6]);
+        assert_eq!(
+            s.tensor_values_bool(as_bool).unwrap(),
+            vec![false, false, true, true, true, true]
         );
+        assert!(!s.tensor_requires_grad(as_bool).unwrap());
+        assert!(s.tensor_grad_fn(as_bool).unwrap().is_none());
+        assert_eq!(s.tensor_bool(as_bool).unwrap(), as_bool);
     }
 
     #[test]

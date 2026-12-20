@@ -4730,7 +4730,9 @@ impl TensorTape {
     }
 
     pub fn leaf_tensor(&mut self, tensor: DenseTensor, requires_grad: bool) -> TensorNodeId {
-        let effective_requires_grad = requires_grad && self.grad_enabled;
+        let dtype = tensor.meta().dtype();
+        let effective_requires_grad =
+            requires_grad && self.grad_enabled && (dtype.is_floating_point() || dtype.is_complex());
         let id = TensorNodeId(self.nodes.len());
         self.nodes.push(TensorNode {
             tensor,
@@ -4738,6 +4740,33 @@ impl TensorTape {
             op: TensorNodeOp::Leaf,
         });
         id
+    }
+
+    pub fn leaf_i32(
+        &mut self,
+        values: Vec<i32>,
+        shape: Vec<usize>,
+    ) -> Result<TensorNodeId, AutogradError> {
+        let tensor = DenseTensor::from_contiguous_values_i32(values, shape, Device::Cpu)?;
+        Ok(self.leaf_tensor(tensor, false))
+    }
+
+    pub fn leaf_i64(
+        &mut self,
+        values: Vec<i64>,
+        shape: Vec<usize>,
+    ) -> Result<TensorNodeId, AutogradError> {
+        let tensor = DenseTensor::from_contiguous_values_i64(values, shape, Device::Cpu)?;
+        Ok(self.leaf_tensor(tensor, false))
+    }
+
+    pub fn leaf_bool(
+        &mut self,
+        values: Vec<bool>,
+        shape: Vec<usize>,
+    ) -> Result<TensorNodeId, AutogradError> {
+        let tensor = DenseTensor::from_contiguous_values_bool(values, shape, Device::Cpu)?;
+        Ok(self.leaf_tensor(tensor, false))
     }
 
     /// Read the tensor's logical elements into compact, offset-zero storage.
@@ -4954,6 +4983,33 @@ impl TensorTape {
         Ok(self.node(node)?.tensor.contiguous_values_f32()?.to_vec())
     }
 
+    pub fn values_i32(&self, node: TensorNodeId) -> Result<Vec<i32>, AutogradError> {
+        let tensor = &self.node(node)?.tensor;
+        if tensor.meta().is_contiguous() {
+            Ok(tensor.contiguous_values_i32()?.to_vec())
+        } else {
+            Ok(tensor.to_contiguous()?.contiguous_values_i32()?.to_vec())
+        }
+    }
+
+    pub fn values_i64(&self, node: TensorNodeId) -> Result<Vec<i64>, AutogradError> {
+        let tensor = &self.node(node)?.tensor;
+        if tensor.meta().is_contiguous() {
+            Ok(tensor.contiguous_values_i64()?.to_vec())
+        } else {
+            Ok(tensor.to_contiguous()?.contiguous_values_i64()?.to_vec())
+        }
+    }
+
+    pub fn values_bool(&self, node: TensorNodeId) -> Result<Vec<bool>, AutogradError> {
+        let tensor = &self.node(node)?.tensor;
+        if tensor.meta().is_contiguous() {
+            Ok(tensor.contiguous_values_bool()?.to_vec())
+        } else {
+            Ok(tensor.to_contiguous()?.contiguous_values_bool()?.to_vec())
+        }
+    }
+
     /// Borrowed view of a contiguous f32 node's values — the zero-copy counterpart
     /// of [`Self::values_f32`]. Errors (like `values_f32`) if the node is not
     /// contiguous f32. Lets a read-only consumer (e.g. an inference-only int8 GEMM
@@ -4981,45 +5037,27 @@ impl TensorTape {
         if input_dtype == DType::F32 {
             return Ok(input);
         }
-        if !matches!(input_dtype, DType::F64 | DType::F16 | DType::BF16) {
+        if !matches!(
+            input_dtype,
+            DType::F64 | DType::F16 | DType::BF16 | DType::I32 | DType::I64 | DType::Bool
+        ) {
             return Err(AutogradError::DenseTensor(
                 ft_core::DenseTensorError::UnsupportedDType(input_dtype),
             ));
         }
-        let requires_grad = input_node.requires_grad && self.grad_enabled;
-        let meta = input_node.tensor.meta().clone();
-        let compact = if meta.is_contiguous() {
-            None
-        } else {
-            Some(self.compact_tensor(input)?)
-        };
-        let tensor = compact.as_ref().unwrap_or(&input_node.tensor);
-        let f32_values: Vec<f32> = match input_dtype {
-            DType::F16 => tensor
-                .contiguous_values_f16()?
-                .iter()
-                .map(|v| v.to_f32())
-                .collect(),
-            DType::BF16 => tensor
-                .contiguous_values_bf16()?
-                .iter()
-                .map(|v| v.to_f32())
-                .collect(),
-            _ => tensor
-                .contiguous_values()?
-                .iter()
-                .map(|&v| v as f32)
-                .collect(),
-        };
+        let differentiable = input_dtype.is_floating_point();
+        let requires_grad = differentiable && input_node.requires_grad && self.grad_enabled;
+        let tensor = input_node.tensor.to_dtype(DType::F32)?;
 
         let out = TensorNodeId(self.nodes.len());
         self.nodes.push(TensorNode {
-            tensor: DenseTensor::from_typed_storage(
-                TensorMeta::from_shape(meta.shape().to_vec(), DType::F32, meta.device()),
-                TensorStorage::F32(Arc::new(f32_values)),
-            )?,
+            tensor,
             requires_grad,
-            op: TensorNodeOp::CastF32 { input },
+            op: if differentiable {
+                TensorNodeOp::CastF32 { input }
+            } else {
+                TensorNodeOp::Leaf
+            },
         });
 
         Ok(out)
@@ -5031,38 +5069,40 @@ impl TensorTape {
         if input_dtype == DType::F64 {
             return Ok(input);
         }
-        if !matches!(input_dtype, DType::F32 | DType::F16 | DType::BF16) {
+        if !matches!(
+            input_dtype,
+            DType::F32 | DType::F16 | DType::BF16 | DType::I32 | DType::I64 | DType::Bool
+        ) {
             return Err(AutogradError::DenseTensor(
                 ft_core::DenseTensorError::UnsupportedDType(input_dtype),
             ));
         }
-        let requires_grad = input_node.requires_grad && self.grad_enabled;
-        let meta = input_node.tensor.meta().clone();
-        let f64_values = if meta.is_contiguous() {
-            input_node.tensor.contiguous_values_as_f64()?
-        } else {
-            self.compact_tensor(input)?.contiguous_values_as_f64()?
-        };
+        let differentiable = input_dtype.is_floating_point();
+        let requires_grad = differentiable && input_node.requires_grad && self.grad_enabled;
+        let tensor = input_node.tensor.to_dtype(DType::F64)?;
 
         let out = TensorNodeId(self.nodes.len());
         self.nodes.push(TensorNode {
-            tensor: DenseTensor::from_typed_storage(
-                TensorMeta::from_shape(meta.shape().to_vec(), DType::F64, meta.device()),
-                TensorStorage::F64(Arc::new(f64_values)),
-            )?,
+            tensor,
             requires_grad,
-            op: TensorNodeOp::CastF64 { input },
+            op: if differentiable {
+                TensorNodeOp::CastF64 { input }
+            } else {
+                TensorNodeOp::Leaf
+            },
         });
 
         Ok(out)
     }
 
-    /// Cast a floating-point tensor to a half-precision dtype (F16 or BF16).
+    /// Cast a floating-point or discrete tensor to a half-precision dtype (F16 or BF16).
     ///
-    /// Accepts F32, F64, F16, or BF16 inputs and returns the input unchanged
-    /// when it already matches the target. The cast is differentiable: backward treats it as the
-    /// identity (gradients flow in f64), matching PyTorch's `_to_copy`
-    /// behavior. Non-floating inputs surface `UnsupportedDType`.
+    /// Returns the input unchanged when it already matches the target. For
+    /// floating-point sources, backward treats the cast as the identity
+    /// (gradients flow in f64), matching PyTorch's `_to_copy` behavior. For
+    /// discrete sources (`I32`, `I64`, `Bool`), the result is detached
+    /// (`requires_grad = false`, `Leaf`). Quantized/complex sources surface
+    /// `UnsupportedDType`.
     fn cast_to_half(
         &mut self,
         input: TensorNodeId,
@@ -5076,26 +5116,30 @@ impl TensorTape {
         }
         if !matches!(
             input_dtype,
-            DType::F64 | DType::F32 | DType::F16 | DType::BF16
+            DType::F64
+                | DType::F32
+                | DType::F16
+                | DType::BF16
+                | DType::I32
+                | DType::I64
+                | DType::Bool
         ) {
             return Err(AutogradError::DenseTensor(
                 ft_core::DenseTensorError::UnsupportedDType(input_dtype),
             ));
         }
-        let f64_values = if input_node.tensor.meta().is_contiguous() {
-            input_node.tensor.contiguous_values_as_f64()?
-        } else {
-            self.compact_tensor(input)?.contiguous_values_as_f64()?
-        };
-        let requires_grad = input_node.requires_grad && self.grad_enabled;
-        let meta = input_node.tensor.meta().clone();
-        let out_meta = TensorMeta::from_shape(meta.shape().to_vec(), target, meta.device());
-        let tensor = Self::tensor_from_f64_values(out_meta, f64_values)?;
+        let differentiable = input_dtype.is_floating_point();
+        let requires_grad = differentiable && input_node.requires_grad && self.grad_enabled;
+        let tensor = input_node.tensor.to_dtype(target)?;
 
         let out = TensorNodeId(self.nodes.len());
-        let op = match target {
-            DType::F16 => TensorNodeOp::CastF16 { input },
-            _ => TensorNodeOp::CastBF16 { input },
+        let op = if !differentiable {
+            TensorNodeOp::Leaf
+        } else {
+            match target {
+                DType::F16 => TensorNodeOp::CastF16 { input },
+                _ => TensorNodeOp::CastBF16 { input },
+            }
         };
         self.nodes.push(TensorNode {
             tensor,
@@ -5106,20 +5150,95 @@ impl TensorTape {
         Ok(out)
     }
 
-    /// Cast a floating-point tensor to F16. See [`TensorTape::cast_to_half`].
+    /// Cast a floating-point or discrete tensor to F16. See [`TensorTape::cast_to_half`].
     pub fn to_f16(&mut self, input: TensorNodeId) -> Result<TensorNodeId, AutogradError> {
         self.cast_to_half(input, DType::F16)
     }
 
-    /// Cast a floating-point tensor to BF16. See [`TensorTape::cast_to_half`].
+    /// Cast a floating-point or discrete tensor to BF16. See [`TensorTape::cast_to_half`].
     pub fn to_bf16(&mut self, input: TensorNodeId) -> Result<TensorNodeId, AutogradError> {
         self.cast_to_half(input, DType::BF16)
     }
 
-    /// Cast a tensor to the given dtype. Supports F32, F64, F16, and BF16
-    /// targets (floating-point casts are differentiable; backward is the
-    /// identity). Returns the input unchanged if already the target dtype.
-    /// Returns an error for integer, bool, complex, or quantized targets.
+    /// Cast a tensor to a non-differentiable discrete dtype (`I32`, `I64`, or `Bool`).
+    ///
+    /// Returns the input node unchanged when it already matches `target`
+    /// (preserving strides, storage offset, and storage identity). Otherwise
+    /// converts logical elements with full integer precision and detaches the
+    /// output from autograd (`requires_grad = false`, `TensorNodeOp::Leaf`) so
+    /// gradients cannot cross a discrete cast.
+    fn cast_to_discrete(
+        &mut self,
+        input: TensorNodeId,
+        target: DType,
+    ) -> Result<TensorNodeId, AutogradError> {
+        debug_assert!(matches!(target, DType::I32 | DType::I64 | DType::Bool));
+        let input_node = self.node(input)?;
+        let input_dtype = input_node.tensor.meta().dtype();
+        if input_dtype == target {
+            return Ok(input);
+        }
+        let allowed_source = match target {
+            DType::Bool => matches!(
+                input_dtype,
+                DType::F64
+                    | DType::F32
+                    | DType::F16
+                    | DType::BF16
+                    | DType::I32
+                    | DType::I64
+                    | DType::Bool
+                    | DType::Complex64
+                    | DType::Complex128
+            ),
+            _ => matches!(
+                input_dtype,
+                DType::F64
+                    | DType::F32
+                    | DType::F16
+                    | DType::BF16
+                    | DType::I32
+                    | DType::I64
+                    | DType::Bool
+            ),
+        };
+        if !allowed_source {
+            return Err(AutogradError::DenseTensor(
+                ft_core::DenseTensorError::UnsupportedDType(input_dtype),
+            ));
+        }
+        let tensor = input_node.tensor.to_dtype(target)?;
+        let out = TensorNodeId(self.nodes.len());
+        self.nodes.push(TensorNode {
+            tensor,
+            requires_grad: false,
+            op: TensorNodeOp::Leaf,
+        });
+        Ok(out)
+    }
+
+    /// Cast a tensor to I32 (detached, non-differentiable).
+    pub fn to_i32(&mut self, input: TensorNodeId) -> Result<TensorNodeId, AutogradError> {
+        self.cast_to_discrete(input, DType::I32)
+    }
+
+    /// Cast a tensor to I64 (detached, non-differentiable).
+    pub fn to_i64(&mut self, input: TensorNodeId) -> Result<TensorNodeId, AutogradError> {
+        self.cast_to_discrete(input, DType::I64)
+    }
+
+    /// Cast a tensor to Bool (detached, non-differentiable).
+    pub fn to_bool(&mut self, input: TensorNodeId) -> Result<TensorNodeId, AutogradError> {
+        self.cast_to_discrete(input, DType::Bool)
+    }
+
+    /// Cast a tensor to the given dtype. Supports floating-point (`F32`, `F64`,
+    /// `F16`, `BF16`) and discrete (`I32`, `I64`, `Bool`) targets.
+    /// Floating-point-to-floating-point casts are differentiable (identity
+    /// backward); casts to or from discrete targets stop gradient tracking
+    /// (`requires_grad = false`, detached leaf). Returns the input unchanged
+    /// when it already has the target dtype. Complex and quantized targets
+    /// surface `UnsupportedDType`.
     pub fn to_dtype(
         &mut self,
         input: TensorNodeId,
@@ -5130,6 +5249,9 @@ impl TensorTape {
             DType::F64 => self.to_f64(input),
             DType::F16 => self.to_f16(input),
             DType::BF16 => self.to_bf16(input),
+            DType::I32 => self.to_i32(input),
+            DType::I64 => self.to_i64(input),
+            DType::Bool => self.to_bool(input),
             other => Err(AutogradError::DenseTensor(
                 ft_core::DenseTensorError::UnsupportedDType(other),
             )),
@@ -5210,6 +5332,12 @@ impl TensorTape {
                             .map(|value| value * scalar)
                             .collect(),
                     ))
+                }
+                other
+                @ (TensorStorage::I32(_) | TensorStorage::I64(_) | TensorStorage::Bool(_)) => {
+                    return Err(AutogradError::DenseTensor(
+                        DenseTensorError::UnsupportedDType(other.dtype()),
+                    ));
                 }
             };
             (
@@ -9063,10 +9191,70 @@ impl TensorTape {
                             .map_err(|e| AutogradError::Dispatch(e.into()))?;
                     Self::reduction_values_storage(dt, values)
                 }
+                DType::I32 | DType::I64 | DType::Bool => {
+                    let shape = meta.shape();
+                    if dim >= shape.len() {
+                        return Err(AutogradError::Dispatch(ft_dispatch::DispatchError::Kernel(
+                            ft_kernel_cpu::KernelError::InvalidDimension {
+                                dim,
+                                ndim: shape.len(),
+                            },
+                        )));
+                    }
+                    let dim_size = shape[dim];
+                    let dim_size_i = isize::try_from(dim_size).map_err(|_| {
+                        AutogradError::Dispatch(
+                            DispatchKeyError::IncompatibleSet {
+                                reason: "index_select dimension exceeds isize",
+                            }
+                            .into(),
+                        )
+                    })?;
+                    let mut norm_idx = Vec::with_capacity(indices.len());
+                    for &raw in indices {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let idx_i = raw as isize;
+                        if !raw.is_finite()
+                            || raw.fract() != 0.0
+                            || idx_i < 0
+                            || idx_i >= dim_size_i
+                        {
+                            return Err(AutogradError::Dispatch(
+                                DispatchKeyError::IncompatibleSet {
+                                    reason: "index_select index out of bounds",
+                                }
+                                .into(),
+                            ));
+                        }
+                        #[allow(clippy::cast_sign_loss)]
+                        norm_idx.push(idx_i as usize);
+                    }
+                    let outer: usize = shape[..dim].iter().product();
+                    let inner: usize = shape[dim + 1..].iter().product();
+                    macro_rules! gather_discrete {
+                        ($slice:expr, $variant:ident) => {{
+                            let src = $slice;
+                            let mut out = Vec::with_capacity(outer * norm_idx.len() * inner);
+                            for o in 0..outer {
+                                for &pos in &norm_idx {
+                                    let base = (o * dim_size + pos) * inner;
+                                    out.extend_from_slice(&src[base..base + inner]);
+                                }
+                            }
+                            TensorStorage::$variant(Arc::new(out))
+                        }};
+                    }
+                    match meta.dtype() {
+                        DType::I32 => gather_discrete!(tensor.contiguous_values_i32()?, I32),
+                        DType::I64 => gather_discrete!(tensor.contiguous_values_i64()?, I64),
+                        DType::Bool => gather_discrete!(tensor.contiguous_values_bool()?, Bool),
+                        _ => unreachable!(),
+                    }
+                }
                 _ => {
                     return Err(AutogradError::Dispatch(
                         DispatchKeyError::IncompatibleSet {
-                            reason: "index_select requires f32, f64, f16, or bf16 tensors",
+                            reason: "index_select requires f32, f64, f16, bf16, i32, i64, or bool tensors",
                         }
                         .into(),
                     ));
@@ -9166,10 +9354,76 @@ impl TensorTape {
                     .map_err(|e| AutogradError::Dispatch(e.into()))?;
                     Self::reduction_values_storage(dt, values)
                 }
+                DType::I32 | DType::I64 | DType::Bool => {
+                    let compact = input_node.tensor.to_contiguous()?;
+                    let in_shape = meta.shape();
+                    if dim >= in_shape.len() || index_shape.len() != in_shape.len() {
+                        return Err(AutogradError::Dispatch(
+                            DispatchKeyError::IncompatibleSet {
+                                reason: "gather requires index rank to match input rank",
+                            }
+                            .into(),
+                        ));
+                    }
+                    let dim_size = in_shape[dim];
+                    let dim_size_i = isize::try_from(dim_size).map_err(|_| {
+                        AutogradError::Dispatch(
+                            DispatchKeyError::IncompatibleSet {
+                                reason: "gather dimension exceeds isize",
+                            }
+                            .into(),
+                        )
+                    })?;
+                    let in_strides = ft_core::contiguous_strides(in_shape);
+                    let out_strides = ft_core::contiguous_strides(&index_shape);
+                    let out_numel: usize = index_shape.iter().product();
+                    macro_rules! gather_typed {
+                        ($src:expr, $variant:ident) => {{
+                            let src = $src;
+                            let mut out = Vec::with_capacity(out_numel);
+                            for flat in 0..out_numel {
+                                let mut rem = flat;
+                                let mut src_flat = 0usize;
+                                for d in 0..index_shape.len() {
+                                    let coord = rem / out_strides[d];
+                                    rem %= out_strides[d];
+                                    let in_coord = if d == dim {
+                                        #[allow(clippy::cast_possible_truncation)]
+                                        let idx_i = index[flat] as isize;
+                                        if idx_i < -dim_size_i || idx_i >= dim_size_i {
+                                            return Err(AutogradError::Dispatch(
+                                                DispatchKeyError::IncompatibleSet {
+                                                    reason: "gather index out of bounds",
+                                                }
+                                                .into(),
+                                            ));
+                                        }
+                                        if idx_i < 0 {
+                                            (dim_size_i + idx_i) as usize
+                                        } else {
+                                            idx_i as usize
+                                        }
+                                    } else {
+                                        coord
+                                    };
+                                    src_flat += in_coord * in_strides[d];
+                                }
+                                out.push(src[src_flat]);
+                            }
+                            TensorStorage::$variant(Arc::new(out))
+                        }};
+                    }
+                    match meta.dtype() {
+                        DType::I32 => gather_typed!(compact.contiguous_values_i32()?, I32),
+                        DType::I64 => gather_typed!(compact.contiguous_values_i64()?, I64),
+                        DType::Bool => gather_typed!(compact.contiguous_values_bool()?, Bool),
+                        _ => unreachable!(),
+                    }
+                }
                 _ => {
                     return Err(AutogradError::Dispatch(
                         DispatchKeyError::IncompatibleSet {
-                            reason: "gather requires f32, f64, f16, or bf16 tensors",
+                            reason: "gather requires f32, f64, f16, bf16, i32, i64, or bool tensors",
                         }
                         .into(),
                     ));
@@ -10569,10 +10823,11 @@ impl TensorTape {
                     .into(),
                 ));
             }
-            if cond_meta.dtype() != x_meta.dtype() || y_meta.dtype() != x_meta.dtype() {
+            let cond_ok = cond_meta.dtype() == DType::Bool || cond_meta.dtype() == x_meta.dtype();
+            if !cond_ok || y_meta.dtype() != x_meta.dtype() {
                 return Err(AutogradError::Dispatch(
                     DispatchKeyError::IncompatibleSet {
-                        reason: "where requires condition, x, and y to have matching dtypes",
+                        reason: "where requires y to match x dtype and condition to be bool or match x dtype",
                     }
                     .into(),
                 ));
@@ -10585,22 +10840,69 @@ impl TensorTape {
                     .into(),
                 ));
             }
-            let requires_grad = (x_node.requires_grad || y_node.requires_grad) && self.grad_enabled;
-            let cond_values = cond_node.tensor.contiguous_values_as_f64()?;
-            let x_values = x_node.tensor.contiguous_values_as_f64()?;
-            let y_values = y_node.tensor.contiguous_values_as_f64()?;
             let output_shape = x_meta.shape().to_vec();
             let output_dtype = x_meta.dtype();
             let output_device = x_meta.device();
-            let meta =
-                ft_core::TensorMeta::from_shape(output_shape.clone(), output_dtype, output_device);
-            let values = where_tensor_contiguous_f64(&cond_values, &x_values, &y_values, &meta)
-                .map_err(|e| AutogradError::Dispatch(e.into()))?;
-            // where is a pure selection (picks x or y elementwise), so narrowing
-            // the f64 result back to the input dtype is lossless. This preserves
-            // f16/bf16 (torch where(f16) -> f16) in addition to f32/f64, which the
-            // old match upcast to f64 via its catch-all. frankentorch-u78p.
-            let storage = Self::reduction_values_storage(output_dtype, values);
+            let cond_compact = cond_node.tensor.to_contiguous()?;
+            let x_compact = x_node.tensor.to_contiguous()?;
+            let y_compact = y_node.tensor.to_contiguous()?;
+            let requires_grad = output_dtype.is_floating_point()
+                && (x_node.requires_grad || y_node.requires_grad)
+                && self.grad_enabled;
+            let storage = match output_dtype {
+                DType::I32 | DType::I64 | DType::Bool => {
+                    let cond_bools: Vec<bool> = match cond_compact.typed_storage() {
+                        TensorStorage::Bool(v) => v.as_ref().clone(),
+                        _ => cond_compact
+                            .contiguous_values_as_f64()?
+                            .into_iter()
+                            .map(|c| c != 0.0)
+                            .collect(),
+                    };
+                    macro_rules! select_discrete {
+                        ($xs:expr, $ys:expr, $variant:ident) => {{
+                            let out = cond_bools
+                                .iter()
+                                .zip($xs.iter().zip($ys.iter()))
+                                .map(|(&c, (&xv, &yv))| if c { xv } else { yv })
+                                .collect();
+                            TensorStorage::$variant(Arc::new(out))
+                        }};
+                    }
+                    match output_dtype {
+                        DType::I32 => select_discrete!(
+                            x_compact.contiguous_values_i32()?,
+                            y_compact.contiguous_values_i32()?,
+                            I32
+                        ),
+                        DType::I64 => select_discrete!(
+                            x_compact.contiguous_values_i64()?,
+                            y_compact.contiguous_values_i64()?,
+                            I64
+                        ),
+                        DType::Bool => select_discrete!(
+                            x_compact.contiguous_values_bool()?,
+                            y_compact.contiguous_values_bool()?,
+                            Bool
+                        ),
+                        _ => unreachable!(),
+                    }
+                }
+                _ => {
+                    let cond_values = cond_compact.contiguous_values_as_f64()?;
+                    let x_values = x_compact.contiguous_values_as_f64()?;
+                    let y_values = y_compact.contiguous_values_as_f64()?;
+                    let meta = ft_core::TensorMeta::from_shape(
+                        output_shape.clone(),
+                        output_dtype,
+                        output_device,
+                    );
+                    let values =
+                        where_tensor_contiguous_f64(&cond_values, &x_values, &y_values, &meta)
+                            .map_err(|e| AutogradError::Dispatch(e.into()))?;
+                    Self::reduction_values_storage(output_dtype, values)
+                }
+            };
             let output_dtype = storage.dtype();
             (
                 storage,
@@ -10618,7 +10920,11 @@ impl TensorTape {
                 storage,
             )?,
             requires_grad,
-            op: TensorNodeOp::Where { condition, x, y },
+            op: if requires_grad {
+                TensorNodeOp::Where { condition, x, y }
+            } else {
+                TensorNodeOp::Leaf
+            },
         });
         Ok(out)
     }
@@ -11628,6 +11934,21 @@ impl TensorTape {
                 meta.shape(),
                 perm,
             )?)),
+            TensorStorage::I32(values) => TensorStorage::I32(Arc::new(Self::permute_slice(
+                Self::checked_storage_slice(values, start, end)?,
+                meta.shape(),
+                perm,
+            )?)),
+            TensorStorage::I64(values) => TensorStorage::I64(Arc::new(Self::permute_slice(
+                Self::checked_storage_slice(values, start, end)?,
+                meta.shape(),
+                perm,
+            )?)),
+            TensorStorage::Bool(values) => TensorStorage::Bool(Arc::new(Self::permute_slice(
+                Self::checked_storage_slice(values, start, end)?,
+                meta.shape(),
+                perm,
+            )?)),
         })
     }
 
@@ -12009,6 +12330,21 @@ impl TensorTape {
                 &src_index_for_output,
             )?)),
             TensorStorage::QUInt8(values) => TensorStorage::QUInt8(Arc::new(Self::map_slice(
+                values,
+                output_len,
+                &src_index_for_output,
+            )?)),
+            TensorStorage::I32(values) => TensorStorage::I32(Arc::new(Self::map_slice(
+                values,
+                output_len,
+                &src_index_for_output,
+            )?)),
+            TensorStorage::I64(values) => TensorStorage::I64(Arc::new(Self::map_slice(
+                values,
+                output_len,
+                &src_index_for_output,
+            )?)),
+            TensorStorage::Bool(values) => TensorStorage::Bool(Arc::new(Self::map_slice(
                 values,
                 output_len,
                 &src_index_for_output,
@@ -15248,7 +15584,10 @@ impl TensorTape {
                 }
                 TensorNodeOp::Where { condition, x, y } => {
                     // Gradient flows to x where condition is true, to y where condition is false
-                    let cond_vals = self.nodes[condition.0].tensor.contiguous_values_as_f64()?;
+                    let cond_vals = self.nodes[condition.0]
+                        .tensor
+                        .to_contiguous()?
+                        .contiguous_values_as_f64()?;
                     let numel = incoming.len();
                     Self::ensure_tensor_len(condition, numel, cond_vals.len())?;
 
@@ -19334,7 +19673,8 @@ impl TensorTape {
                     // backward and the forward selection itself.
                     let cond_vals = self.nodes[condition.0]
                         .tensor
-                        .contiguous_values_as_f64()
+                        .to_contiguous()
+                        .and_then(|t| t.contiguous_values_as_f64())
                         .map_err(AutogradError::DenseTensor)?;
                     let shape = self.nodes[node_id.0].tensor.meta().shape().to_vec();
                     let mask: Vec<f64> = cond_vals
@@ -22082,6 +22422,15 @@ impl TensorTape {
             TensorStorage::QUInt8(values) => {
                 TensorStorage::QUInt8(Arc::new(Self::flip_slice(values, shape, dims)?))
             }
+            TensorStorage::I32(values) => {
+                TensorStorage::I32(Arc::new(Self::flip_slice(values, shape, dims)?))
+            }
+            TensorStorage::I64(values) => {
+                TensorStorage::I64(Arc::new(Self::flip_slice(values, shape, dims)?))
+            }
+            TensorStorage::Bool(values) => {
+                TensorStorage::Bool(Arc::new(Self::flip_slice(values, shape, dims)?))
+            }
         })
     }
 
@@ -22212,6 +22561,24 @@ impl TensorTape {
                 repeats,
                 output_shape,
             )?)),
+            TensorStorage::I32(values) => TensorStorage::I32(Arc::new(Self::repeat_slice(
+                values,
+                repeat_shape,
+                repeats,
+                output_shape,
+            )?)),
+            TensorStorage::I64(values) => TensorStorage::I64(Arc::new(Self::repeat_slice(
+                values,
+                repeat_shape,
+                repeats,
+                output_shape,
+            )?)),
+            TensorStorage::Bool(values) => TensorStorage::Bool(Arc::new(Self::repeat_slice(
+                values,
+                repeat_shape,
+                repeats,
+                output_shape,
+            )?)),
         })
     }
 
@@ -22301,6 +22668,15 @@ impl TensorTape {
             }
             TensorStorage::QUInt8(values) => {
                 TensorStorage::QUInt8(Arc::new(Self::roll_slice(values, shape, shift, dim)?))
+            }
+            TensorStorage::I32(values) => {
+                TensorStorage::I32(Arc::new(Self::roll_slice(values, shape, shift, dim)?))
+            }
+            TensorStorage::I64(values) => {
+                TensorStorage::I64(Arc::new(Self::roll_slice(values, shape, shift, dim)?))
+            }
+            TensorStorage::Bool(values) => {
+                TensorStorage::Bool(Arc::new(Self::roll_slice(values, shape, shift, dim)?))
             }
         })
     }
@@ -22481,6 +22857,27 @@ impl TensorTape {
                     DenseTensorError::UnsupportedDType(DType::QUInt8),
                 ));
             }
+            TensorStorage::I32(values) => {
+                #[allow(clippy::cast_possible_truncation)]
+                let fill = value as i32;
+                TensorStorage::I32(Arc::new(Self::pad_slice(
+                    values, shape, out_shape, pad_before, fill,
+                )?))
+            }
+            TensorStorage::I64(values) => {
+                #[allow(clippy::cast_possible_truncation)]
+                let fill = value as i64;
+                TensorStorage::I64(Arc::new(Self::pad_slice(
+                    values, shape, out_shape, pad_before, fill,
+                )?))
+            }
+            TensorStorage::Bool(values) => TensorStorage::Bool(Arc::new(Self::pad_slice(
+                values,
+                shape,
+                out_shape,
+                pad_before,
+                value != 0.0,
+            )?)),
         })
     }
 
@@ -22696,6 +23093,30 @@ impl TensorTape {
                 start,
                 length,
             ))),
+            TensorStorage::I32(values) => TensorStorage::I32(Arc::new(Self::narrow_slice(
+                Self::checked_storage_slice(values, storage_start, storage_end)?,
+                outer_size,
+                inner_size,
+                dim_size,
+                start,
+                length,
+            ))),
+            TensorStorage::I64(values) => TensorStorage::I64(Arc::new(Self::narrow_slice(
+                Self::checked_storage_slice(values, storage_start, storage_end)?,
+                outer_size,
+                inner_size,
+                dim_size,
+                start,
+                length,
+            ))),
+            TensorStorage::Bool(values) => TensorStorage::Bool(Arc::new(Self::narrow_slice(
+                Self::checked_storage_slice(values, storage_start, storage_end)?,
+                outer_size,
+                inner_size,
+                dim_size,
+                start,
+                length,
+            ))),
         })
     }
 
@@ -22785,6 +23206,15 @@ impl TensorTape {
                 values, start, end,
             )?)),
             TensorStorage::QUInt8(values) => Ok(TensorStorage::QUInt8(Self::slice_or_share_arc(
+                values, start, end,
+            )?)),
+            TensorStorage::I32(values) => Ok(TensorStorage::I32(Self::slice_or_share_arc(
+                values, start, end,
+            )?)),
+            TensorStorage::I64(values) => Ok(TensorStorage::I64(Self::slice_or_share_arc(
+                values, start, end,
+            )?)),
+            TensorStorage::Bool(values) => Ok(TensorStorage::Bool(Self::slice_or_share_arc(
                 values, start, end,
             )?)),
         }
@@ -37303,33 +37733,55 @@ mod tests {
     }
 
     #[test]
-    fn to_dtype_rejects_non_float_target() {
+    fn to_dtype_discrete_targets_and_rejects_unsupported_targets() {
         let mut tape = TensorTape::new();
-        let a = tape.leaf(vec![1.0, 2.0], vec![2], false).unwrap();
-        let err = tape.to_dtype(a, DType::I64).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                AutogradError::DenseTensor(ft_core::DenseTensorError::UnsupportedDType(DType::I64))
-            ),
-            "expected UnsupportedDType(I64), got {err:?}"
-        );
-    }
+        let a = tape
+            .leaf(vec![0.0, -0.0, 1.9, -2.7], vec![4], true)
+            .unwrap();
 
-    #[test]
-    fn to_dtype_rejects_bool_target() {
-        let mut tape = TensorTape::new();
-        let a = tape.leaf(vec![1.0, 2.0], vec![2], false).unwrap();
-        let err = tape.to_dtype(a, DType::Bool).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                AutogradError::DenseTensor(ft_core::DenseTensorError::UnsupportedDType(
-                    DType::Bool
-                ))
-            ),
-            "expected UnsupportedDType(Bool), got {err:?}"
+        let as_i32 = tape.to_dtype(a, DType::I32).unwrap();
+        assert_eq!(tape.dtype(as_i32).unwrap(), DType::I32);
+        assert_eq!(tape.values_i32(as_i32).unwrap(), vec![0, 0, 1, -2]);
+        assert!(!tape.tensor_requires_grad(as_i32).unwrap());
+        assert_eq!(tape.to_dtype(as_i32, DType::I32).unwrap(), as_i32);
+
+        let as_i64 = tape.to_dtype(a, DType::I64).unwrap();
+        assert_eq!(tape.dtype(as_i64).unwrap(), DType::I64);
+        assert_eq!(tape.values_i64(as_i64).unwrap(), vec![0, 0, 1, -2]);
+        assert!(!tape.tensor_requires_grad(as_i64).unwrap());
+        assert_eq!(tape.to_dtype(as_i64, DType::I64).unwrap(), as_i64);
+
+        let as_bool = tape.to_dtype(a, DType::Bool).unwrap();
+        assert_eq!(tape.dtype(as_bool).unwrap(), DType::Bool);
+        assert_eq!(
+            tape.values_bool(as_bool).unwrap(),
+            vec![false, false, true, true]
         );
+        assert!(!tape.tensor_requires_grad(as_bool).unwrap());
+        assert_eq!(tape.to_dtype(as_bool, DType::Bool).unwrap(), as_bool);
+
+        // Round-trip back to F64 stays detached (gradients cannot cross discrete cast).
+        let back_f64 = tape.to_dtype(as_i64, DType::F64).unwrap();
+        assert!(!tape.tensor_requires_grad(back_f64).unwrap());
+        assert_eq!(tape.values(back_f64).unwrap(), vec![0.0, 0.0, 1.0, -2.0]);
+
+        // Genuinely unsupported bare to_dtype targets remain explicit errors.
+        for unsupported in [
+            DType::QInt8,
+            DType::QUInt8,
+            DType::Complex64,
+            DType::Complex128,
+        ] {
+            let err = tape.to_dtype(a, unsupported).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    AutogradError::DenseTensor(ft_core::DenseTensorError::UnsupportedDType(dt))
+                        if dt == unsupported
+                ),
+                "expected UnsupportedDType({unsupported:?}), got {err:?}"
+            );
+        }
     }
 
     #[test]
