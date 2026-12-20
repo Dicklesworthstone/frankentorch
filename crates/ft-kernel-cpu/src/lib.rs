@@ -7,6 +7,7 @@ use std::fmt;
 #[cfg(feature = "nightly-simd")]
 use std::simd::Simd;
 
+pub mod deterministic_reduction;
 #[cfg(target_arch = "x86_64")]
 mod dynamic_int8_x86;
 mod masked_conv2d;

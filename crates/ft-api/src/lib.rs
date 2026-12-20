@@ -25,6 +25,10 @@
     clippy::wildcard_in_or_patterns
 )]
 
+/// Public UCR-38 shared inference state, fenced KV-page storage, and
+/// deterministic batch-/page-invariant reduction primitives.
+pub mod shared_inference;
+
 /// Provenance helpers for the head-to-head harnesses (`frankentorch-wnku0`).
 /// Not part of the tensor API surface; lives here so the examples that carry
 /// campaign claims cannot drift into three different provenance formats.

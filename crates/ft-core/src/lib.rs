@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod buffer_pool;
+pub mod shared_inference;
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
