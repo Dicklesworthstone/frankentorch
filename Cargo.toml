@@ -16,6 +16,9 @@ members = [
   "crates/ft-optim",
   "crates/ft-data",
 ]
+exclude = [
+  "python/ft-python",
+]
 
 [workspace.package]
 edition = "2024"

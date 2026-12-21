@@ -1,0 +1,30 @@
+[workspace]
+
+[package]
+name = "frankentorch-python"
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+description = "Optional Python adapter for FrankenTorch backed by native Rust CPU kernels, autograd, and optimizers"
+repository = "https://github.com/Dicklesworthstone/frankentorch"
+readme = "README.md"
+
+[lib]
+name = "_frankentorch"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+ft-core = { package = "frankentorch-core", path = "../../crates/ft-core" }
+ft-kernel-cpu = { package = "frankentorch-kernel-cpu", path = "../../crates/ft-kernel-cpu" }
+ft-autograd = { package = "frankentorch-autograd", path = "../../crates/ft-autograd" }
+ft-api = { package = "frankentorch-api", path = "../../crates/ft-api" }
+ft-optim = { path = "../../crates/ft-optim" }
+libm = "0.2.16"
+pyo3 = { version = "0.29", features = ["abi3-py310"] }
+
+[lints.rust]
+unsafe_code = "deny"
