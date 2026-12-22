@@ -15,6 +15,7 @@
 //! numerically-stable row softmax. All shapes are row-major 2-D `[rows, cols]`.
 
 use super::Error;
+use half::slice::HalfFloatSliceExt;
 use metal::{
     Buffer, CommandBufferRef, CompileOptions, ComputePipelineDescriptor, ComputePipelineState,
     Device, MTLResourceOptions, MTLSize,
@@ -277,62 +278,124 @@ kernel void im2col(
     Y[o*(cin*k)+col] = ok ? v : 0.0f;
 }
 
-// Row layernorm over `cols`, affine: y = (x-mean)/sqrt(var+eps)*gamma + beta. One threadgroup per row.
+// The row kernels below run one simdgroup per row (the threadgroup is exactly
+// one simdgroup), so a row reduces with one simd_sum/simd_max and no barrier.
+// Each lane takes every w-th group of four elements, as packed_float4 since a
+// row need not start on a 16-byte boundary, and the 0-3 elements after the
+// last full group go to the first lanes.
+inline float hsum(float4 v) { return v.x+v.y+v.z+v.w; }
+inline float hmax(float4 v) { return max(max(v.x,v.y),max(v.z,v.w)); }
+
+// Row layernorm over `cols`, affine: y = (x-mean)/sqrt(var+eps)*gamma + beta.
 kernel void layernorm(
     device const float* X [[buffer(0)]], device const float* gamma [[buffer(1)]],
     device const float* beta [[buffer(2)]], device float* Y [[buffer(3)]],
     constant uint2& dims [[buffer(4)]], constant float& eps [[buffer(5)]],
-    uint row [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],
-    uint tgsz [[threads_per_threadgroup]])
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint w [[threads_per_simdgroup]])
 {
-    const uint cols=dims.y; device const float* x=X+row*cols; device float* y=Y+row*cols;
-    threadgroup float red[256];
-    float s=0.0f; for (uint c=lid;c<cols;c+=tgsz) s+=x[c];
-    red[lid]=s; threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint o=tgsz/2;o>0;o>>=1){ if(lid<o) red[lid]+=red[lid+o]; threadgroup_barrier(mem_flags::mem_threadgroup);}
-    float mean=red[0]/float(cols); threadgroup_barrier(mem_flags::mem_threadgroup);
-    float v=0.0f; for (uint c=lid;c<cols;c+=tgsz){float d=x[c]-mean; v+=d*d;}
-    red[lid]=v; threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint o=tgsz/2;o>0;o>>=1){ if(lid<o) red[lid]+=red[lid+o]; threadgroup_barrier(mem_flags::mem_threadgroup);}
-    float inv=rsqrt(red[0]/float(cols)+eps);
-    for (uint c=lid;c<cols;c+=tgsz) y[c]=(x[c]-mean)*inv*gamma[c]+beta[c];
+    const uint cols=dims.y, n4=cols/4, t=n4*4+lane;
+    device const float* x=X+row*cols; device float* y=Y+row*cols;
+    device const packed_float4* x4=(device const packed_float4*)x;
+    device const packed_float4* g4=(device const packed_float4*)gamma;
+    device const packed_float4* b4=(device const packed_float4*)beta;
+    device packed_float4* y4=(device packed_float4*)y;
+    float s=0.0f;
+    for (uint c=lane;c<n4;c+=w) s+=hsum(float4(x4[c]));
+    if (t<cols) s+=x[t];
+    const float mean=simd_sum(s)/float(cols);
+    float v=0.0f;
+    for (uint c=lane;c<n4;c+=w) { float4 d=float4(x4[c])-mean; v+=dot(d,d); }
+    if (t<cols) { float d=x[t]-mean; v+=d*d; }
+    const float inv=rsqrt(simd_sum(v)/float(cols)+eps);
+    for (uint c=lane;c<n4;c+=w) y4[c]=(float4(x4[c])-mean)*inv*float4(g4[c])+float4(b4[c]);
+    if (t<cols) y[t]=(x[t]-mean)*inv*gamma[t]+beta[t];
 }
 
-// tanh-GELU, elementwise (matches whisper.cpp GGML_GELU tanh form).
-kernel void gelu(device const float* X [[buffer(0)]], device float* Y [[buffer(1)]],
-    constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]])
+// tanh-GELU (matches whisper.cpp GGML_GELU tanh form), for float and float4.
+template <typename T> inline T gelu_of(T x)
 {
-    if(i>=n) return; float x=X[i];
     const float c=0.7978845608028654f; // sqrt(2/pi)
-    // Match ggml GGML_GELU_FP16 clamp (x>=10 -> x, x<=-10 -> 0). This is also
-    // essential numerically: for x >~ 10.7 the tanh argument exceeds ~44 and MSL
-    // tanh overflows to inf/inf = NaN. The clamp keeps tanh in its finite range.
-    if (x >= 10.0f) { Y[i]=x; }
-    else if (x <= -10.0f) { Y[i]=0.0f; }
-    else { Y[i]=0.5f*x*(1.0f+tanh(c*(x+0.044715f*x*x*x))); }
+    // Match ggml GGML_GELU_FP16 clamp (x>=10 -> x, x<=-10 -> 0). Clamping the
+    // argument is also essential numerically: for x >~ 10.7 it exceeds ~44 and
+    // MSL tanh overflows to inf/inf = NaN.
+    const T a=clamp(x,T(-10.0f),T(10.0f));
+    T y=0.5f*x*(1.0f+tanh(c*(a+0.044715f*a*a*a)));
+    y=select(y,x,x>=10.0f);
+    return select(y,T(0.0f),x<=-10.0f);
 }
 
-// Elementwise add (residual): Y = A + B.
-kernel void addv(device const float* A [[buffer(0)]], device const float* B [[buffer(1)]],
-    device float* Y [[buffer(2)]], constant uint& n [[buffer(3)]], uint i [[thread_position_in_grid]])
-{ if(i<n) Y[i]=A[i]+B[i]; }
+// The elementwise kernels below take four columns per thread; grid =
+// (ceil(cols/4), rows), and the last thread of a row does the 1-4 columns left.
+// `bias` is a row vector of `cols`, read when `has_bias`; dims = (cols, has_bias).
 
-// Row softmax over `cols`, numerically stable. One threadgroup per row.
+// Y = gelu(X + bias).
+kernel void gelu(device const float* X [[buffer(0)]], device const float* bias [[buffer(1)]],
+    device float* Y [[buffer(2)]], constant uint2& dims [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint cols=dims.x, c=gid.x*4, o=gid.y*cols+c;
+    if (c+4<=cols) {
+        float4 x=float4(*(device const packed_float4*)(X+o));
+        if (dims.y) x+=float4(*(device const packed_float4*)(bias+c));
+        *(device packed_float4*)(Y+o)=gelu_of(x);
+    } else {
+        for (uint i=0;c+i<cols;i++) Y[o+i]=gelu_of(X[o+i]+(dims.y?bias[c+i]:0.0f));
+    }
+}
+
+// Residual: Y = A + B + bias.
+kernel void addv(device const float* A [[buffer(0)]], device const float* B [[buffer(1)]],
+    device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+    constant uint2& dims [[buffer(4)]], uint2 gid [[thread_position_in_grid]])
+{
+    const uint cols=dims.x, c=gid.x*4, o=gid.y*cols+c;
+    if (c+4<=cols) {
+        float4 b=float4(*(device const packed_float4*)(B+o));
+        if (dims.y) b+=float4(*(device const packed_float4*)(bias+c));
+        *(device packed_float4*)(Y+o)=float4(*(device const packed_float4*)(A+o))+b;
+    } else {
+        for (uint i=0;c+i<cols;i++) Y[o+i]=A[o+i]+(B[o+i]+(dims.y?bias[c+i]:0.0f));
+    }
+}
+
+// Y += bias, in place.
+kernel void add_bias(device float* Y [[buffer(0)]], device const float* bias [[buffer(1)]],
+    constant uint2& dims [[buffer(2)]], uint2 gid [[thread_position_in_grid]])
+{
+    const uint cols=dims.x, c=gid.x*4, o=gid.y*cols+c;
+    if (c+4<=cols) {
+        device packed_float4* y=(device packed_float4*)(Y+o);
+        *y=float4(*y)+float4(*(device const packed_float4*)(bias+c));
+    } else {
+        for (uint i=0;c+i<cols;i++) Y[o+i]+=bias[c+i];
+    }
+}
+
+// Row softmax over `cols`, numerically stable. Y may be X.
 kernel void softmax(device const float* X [[buffer(0)]], device float* Y [[buffer(1)]],
     constant uint2& dims [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
-    uint lid [[thread_index_in_threadgroup]], uint tgsz [[threads_per_threadgroup]])
+    uint lane [[thread_index_in_simdgroup]], uint w [[threads_per_simdgroup]])
 {
-    const uint cols=dims.y; device const float* x=X+row*cols; device float* y=Y+row*cols;
-    threadgroup float red[256];
-    float m=-INFINITY; for (uint c=lid;c<cols;c+=tgsz) m=max(m,x[c]);
-    red[lid]=m; threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint o=tgsz/2;o>0;o>>=1){ if(lid<o) red[lid]=max(red[lid],red[lid+o]); threadgroup_barrier(mem_flags::mem_threadgroup);}
-    float mx=red[0]; threadgroup_barrier(mem_flags::mem_threadgroup);
-    bool ok = isfinite(mx);
-    float s=0.0f; for (uint c=lid;c<cols;c+=tgsz){float e=ok?exp(x[c]-mx):0.0f; e=isfinite(e)?e:0.0f; y[c]=e; s+=e;}
-    red[lid]=s; threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint o=tgsz/2;o>0;o>>=1){ if(lid<o) red[lid]+=red[lid+o]; threadgroup_barrier(mem_flags::mem_threadgroup);}
-    float inv=(red[0]>0.0f)?1.0f/red[0]:0.0f; for (uint c=lid;c<cols;c+=tgsz) y[c]*=inv;
+    const uint cols=dims.y, n4=cols/4, t=n4*4+lane;
+    device const float* x=X+row*cols; device float* y=Y+row*cols;
+    device const packed_float4* x4=(device const packed_float4*)x;
+    device packed_float4* y4=(device packed_float4*)y;
+    float m=-INFINITY;
+    for (uint c=lane;c<n4;c+=w) m=max(m,hmax(float4(x4[c])));
+    if (t<cols) m=max(m,x[t]);
+    m=simd_max(m);
+    const bool ok=isfinite(m);
+    float s=0.0f;
+    for (uint c=lane;c<n4;c+=w) {
+        float4 e=ok?exp(float4(x4[c])-m):float4(0.0f);
+        e=select(float4(0.0f),e,isfinite(e)); y4[c]=e; s+=hsum(e);
+    }
+    if (t<cols) { float e=ok?exp(x[t]-m):0.0f; e=isfinite(e)?e:0.0f; y[t]=e; s+=e; }
+    s=simd_sum(s);
+    const float inv=(s>0.0f)?1.0f/s:0.0f;
+    for (uint c=lane;c<n4;c+=w) y4[c]=float4(y4[c])*inv;
+    if (t<cols) y[t]*=inv;
 }
 
 // Attention scores: S[h*seq+i, j] = scale * dot(Q[i, h*hd:h*hd+hd], K[j, h*hd:h*hd+hd]).
@@ -487,15 +550,66 @@ struct Pipes {
     layernorm: ComputePipelineState,
     gelu: ComputePipelineState,
     addv: ComputePipelineState,
+    add_bias: ComputePipelineState,
     softmax: ComputePipelineState,
     attn_scores: ComputePipelineState,
     attn_context: ComputePipelineState,
     attn_flash: ComputePipelineState,
     attn_flash2: ComputePipelineState,
     im2col: ComputePipelineState,
+    /// Whether [`mps`] can run its products on this device and macOS.
+    mps: bool,
 }
 unsafe impl Send for Pipes {}
 unsafe impl Sync for Pipes {}
+
+impl Pipes {
+    /// The w16 GEMM kernel this process's switches select.
+    fn w16_kernel(&self) -> W16Kernel {
+        if env_is("FT_METAL_SG_GEMM", "0") {
+            W16Kernel::V1
+        } else if env_is("FT_METAL_SG_WIDE", "1") {
+            W16Kernel::Wide
+        } else if self.mps && !env_is("FT_METAL_MPS", "0") {
+            W16Kernel::Mps
+        } else {
+            W16Kernel::Sgh
+        }
+    }
+
+    /// The attention kernels this process's switches select.
+    fn attn_kernel(&self) -> AttnKernel {
+        if env_is("FT_METAL_FLASH_V1", "1") {
+            AttnKernel::FlashV1
+        } else if self.mps && !env_is("FT_METAL_MPS", "0") {
+            AttnKernel::Mps
+        } else {
+            AttnKernel::Flash
+        }
+    }
+}
+
+/// Where [`EncoderGpu`] rounds to f16 with the kernels this process selects.
+/// Its projection weights are f16 always; everything not named here is f32.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncoderRounding {
+    /// The activations entering each linear and conv-stem product.
+    pub activations: bool,
+    /// The keys and values entering attention.
+    pub keys_values: bool,
+}
+
+/// The [`EncoderRounding`] of an encoder with heads of `head_dim`; `None`
+/// without a usable GPU. The switches are read on every call, as each op reads
+/// them.
+#[must_use]
+pub fn encoder_rounding(head_dim: usize) -> Option<EncoderRounding> {
+    let p = pipes()?;
+    Some(EncoderRounding {
+        activations: matches!(p.w16_kernel(), W16Kernel::Sgh | W16Kernel::Wide),
+        keys_values: head_dim == FLASH_HEAD_DIM && p.attn_kernel() == AttnKernel::Flash,
+    })
+}
 
 static PIPES: OnceLock<Option<Pipes>> = OnceLock::new();
 
@@ -523,12 +637,14 @@ fn pipes() -> Option<&'static Pipes> {
                 layernorm: p("layernorm")?,
                 gelu: p("gelu")?,
                 addv: p("addv")?,
+                add_bias: p("add_bias")?,
                 softmax: p("softmax")?,
                 attn_scores: p("attn_scores")?,
                 attn_context: p("attn_context")?,
                 attn_flash: p("attn_flash")?,
                 attn_flash2: p("attn_flash2")?,
                 im2col: p("im2col")?,
+                mps: mps::supported(&device),
                 queue: device.new_command_queue(),
                 device,
             })
@@ -544,14 +660,6 @@ pub struct GpuTensor {
 }
 
 impl GpuTensor {
-    fn new_uninit(dev: &Device, rows: usize, cols: usize) -> GpuTensor {
-        GpuTensor {
-            buf: dev.new_buffer((rows * cols * 4).max(4) as u64, SHARED),
-            rows,
-            cols,
-        }
-    }
-
     /// Upload a row-major `[rows, cols]` slice to a resident GPU buffer.
     pub fn upload(data: &[f32], rows: usize, cols: usize) -> Result<GpuTensor, Error> {
         let p = pipes().ok_or(Error::Unavailable)?;
@@ -578,6 +686,27 @@ impl GpuTensor {
         let out = unsafe { std::slice::from_raw_parts(self.buf.contents() as *const f32, n) };
         out.to_vec()
     }
+
+    /// The whole tensor, for an [`mps::Product`].
+    fn view(&self) -> mps::View<'_> {
+        mps::View {
+            buffer: &self.buf,
+            ty: mps::DataType::Float32,
+            start: 0,
+            rows: self.rows,
+            cols: self.cols,
+            stride: self.cols,
+        }
+    }
+
+    /// Columns `first..first + cols` of every row, for an [`mps::Product`].
+    fn columns(&self, first: usize, cols: usize) -> mps::View<'_> {
+        mps::View {
+            start: first,
+            cols,
+            ..self.view()
+        }
+    }
 }
 
 /// A `[rows, cols]` row-major **f16** tensor resident in GPU memory, for
@@ -600,26 +729,256 @@ impl GpuWeightF16 {
                 data.len()
             )));
         }
-        let h: Vec<u16> = data
-            .iter()
-            .map(|&v| half::f16::from_f32(v).to_bits())
-            .collect();
-        Ok(GpuWeightF16 {
-            buf: p.device.new_buffer_with_data(
-                h.as_ptr() as *const _,
-                (h.len() * 2).max(4) as u64,
-                SHARED,
-            ),
-            rows,
-            cols,
-        })
+        let buf = p.device.new_buffer((data.len() * 2).max(4) as u64, SHARED);
+        // SAFETY: a new shared buffer of at least that many f16, page aligned
+        // and zeroed, that neither the GPU nor anyone else uses yet.
+        let halves = unsafe {
+            std::slice::from_raw_parts_mut(buf.contents().cast::<half::f16>(), data.len())
+        };
+        halves.convert_from_f32_slice(data);
+        Ok(GpuWeightF16 { buf, rows, cols })
+    }
+
+    /// The whole tensor, for an [`mps::Product`].
+    fn view(&self) -> mps::View<'_> {
+        mps::View {
+            buffer: &self.buf,
+            ty: mps::DataType::Float16,
+            start: 0,
+            rows: self.rows,
+            cols: self.cols,
+            stride: self.cols,
+        }
+    }
+}
+
+/// Apple's own matrix product, `MPSMatrixMultiplication`, encoded into this
+/// module's command buffers. On an M4 Pro it runs the encoder's shapes at
+/// 6.4-7.0 TFLOPS, about three times the simdgroup kernels above.
+// objc's `msg_send!` tests a cfg that this crate does not declare.
+#[allow(unexpected_cfgs)]
+mod mps {
+    use foreign_types::ForeignTypeRef;
+    use metal::{BufferRef, CommandBufferRef, DeviceRef, MTLGPUFamily, NSUInteger};
+    use objc::{
+        Encode, Encoding, class, msg_send,
+        rc::autoreleasepool,
+        runtime::{BOOL, NO, Object, YES},
+        sel, sel_impl,
+    };
+    use std::ptr::NonNull;
+
+    #[link(name = "MetalPerformanceShaders", kind = "framework")]
+    unsafe extern "C" {
+        fn MPSSupportsMTLDevice(device: *mut Object) -> BOOL;
+    }
+
+    /// `MPSDataType`: the float bit plus the width in bits.
+    #[derive(Clone, Copy)]
+    #[repr(u32)]
+    pub(super) enum DataType {
+        Float32 = 0x1000_0000 | 32,
+        Float16 = 0x1000_0000 | 16,
+    }
+
+    impl DataType {
+        fn bytes(self) -> usize {
+            match self {
+                DataType::Float32 => 4,
+                DataType::Float16 => 2,
+            }
+        }
+    }
+
+    /// An Objective-C object this code owns one reference to.
+    struct Owned(NonNull<Object>);
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` came from an `alloc`/`init` pair, whose one
+            // reference is given up here and nowhere else.
+            let () = unsafe { msg_send![self.0.as_ptr(), release] };
+        }
+    }
+
+    /// `NSOperatingSystemVersion`.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct OsVersion {
+        major: isize,
+        minor: isize,
+        patch: isize,
+    }
+
+    unsafe impl Encode for OsVersion {
+        fn encode() -> Encoding {
+            unsafe { Encoding::from_str("{?=qqq}") }
+        }
+    }
+
+    /// Whether [`Product`]s may run on `device`.
+    ///
+    /// MPS aborts the process when it is given element types it does not take,
+    /// and Apple documents no list of them, so this admits only systems where
+    /// f32 x f16 -> f32 is known to work: M1 or newer from macOS 13 on, the
+    /// current release when llama.cpp's first Metal backend (2023) shipped
+    /// that combination.
+    pub(super) fn supported(device: &DeviceRef) -> bool {
+        let oldest = OsVersion {
+            major: 13,
+            minor: 0,
+            patch: 0,
+        };
+        // SAFETY: `NSProcessInfo.processInfo` always exists, and the device
+        // pointer is valid for the length of the call.
+        let (recent, takes_device): (BOOL, BOOL) = autoreleasepool(|| unsafe {
+            let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
+            (
+                msg_send![info, isOperatingSystemAtLeastVersion: oldest],
+                MPSSupportsMTLDevice(device.as_ptr().cast()),
+            )
+        });
+        recent != NO && takes_device != NO && device.supports_family(MTLGPUFamily::Apple7)
+    }
+
+    /// A row-major `[rows, cols]` part of a buffer.
+    #[derive(Clone, Copy)]
+    pub(super) struct View<'a> {
+        pub(super) buffer: &'a BufferRef,
+        pub(super) ty: DataType,
+        /// Index of the first element.
+        pub(super) start: usize,
+        pub(super) rows: usize,
+        pub(super) cols: usize,
+        /// Elements from the start of one row to the start of the next.
+        pub(super) stride: usize,
+    }
+
+    impl View<'_> {
+        /// The `MPSMatrix` over this view; `None` when the view is empty or
+        /// reaches past the end of its buffer, which MPS would abort on.
+        fn matrix(&self) -> Option<Owned> {
+            let end = self.start + self.rows.checked_sub(1)? * self.stride + self.cols;
+            if self.cols == 0
+                || self.stride < self.cols
+                || (end * self.ty.bytes()) as NSUInteger > self.buffer.length()
+            {
+                return None;
+            }
+            // SAFETY: the view lies inside its buffer, and the matrix keeps its
+            // own reference to the buffer.
+            unsafe {
+                let shape: *mut Object = msg_send![
+                    class!(MPSMatrixDescriptor),
+                    matrixDescriptorWithRows: self.rows as NSUInteger
+                    columns: self.cols as NSUInteger
+                    rowBytes: (self.stride * self.ty.bytes()) as NSUInteger
+                    dataType: self.ty as u32
+                ];
+                let new: *mut Object = msg_send![class!(MPSMatrix), alloc];
+                let new: *mut Object = msg_send![
+                    new,
+                    initWithBuffer: self.buffer.as_ptr()
+                    offset: (self.start * self.ty.bytes()) as NSUInteger
+                    descriptor: shape
+                ];
+                NonNull::new(new).map(Owned)
+            }
+        }
+    }
+
+    /// An `MPSMatrixMultiplication` for `out[m, n] = scale * left[m, k] ·
+    /// right[k, n]`.
+    ///
+    /// Not kept beyond an op: Apple allows one thread at a time to use a kernel
+    /// object, and calls them cheap to make.
+    pub(super) struct Product {
+        kernel: Owned,
+        shape: (usize, usize, usize),
+        /// `right` is stored as `[n, k]`.
+        transposed: bool,
+    }
+
+    impl Product {
+        pub(super) fn new(
+            device: &DeviceRef,
+            (m, k, n): (usize, usize, usize),
+            transposed: bool,
+            scale: f64,
+        ) -> Option<Product> {
+            if m == 0 || k == 0 || n == 0 {
+                return None;
+            }
+            // SAFETY: a plain `alloc`/`init` pair, with the device valid for
+            // the length of the call.
+            let kernel = unsafe {
+                let new: *mut Object = msg_send![class!(MPSMatrixMultiplication), alloc];
+                let new: *mut Object = msg_send![
+                    new,
+                    initWithDevice: device.as_ptr()
+                    transposeLeft: NO
+                    transposeRight: if transposed { YES } else { NO }
+                    resultRows: m as NSUInteger
+                    resultColumns: n as NSUInteger
+                    interiorColumns: k as NSUInteger
+                    alpha: scale
+                    beta: 0.0f64
+                ];
+                NonNull::new(new).map(Owned)?
+            };
+            Some(Product {
+                kernel,
+                shape: (m, k, n),
+                transposed,
+            })
+        }
+
+        /// Encode the product. Returns false, with nothing encoded, when a view
+        /// does not have the shape this kernel was made for.
+        pub(super) fn encode(
+            &self,
+            cmd: &CommandBufferRef,
+            left: View,
+            right: View,
+            out: View,
+        ) -> bool {
+            let (m, k, n) = self.shape;
+            let stored = if self.transposed { (n, k) } else { (k, n) };
+            if (left.rows, left.cols) != (m, k)
+                || (right.rows, right.cols) != stored
+                || (out.rows, out.cols) != (m, n)
+            {
+                return false;
+            }
+            autoreleasepool(|| {
+                let (Some(left), Some(right), Some(out)) =
+                    (left.matrix(), right.matrix(), out.matrix())
+                else {
+                    return false;
+                };
+                // SAFETY: the matrices have the shapes the kernel was made for,
+                // and the command buffer keeps what the kernel needs alive.
+                let () = unsafe {
+                    msg_send![
+                        self.kernel.0.as_ptr(),
+                        encodeToCommandBuffer: cmd.as_ptr()
+                        leftMatrix: left.0.as_ptr()
+                        rightMatrix: right.0.as_ptr()
+                        resultMatrix: out.0.as_ptr()
+                    ]
+                };
+                true
+            })
+        }
     }
 }
 
 /// Which w16 GEMM kernel to encode (see [`Batch::matmul_bias_w16`]).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum W16Kernel {
-    /// simdgroup 64x64 tiles (shipped default).
+    /// Apple's `MPSMatrixMultiplication` (default where [`mps`] is supported).
+    Mps,
+    /// simdgroup 64x64 tiles (`FT_METAL_MPS=0`, or no usable MPS).
     Sgh,
     /// simdgroup 128x64 wide tiles (experiment, `FT_METAL_SG_WIDE=1`).
     Wide,
@@ -627,25 +986,95 @@ enum W16Kernel {
     V1,
 }
 
+/// Which attention kernels to encode (see [`Batch::mha`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AttnKernel {
+    /// Two [`mps`] products and a softmax per head (default where supported).
+    Mps,
+    /// Online-softmax kernel for head width 64, f16 keys and values
+    /// (`FT_METAL_MPS=0`, or no usable MPS). Other widths take three kernels
+    /// over all heads at once.
+    Flash,
+    /// The scalar f32 version of `Flash` (rollback, `FT_METAL_FLASH_V1=1`).
+    FlashV1,
+}
+
+/// The head width the flash kernels are written for (every whisper model's).
+const FLASH_HEAD_DIM: usize = 64;
+
+/// Whether the environment variable `name` is set to `value`.
+fn env_is(name: &str, value: &str) -> bool {
+    std::env::var(name).ok().as_deref() == Some(value)
+}
+
 /// True iff the fused-op pipelines are available (Apple Silicon macOS).
 pub fn is_available() -> bool {
     pipes().is_some()
 }
 
+/// Buffers of intermediates that no op still to be encoded reads. A new buffer
+/// costs the GPU a page fault for every page it first writes, so an encoder
+/// that writes its layers into one small set of buffers is faster than one that
+/// takes new ones for each op, and holds about 0.1 GB instead of 1 GB.
+#[derive(Clone, Default)]
+struct Spare(std::rc::Rc<std::cell::RefCell<Vec<Buffer>>>);
+
+impl Spare {
+    fn put(&self, tensor: GpuTensor) {
+        self.0.borrow_mut().push(tensor.buf);
+    }
+
+    fn take(&self, bytes: u64) -> Option<Buffer> {
+        let mut free = self.0.borrow_mut();
+        let i = free.iter().position(|b| b.length() == bytes)?;
+        Some(free.swap_remove(i))
+    }
+}
+
 /// A sequence of GPU ops encoded into one command buffer; committed once at
-/// [`finish`](Batch::finish). Each op appends a compute encoder whose output is a
-/// fresh resident [`GpuTensor`] that later ops read — no CPU readback between ops.
+/// [`finish`](Batch::finish). Each op appends a compute encoder whose output is
+/// a resident [`GpuTensor`] that later ops read — no CPU readback between ops.
 pub struct Batch<'a> {
     p: &'a Pipes,
     cmd: &'a CommandBufferRef,
+    spare: Spare,
 }
 
 impl<'a> Batch<'a> {
     /// Begin a batch. Ops encode until [`finish`](Batch::finish).
     pub fn new() -> Result<Batch<'static>, Error> {
+        Self::reusing(&Spare::default())
+    }
+
+    /// Begin a batch that writes into the buffers in `spare` first. Every
+    /// command buffer that used them must have ended.
+    fn reusing(spare: &Spare) -> Result<Batch<'static>, Error> {
         let p = pipes().ok_or(Error::Unavailable)?;
         let cmd = p.queue.new_command_buffer();
-        Ok(Batch { p, cmd })
+        Ok(Batch {
+            p,
+            cmd,
+            spare: spare.clone(),
+        })
+    }
+
+    /// The tensor an op writes, with undefined contents.
+    fn output(&self, rows: usize, cols: usize) -> GpuTensor {
+        let bytes = (rows * cols * 4).max(4) as u64;
+        let buf = self
+            .spare
+            .take(bytes)
+            .unwrap_or_else(|| self.p.device.new_buffer(bytes, SHARED));
+        GpuTensor { buf, rows, cols }
+    }
+
+    /// Give up `tensors`, whose buffers later ops may then write into: call it
+    /// once every op that reads them is encoded. Metal tracks which encoders use
+    /// a buffer, so the ops already encoded still read what they were given.
+    pub fn recycle<const N: usize>(&self, tensors: [GpuTensor; N]) {
+        for tensor in tensors {
+            self.spare.put(tensor);
+        }
     }
 
     fn u32buf(&self, v: &[u32]) -> Buffer {
@@ -654,17 +1083,36 @@ impl<'a> Batch<'a> {
             .new_buffer_with_data(v.as_ptr() as *const _, (v.len() * 4) as u64, SHARED)
     }
 
-    fn dispatch1d(&self, pso: &ComputePipelineState, bufs: &[(&Buffer, u64)], n: usize) {
+    /// Encode a row kernel: one threadgroup per row, exactly one simdgroup wide
+    /// (what `layernorm` and `softmax` reduce over).
+    fn dispatch_rows(&self, pso: &ComputePipelineState, bufs: &[&Buffer], rows: usize) {
         let enc = self.cmd.new_compute_command_encoder();
         enc.set_compute_pipeline_state(pso);
-        for (i, (b, off)) in bufs.iter().enumerate() {
-            enc.set_buffer(i as u64, Some(b), *off);
+        for (i, buf) in bufs.iter().enumerate() {
+            enc.set_buffer(i as u64, Some(buf), 0);
         }
-        let w = pso.thread_execution_width().max(1);
-        let tg = ((n as u64).div_ceil(w) * w).max(w);
+        enc.dispatch_thread_groups(
+            MTLSize::new(rows as u64, 1, 1),
+            MTLSize::new(pso.thread_execution_width(), 1, 1),
+        );
+        enc.end_encoding();
+    }
+
+    /// Encode an elementwise kernel over `rows x cols`, four columns a thread.
+    fn dispatch_quads(
+        &self,
+        pso: &ComputePipelineState,
+        bufs: &[&Buffer],
+        (rows, cols): (usize, usize),
+    ) {
+        let enc = self.cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(pso);
+        for (i, buf) in bufs.iter().enumerate() {
+            enc.set_buffer(i as u64, Some(buf), 0);
+        }
         enc.dispatch_threads(
-            MTLSize::new(n as u64, 1, 1),
-            MTLSize::new(tg.min(w * 8), 1, 1),
+            MTLSize::new(cols.div_ceil(4) as u64, rows as u64, 1),
+            MTLSize::new(32, 8, 1),
         );
         enc.end_encoding();
     }
@@ -675,7 +1123,7 @@ impl<'a> Batch<'a> {
     /// kernel stays behind `FT_METAL_SG_GEMM=0` for A/B and rollback.
     pub fn matmul_bias(&self, a: &GpuTensor, w: &GpuTensor, bias: Option<&GpuTensor>) -> GpuTensor {
         let (m, k, n) = (a.rows, a.cols, w.cols);
-        let out = GpuTensor::new_uninit(&self.p.device, m, n);
+        let out = self.output(m, n);
         let dims = self.u32buf(&[m as u32, k as u32, n as u32, bias.is_some() as u32]);
         let zero = self.p.device.new_buffer(4, SHARED);
         let bb = bias.map_or(&zero, |b| &b.buf);
@@ -698,60 +1146,58 @@ impl<'a> Batch<'a> {
         out
     }
 
-    /// `matmul_bias` with a resident **f16** weight operand: bit-identical to
-    /// the f32-weight kernels (they convert B to f16 per tile anyway) at half
-    /// the weight bandwidth. `FT_METAL_SG_GEMM=0` selects the v1-layout arm.
+    /// `matmul_bias` with a resident **f16** weight operand, at half the weight
+    /// bandwidth.
+    ///
+    /// Apple's `MPSMatrixMultiplication` computes the product, on f32
+    /// activations, from macOS 13 on. Before that, or with `FT_METAL_MPS=0`,
+    /// this module's simdgroup kernel does; it rounds the activations to f16
+    /// and is bit-identical to the f32-weight kernels (they convert B to f16
+    /// per tile anyway). `FT_METAL_SG_WIDE=1` selects its 128x64 variant and
+    /// `FT_METAL_SG_GEMM=0` the v1-layout arm.
     pub fn matmul_bias_w16(
         &self,
         a: &GpuTensor,
         w: &GpuWeightF16,
         bias: Option<&GpuTensor>,
     ) -> GpuTensor {
-        let (m, k, n) = (a.rows, a.cols, w.cols);
-        let out = GpuTensor::new_uninit(&self.p.device, m, n);
-        let dims = self.u32buf(&[m as u32, k as u32, n as u32, bias.is_some() as u32]);
-        let zero = self.p.device.new_buffer(4, SHARED);
-        let bb = bias.map_or(&zero, |b| &b.buf);
-        let v1 = matches!(std::env::var("FT_METAL_SG_GEMM").ok().as_deref(), Some("0"));
-        // Wide 128x64 tile experiment (graveyard retry predicate: >=256
-        // threads/TG with wider per-simdgroup output). Opt-in until measured.
-        let wide = !v1 && matches!(std::env::var("FT_METAL_SG_WIDE").ok().as_deref(), Some("1"));
-        let kernel = if v1 {
-            W16Kernel::V1
-        } else if wide {
-            W16Kernel::Wide
-        } else {
-            W16Kernel::Sgh
-        };
-        self.matmul_bias_w16_with(a, w, bias, kernel, &out, &dims, bb);
-        out
+        self.matmul_bias_w16_with(a, w, bias, self.p.w16_kernel())
     }
 
     /// Encode one w16 GEMM with an explicit kernel choice (testable without
     /// process-global env mutation).
-    #[allow(clippy::too_many_arguments)]
     fn matmul_bias_w16_with(
         &self,
         a: &GpuTensor,
         w: &GpuWeightF16,
-        _bias: Option<&GpuTensor>,
+        bias: Option<&GpuTensor>,
         kernel: W16Kernel,
-        out: &GpuTensor,
-        dims: &Buffer,
-        bb: &Buffer,
-    ) {
-        let (m, n) = (a.rows, w.cols);
+    ) -> GpuTensor {
+        let (m, k, n) = (a.rows, a.cols, w.cols);
+        let out = self.output(m, n);
+        if kernel == W16Kernel::Mps
+            && let Some(product) = mps::Product::new(&self.p.device, (m, k, n), false, 1.0)
+            && product.encode(self.cmd, a.view(), w.view(), out.view())
+        {
+            if let Some(bias) = bias {
+                self.add_bias(&out, bias);
+            }
+            return out;
+        }
+        let dims = self.u32buf(&[m as u32, k as u32, n as u32, bias.is_some() as u32]);
+        let zero = self.p.device.new_buffer(4, SHARED);
+        let bb = bias.map_or(&zero, |b| &b.buf);
         let enc = self.cmd.new_compute_command_encoder();
         enc.set_compute_pipeline_state(match kernel {
             W16Kernel::V1 => &self.p.matmul_bias_h,
             W16Kernel::Wide => &self.p.matmul_bias_sgh_wide,
-            W16Kernel::Sgh => &self.p.matmul_bias_sgh,
+            W16Kernel::Mps | W16Kernel::Sgh => &self.p.matmul_bias_sgh,
         });
         enc.set_buffer(0, Some(&a.buf), 0);
         enc.set_buffer(1, Some(&w.buf), 0);
         enc.set_buffer(2, Some(bb), 0);
         enc.set_buffer(3, Some(&out.buf), 0);
-        enc.set_buffer(4, Some(dims), 0);
+        enc.set_buffer(4, Some(&dims), 0);
         let rows_per_tg = if matches!(kernel, W16Kernel::Wide) {
             128
         } else {
@@ -760,6 +1206,17 @@ impl<'a> Batch<'a> {
         let tg = MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(rows_per_tg) as u64, 1);
         enc.dispatch_thread_groups(tg, MTLSize::new(256, 1, 1));
         enc.end_encoding();
+        out
+    }
+
+    /// Add the row vector `bias` to every row of `y`, in place.
+    fn add_bias(&self, y: &GpuTensor, bias: &GpuTensor) {
+        let dims = self.u32buf(&[y.cols as u32, 1]);
+        self.dispatch_quads(
+            &self.p.add_bias,
+            &[&y.buf, &bias.buf, &dims],
+            (y.rows, y.cols),
+        );
     }
 
     /// im2col for a 1-D convolution over time: `x[t_in, cin]` →
@@ -768,7 +1225,7 @@ impl<'a> Batch<'a> {
     pub fn im2col(&self, x: &GpuTensor, k: usize, stride: usize, pad: usize) -> GpuTensor {
         let (t_in, cin) = (x.rows, x.cols);
         let t_out = (t_in + 2 * pad - k) / stride + 1;
-        let out = GpuTensor::new_uninit(&self.p.device, t_out, cin * k);
+        let out = self.output(t_out, cin * k);
         let dims = self.u32buf(&[t_in as u32, cin as u32, stride as u32, k as u32]);
         let dims2 = self.u32buf(&[pad as u32, t_out as u32]);
         let enc = self.cmd.new_compute_command_encoder();
@@ -793,68 +1250,131 @@ impl<'a> Batch<'a> {
         beta: &GpuTensor,
         eps: f32,
     ) -> GpuTensor {
-        let out = GpuTensor::new_uninit(&self.p.device, x.rows, x.cols);
+        let out = self.output(x.rows, x.cols);
         let dims = self.u32buf(&[x.rows as u32, x.cols as u32]);
         let epsb = self
             .p
             .device
             .new_buffer_with_data((&eps as *const f32) as *const _, 4, SHARED);
-        let enc = self.cmd.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.p.layernorm);
-        enc.set_buffer(0, Some(&x.buf), 0);
-        enc.set_buffer(1, Some(&gamma.buf), 0);
-        enc.set_buffer(2, Some(&beta.buf), 0);
-        enc.set_buffer(3, Some(&out.buf), 0);
-        enc.set_buffer(4, Some(&dims), 0);
-        enc.set_buffer(5, Some(&epsb), 0);
-        enc.dispatch_thread_groups(MTLSize::new(x.rows as u64, 1, 1), MTLSize::new(256, 1, 1));
-        enc.end_encoding();
-        out
-    }
-
-    /// tanh-GELU, elementwise.
-    pub fn gelu(&self, x: &GpuTensor) -> GpuTensor {
-        let out = GpuTensor::new_uninit(&self.p.device, x.rows, x.cols);
-        let n = (x.rows * x.cols) as u32;
-        let nb = self.u32buf(&[n]);
-        self.dispatch1d(
-            &self.p.gelu,
-            &[(&x.buf, 0), (&out.buf, 0), (&nb, 0)],
-            n as usize,
+        self.dispatch_rows(
+            &self.p.layernorm,
+            &[&x.buf, &gamma.buf, &beta.buf, &out.buf, &dims, &epsb],
+            x.rows,
         );
         out
     }
 
-    /// Elementwise residual add `a + b`.
-    pub fn add(&self, a: &GpuTensor, b: &GpuTensor) -> GpuTensor {
-        let out = GpuTensor::new_uninit(&self.p.device, a.rows, a.cols);
-        let n = (a.rows * a.cols) as u32;
-        let nb = self.u32buf(&[n]);
-        self.dispatch1d(
+    /// tanh-GELU of `x (+ bias)`, elementwise; `bias` is a row vector. Taking a
+    /// linear's bias here saves a pass over its output.
+    pub fn gelu(&self, x: &GpuTensor, bias: Option<&GpuTensor>) -> GpuTensor {
+        let out = self.output(x.rows, x.cols);
+        let dims = self.u32buf(&[x.cols as u32, bias.is_some() as u32]);
+        let bias = bias.map_or(&dims, |b| &b.buf);
+        self.dispatch_quads(
+            &self.p.gelu,
+            &[&x.buf, bias, &out.buf, &dims],
+            (x.rows, x.cols),
+        );
+        out
+    }
+
+    /// Elementwise residual add `a + b (+ bias)`; `bias` is a row vector, added
+    /// to `b` first.
+    pub fn add(&self, a: &GpuTensor, b: &GpuTensor, bias: Option<&GpuTensor>) -> GpuTensor {
+        let out = self.output(a.rows, a.cols);
+        let dims = self.u32buf(&[a.cols as u32, bias.is_some() as u32]);
+        let bias = bias.map_or(&dims, |b| &b.buf);
+        self.dispatch_quads(
             &self.p.addv,
-            &[(&a.buf, 0), (&b.buf, 0), (&out.buf, 0), (&nb, 0)],
-            n as usize,
+            &[&a.buf, &b.buf, bias, &out.buf, &dims],
+            (a.rows, a.cols),
         );
         out
     }
 
     /// Numerically-stable row softmax over `cols`.
     pub fn softmax(&self, x: &GpuTensor) -> GpuTensor {
-        let out = GpuTensor::new_uninit(&self.p.device, x.rows, x.cols);
-        let dims = self.u32buf(&[x.rows as u32, x.cols as u32]);
-        let enc = self.cmd.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&self.p.softmax);
-        enc.set_buffer(0, Some(&x.buf), 0);
-        enc.set_buffer(1, Some(&out.buf), 0);
-        enc.set_buffer(2, Some(&dims), 0);
-        enc.dispatch_thread_groups(MTLSize::new(x.rows as u64, 1, 1), MTLSize::new(256, 1, 1));
-        enc.end_encoding();
+        let out = self.output(x.rows, x.cols);
+        self.softmax_into(x, &out);
         out
+    }
+
+    /// [`softmax`](Batch::softmax) into `out`, which may be `x` itself: the
+    /// kernel reads each element before it writes that element.
+    fn softmax_into(&self, x: &GpuTensor, out: &GpuTensor) {
+        let dims = self.u32buf(&[x.rows as u32, x.cols as u32]);
+        self.dispatch_rows(&self.p.softmax, &[&x.buf, &out.buf, &dims], x.rows);
     }
 
     /// Multi-head self-attention: per-token `q`/`k`/`v` `[seq, d_model]` →
     /// `concat_h( softmax(q_h·k_hᵀ / √head_dim) · v_h )` → `[seq, d_model]`.
+    ///
+    /// Two `MPSMatrixMultiplication`s and a softmax per head, all in f32, from
+    /// macOS 13 on. Before that, or with `FT_METAL_MPS=0`, head width 64 takes
+    /// the online-softmax kernel with f16 keys and values (`FT_METAL_FLASH_V1=1`
+    /// selects its scalar f32 version).
     pub fn mha(&self, q: &GpuTensor, k: &GpuTensor, v: &GpuTensor, n_heads: usize) -> GpuTensor {
+        self.mha_with(q, k, v, n_heads, self.p.attn_kernel())
+    }
+
+    /// Attention from [`mps`] products, one head after the other. `None` when
+    /// MPS makes no kernel for the shape; `out` is then not to be read.
+    ///
+    /// Every head uses the same scores buffer, so at whisper's 1,500 positions
+    /// it is 9 MB and stays in the system cache. Encoding all heads side by
+    /// side takes 180 MB for turbo and is a third slower on an M4 Pro (5.0
+    /// against 3.8 ms per layer), since the products then wait on memory.
+    fn mha_mps(
+        &self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        n_heads: usize,
+    ) -> Option<GpuTensor> {
+        let (seq, d) = (q.rows, q.cols);
+        let hd = d / n_heads;
+        let device = &self.p.device;
+        let score = mps::Product::new(
+            device,
+            (seq, hd, seq),
+            true,
+            1.0 / f64::from(hd as u32).sqrt(),
+        )?;
+        let context = mps::Product::new(device, (seq, seq, hd), false, 1.0)?;
+        let scores = self.output(seq, seq);
+        let out = self.output(seq, d);
+        for first in (0..n_heads).map(|h| h * hd) {
+            let (q, k, v) = (
+                q.columns(first, hd),
+                k.columns(first, hd),
+                v.columns(first, hd),
+            );
+            if !score.encode(self.cmd, q, k, scores.view()) {
+                return None;
+            }
+            self.softmax_into(&scores, &scores);
+            if !context.encode(self.cmd, scores.view(), v, out.columns(first, hd)) {
+                return None;
+            }
+        }
+        self.recycle([scores]);
+        Some(out)
+    }
+
+    /// [`mha`](Batch::mha) with an explicit kernel choice.
+    fn mha_with(
+        &self,
+        q: &GpuTensor,
+        k: &GpuTensor,
+        v: &GpuTensor,
+        n_heads: usize,
+        kernel: AttnKernel,
+    ) -> GpuTensor {
+        if kernel == AttnKernel::Mps
+            && let Some(out) = self.mha_mps(q, k, v, n_heads)
+        {
+            return out;
+        }
         let (seq, d) = (q.rows, q.cols);
         let hd = d / n_heads;
         let scale = 1.0f32 / (hd as f32).sqrt();
@@ -863,16 +1383,12 @@ impl<'a> Batch<'a> {
             self.p
                 .device
                 .new_buffer_with_data((&scale as *const f32) as *const _, 4, SHARED);
-        // FlashAttention fast path (whisper head_dim = 64): one fused dispatch that
-        // streams K/V with an online softmax — the scores matrix is never materialized.
-        // v2 (float4-vectorized, 64-query threadgroups) is the default; the scalar
-        // v1 kernel stays behind `FT_METAL_FLASH_V1=1` for A/B and rollback.
-        if hd == 64 {
-            let v1 = matches!(
-                std::env::var("FT_METAL_FLASH_V1").ok().as_deref(),
-                Some("1")
-            );
-            let out = GpuTensor::new_uninit(&self.p.device, seq, d);
+        // FlashAttention (whisper head_dim = 64): one fused dispatch that streams
+        // K/V with an online softmax — the scores matrix is never materialized.
+        // v2 is float4-vectorized with 64-query threadgroups.
+        if hd == FLASH_HEAD_DIM {
+            let v1 = kernel == AttnKernel::FlashV1;
+            let out = self.output(seq, d);
             let enc = self.cmd.new_compute_command_encoder();
             enc.set_compute_pipeline_state(if v1 {
                 &self.p.attn_flash
@@ -891,7 +1407,7 @@ impl<'a> Batch<'a> {
             enc.end_encoding();
             return out;
         }
-        let scores = GpuTensor::new_uninit(&self.p.device, n_heads * seq, seq);
+        let scores = self.output(n_heads * seq, seq);
         {
             let enc = self.cmd.new_compute_command_encoder();
             enc.set_compute_pipeline_state(&self.p.attn_scores);
@@ -907,7 +1423,7 @@ impl<'a> Batch<'a> {
             enc.end_encoding();
         }
         let sm = self.softmax(&scores); // per (h,i) row over j
-        let out = GpuTensor::new_uninit(&self.p.device, seq, d);
+        let out = self.output(seq, d);
         {
             let enc = self.cmd.new_compute_command_encoder();
             enc.set_compute_pipeline_state(&self.p.attn_context);
@@ -921,6 +1437,7 @@ impl<'a> Batch<'a> {
             );
             enc.end_encoding();
         }
+        self.recycle([scores, sm]);
         out
     }
 
@@ -1035,9 +1552,8 @@ impl EncoderGpu {
         if !is_available() {
             return Err(Error::Unavailable);
         }
-        let mut gl = Vec::with_capacity(layers.len());
-        for l in layers {
-            gl.push(LayerWeightsGpu {
+        let upload = |l: &LayerWeightsRef| -> Result<LayerWeightsGpu, Error> {
+            Ok(LayerWeightsGpu {
                 ln1_g: GpuTensor::upload(l.ln1_g, 1, d_model)?,
                 ln1_b: GpuTensor::upload(l.ln1_b, 1, d_model)?,
                 wq: GpuWeightF16::upload(l.wq, d_model, d_model)?,
@@ -1053,10 +1569,29 @@ impl EncoderGpu {
                 b1: GpuTensor::upload(l.b1, 1, d_ff)?,
                 w2: GpuWeightF16::upload(l.w2, d_ff, d_model)?,
                 b2: GpuTensor::upload(l.b2, 1, d_model)?,
-            });
+            })
+        };
+        // Converting turbo's 630 M weights to f16 is most of the upload, so a
+        // few threads share the layers; past that memory is the limit.
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        let per_thread = layers.len().div_ceil(threads).max(1);
+        let upload = &upload;
+        let parts: Vec<Result<Vec<LayerWeightsGpu>, Error>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = layers
+                .chunks(per_thread)
+                .map(|part| scope.spawn(move || part.iter().map(upload).collect()))
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                .collect()
+        });
+        let mut uploaded = Vec::with_capacity(layers.len());
+        for part in parts {
+            uploaded.extend(part?);
         }
         Ok(EncoderGpu {
-            layers: gl,
+            layers: uploaded,
             d_model,
             n_heads,
             stem: None,
@@ -1116,25 +1651,27 @@ impl EncoderGpu {
             )));
         }
         let mel_gpu = GpuTensor::upload(mel, t_in, stem.n_mels)?;
-        // The batch only reads `mel_gpu` and the weights and writes fresh
-        // buffers, so a failed command buffer is re-encoded from them.
+        let spare = Spare::default();
+        // The batch writes neither `mel_gpu` nor the weights, so a failed
+        // command buffer is re-encoded from them.
         let x = crate::with_command_buffer_attempts(|| {
-            let b = Batch::new()?;
+            let b = Batch::reusing(&spare)?;
             let c1 = b.im2col(&mel_gpu, 3, 1, 1);
-            let h1 = b.matmul_bias_w16(&c1, &stem.conv1_wt, Some(&stem.conv1_b));
-            let g1 = b.gelu(&h1);
+            let h1 = b.matmul_bias_w16(&c1, &stem.conv1_wt, None);
+            let g1 = b.gelu(&h1, Some(&stem.conv1_b));
             let c2 = b.im2col(&g1, 3, 2, 1);
-            let h2 = b.matmul_bias_w16(&c2, &stem.conv2_wt, Some(&stem.conv2_b));
-            let g2 = b.gelu(&h2);
+            let h2 = b.matmul_bias_w16(&c2, &stem.conv2_wt, None);
+            let g2 = b.gelu(&h2, Some(&stem.conv2_b));
             // pos_emb rows are a contiguous prefix, so the elementwise add over
             // g2's length reads exactly rows 0..t2 of the embedding.
-            let x = b.add(&g2, &stem.pos_emb);
+            let x = b.add(&g2, &stem.pos_emb, None);
+            b.recycle([c1, h1, g1, c2, h2, g2]);
             b.finish()?;
             Ok(x)
         })?;
         let seq = x.rows;
         debug_assert_eq!(seq, t2);
-        let out = self.forward_stack(x)?;
+        let out = self.forward_stack(x, &spare)?;
         Ok((out, seq))
     }
 
@@ -1149,34 +1686,25 @@ impl EncoderGpu {
             )));
         }
         let x = GpuTensor::upload(input, seq, self.d_model)?;
-        self.forward_stack(x)
+        self.forward_stack(x, &Spare::default())
     }
 
     /// The chunked transformer stack over an already-resident activation.
-    fn forward_stack(&self, mut x: GpuTensor) -> Result<Vec<f32>, Error> {
-        // Layers are encoded in CHUNKS of command buffers (default 8 layers per
-        // buffer, `FT_METAL_ENC_CHUNK` overrides). One buffer for the whole
-        // stack minimizes syncs but commits every intermediate at once — Metal
-        // retains each encoded buffer until its command buffer completes, and
-        // at turbo shape (seq 1500, d 1280) 32 layers of intermediates are
-        // ~4.2 GB of live unified memory: a paging/jetsam hazard on smaller
-        // machines. Chunking bounds that to ~chunk/32 of the stack (~1 GB at
-        // the default) while keeping the sync count at layers/chunk instead
-        // of one per layer.
+    fn forward_stack(&self, mut x: GpuTensor, spare: &Spare) -> Result<Vec<f32>, Error> {
+        // Layers are encoded in chunks (default 8 layers per command buffer,
+        // `FT_METAL_ENC_CHUNK` overrides), which bounds how much one failed
+        // command buffer costs, at one CPU<->GPU sync per chunk.
         let chunk = std::env::var("FT_METAL_ENC_CHUNK")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|c| *c >= 1)
             .unwrap_or(8);
         for layers in self.layers.chunks(chunk) {
-            // The chunk only reads `x` and writes fresh buffers, so a failed
-            // command buffer is re-encoded from the same `x`.
-            x = crate::with_command_buffer_attempts(|| {
-                let b = Batch::new()?;
-                // Chunk-local intermediates stay alive until this chunk's
-                // `finish`, then drop — releasing their buffers before the next
-                // chunk encodes.
-                let mut keep: Vec<GpuTensor> = Vec::with_capacity(layers.len() * 12);
+            // The chunk never writes `x` (it is not among the spare buffers
+            // until the chunk is done), so a failed command buffer is
+            // re-encoded from it.
+            let next = crate::with_command_buffer_attempts(|| {
+                let b = Batch::reusing(spare)?;
                 let mut out: Option<GpuTensor> = None;
                 for l in layers {
                     let xin = out.as_ref().unwrap_or(&x);
@@ -1184,22 +1712,29 @@ impl EncoderGpu {
                     let q = b.matmul_bias_w16(&n1, &l.wq, Some(&l.bq));
                     let k = b.matmul_bias_w16(&n1, &l.wk, None);
                     let v = b.matmul_bias_w16(&n1, &l.wv, Some(&l.bv));
+                    b.recycle([n1]);
                     let attn = b.mha(&q, &k, &v, self.n_heads);
-                    let ao = b.matmul_bias_w16(&attn, &l.wo, Some(&l.bo));
-                    let x1 = b.add(xin, &ao);
-                    let n2 = b.layernorm(&x1, &l.ln2_g, &l.ln2_b, LN_EPS);
-                    let fc = b.matmul_bias_w16(&n2, &l.w1, Some(&l.b1));
-                    let g = b.gelu(&fc);
-                    let proj = b.matmul_bias_w16(&g, &l.w2, Some(&l.b2));
-                    let x2 = b.add(&x1, &proj);
-                    keep.extend([n1, q, k, v, attn, ao, x1, n2, fc, g, proj]);
-                    if let Some(prev) = out.replace(x2) {
-                        keep.push(prev);
+                    b.recycle([q, k, v]);
+                    // A linear whose output is read once leaves its bias to
+                    // the reader.
+                    let ao = b.matmul_bias_w16(&attn, &l.wo, None);
+                    let x1 = b.add(xin, &ao, Some(&l.bo));
+                    b.recycle([attn, ao]);
+                    if let Some(previous) = out.take() {
+                        b.recycle([previous]);
                     }
+                    let n2 = b.layernorm(&x1, &l.ln2_g, &l.ln2_b, LN_EPS);
+                    let fc = b.matmul_bias_w16(&n2, &l.w1, None);
+                    let g = b.gelu(&fc, Some(&l.b1));
+                    b.recycle([n2, fc]);
+                    let proj = b.matmul_bias_w16(&g, &l.w2, None);
+                    out = Some(b.add(&x1, &proj, Some(&l.b2)));
+                    b.recycle([g, proj, x1]);
                 }
                 b.finish()?;
                 out.ok_or_else(|| Error::Kernel("empty encoder layer chunk".into()))
             })?;
+            spare.put(std::mem::replace(&mut x, next));
         }
         Ok(x.download())
     }
@@ -1239,7 +1774,7 @@ mod tests {
             &GpuTensor::upload(&vec![0.0; n], 1, n).unwrap(),
             1e-5,
         );
-        let ge = b.gelu(&mm);
+        let ge = b.gelu(&mm, None);
         let sm = b.softmax(&mm);
         b.finish().unwrap(); // commit + wait, THEN read results back
         let (mm_o, ln_o, ge_o, sm_o) = (mm.download(), ln.download(), ge.download(), sm.download());
@@ -1284,6 +1819,79 @@ mod tests {
             }
         }
         approx(&sm_o, &csm, 1e-3, "softmax");
+    }
+
+    /// The row and elementwise kernels step four columns at a time and split a
+    /// row over the lanes of one simdgroup: widths below, at and between those
+    /// steps, with values past both GELU clamps, against an f64 reference.
+    #[test]
+    fn row_and_elementwise_ops_match_cpu_at_every_width_or_unavailable() {
+        if !is_available() {
+            return;
+        }
+        let rows = 3usize;
+        for cols in [1usize, 2, 3, 4, 5, 31, 34, 127, 128, 131, 257, 1500] {
+            // -14..14, so some rows cross +-10 and tanh's overflow range.
+            let (x, y) = (noise(rows * cols, 7, 28.0), noise(rows * cols, 11, 2.0));
+            let (gamma, beta) = (noise(cols, 13, 2.0), noise(cols, 17, 2.0));
+            let up = |v: &[f32], r: usize| GpuTensor::upload(v, r, cols).unwrap();
+            let (gx, gy, gg, gb) = (up(&x, rows), up(&y, rows), up(&gamma, 1), up(&beta, 1));
+            let in_place = up(&x, rows);
+            let b = Batch::new().unwrap();
+            let ln = b.layernorm(&gx, &gg, &gb, 1e-5);
+            let sm = b.softmax(&gx);
+            b.softmax_into(&in_place, &in_place);
+            let (ge, ge_bias) = (b.gelu(&gx, None), b.gelu(&gx, Some(&gb)));
+            let (add, add_bias) = (b.add(&gx, &gy, None), b.add(&gx, &gy, Some(&gb)));
+            b.add_bias(&gy, &gb);
+            b.finish().unwrap();
+
+            let gelu = |v: f64| match v {
+                v if v >= 10.0 => v,
+                v if v <= -10.0 => 0.0,
+                v => {
+                    let c = (2.0 / std::f64::consts::PI).sqrt();
+                    0.5 * v * (1.0 + (c * (v + 0.044715 * v * v * v)).tanh())
+                }
+            };
+            let biased = |i: usize| y[i] + beta[i % cols];
+            let mut want: [Vec<f32>; 7] = Default::default();
+            for (r, row) in x.chunks(cols).enumerate() {
+                let n = cols as f64;
+                let mean = row.iter().map(|v| f64::from(*v)).sum::<f64>() / n;
+                let var = row
+                    .iter()
+                    .map(|v| (f64::from(*v) - mean).powi(2))
+                    .sum::<f64>()
+                    / n;
+                let max = f64::from(row.iter().copied().fold(f32::MIN, f32::max));
+                let sum: f64 = row.iter().map(|v| (f64::from(*v) - max).exp()).sum();
+                for (c, &v) in row.iter().enumerate() {
+                    let (i, v64) = (r * cols + c, f64::from(v));
+                    let normed = (v64 - mean) / (var + 1e-5).sqrt();
+                    want[0].push((normed * f64::from(gamma[c]) + f64::from(beta[c])) as f32);
+                    want[1].push(((v64 - max).exp() / sum) as f32);
+                    want[2].push(gelu(v64) as f32);
+                    want[3].push(gelu(f64::from(v + beta[c])) as f32);
+                    want[4].push(v + y[i]);
+                    want[5].push(v + biased(i));
+                    want[6].push(biased(i));
+                }
+            }
+            approx(&ln.download(), &want[0], 1e-4, "layernorm");
+            approx(&sm.download(), &want[1], 1e-5, "softmax");
+            approx(&ge.download(), &want[2], 1e-5, "gelu");
+            approx(&ge_bias.download(), &want[3], 1e-5, "gelu + bias");
+            assert_eq!(
+                in_place.download(),
+                sm.download(),
+                "softmax in place, {cols}"
+            );
+            // Metal's fast math may reorder `a + (b + bias)`.
+            approx(&add.download(), &want[4], 1e-6, "add");
+            approx(&add_bias.download(), &want[5], 1e-6, "add + bias");
+            approx(&gy.download(), &want[6], 1e-6, "add_bias");
+        }
     }
 
     fn cpu_mha(q: &[f32], k: &[f32], v: &[f32], seq: usize, d: usize, nh: usize) -> Vec<f32> {
@@ -1332,9 +1940,7 @@ mod tests {
         let gb = GpuTensor::upload(&bias, 1, n).unwrap();
         let run = |kernel: W16Kernel| -> Vec<f32> {
             let b = Batch::new().unwrap();
-            let out = GpuTensor::new_uninit(&b.p.device, m, n);
-            let dims = b.u32buf(&[m as u32, k as u32, n as u32, 1]);
-            b.matmul_bias_w16_with(&ga, &gw, Some(&gb), kernel, &out, &dims, &gb.buf);
+            let out = b.matmul_bias_w16_with(&ga, &gw, Some(&gb), kernel);
             b.finish().unwrap();
             out.download()
         };
@@ -1347,6 +1953,77 @@ mod tests {
                 s.to_bits() == wv.to_bits(),
                 "wide vs sgh mismatch at {i}: {s} vs {wv}"
             );
+        }
+    }
+
+    /// `n` values in `[-scale/2, scale/2)` from a fixed linear congruential
+    /// generator.
+    fn noise(n: usize, mut state: u64, scale: f32) -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ((state >> 40) as f32 / (1u32 << 24) as f32 - 0.5) * scale
+            })
+            .collect()
+    }
+
+    /// The MPS product against an f64 reference, at shapes that are not
+    /// multiples of any tile. It must be the more exact of the two kernels (it
+    /// does not round the activations to f16) and give the same bits each time,
+    /// which re-running a failed command buffer relies on.
+    #[test]
+    fn mps_w16_kernel_is_exact_and_repeatable_or_unavailable() {
+        if !pipes().is_some_and(|p| p.mps) {
+            return;
+        }
+        for (m, k, n) in [(150usize, 96usize, 100usize), (37, 130, 65), (1, 1, 1)] {
+            let a = noise(m * k, 1, 4.0);
+            let w = noise(k * n, 2, 0.2);
+            let bias = noise(n, 3, 1.0);
+            let ga = GpuTensor::upload(&a, m, k).unwrap();
+            let gw = GpuWeightF16::upload(&w, k, n).unwrap();
+            let gb = GpuTensor::upload(&bias, 1, n).unwrap();
+            let run = |kernel: W16Kernel, bias: Option<&GpuTensor>| -> Vec<f32> {
+                let b = Batch::new().unwrap();
+                let out = b.matmul_bias_w16_with(&ga, &gw, bias, kernel);
+                b.finish().unwrap();
+                out.download()
+            };
+            let mut plain = vec![0.0f64; m * n];
+            for i in 0..m {
+                for (e, row) in w.chunks(n).enumerate() {
+                    for (j, &v) in row.iter().enumerate() {
+                        plain[i * n + j] +=
+                            f64::from(a[i * k + e]) * f64::from(half::f16::from_f32(v).to_f32());
+                    }
+                }
+            }
+            let with_bias: Vec<f64> = plain
+                .iter()
+                .enumerate()
+                .map(|(i, v)| v + f64::from(bias[i % n]))
+                .collect();
+            let worst = |got: &[f32], want: &[f64]| -> f64 {
+                assert_eq!(got.len(), want.len());
+                got.iter()
+                    .zip(want)
+                    .map(|(g, w)| (f64::from(*g) - w).abs())
+                    .fold(0.0, f64::max)
+            };
+            let mps = run(W16Kernel::Mps, Some(&gb));
+            let ours = run(W16Kernel::Sgh, Some(&gb));
+            let (e_mps, e_ours) = (worst(&mps, &with_bias), worst(&ours, &with_bias));
+            assert!(e_mps < 1e-5, "{m}x{k}x{n}: MPS is off by {e_mps:e}");
+            assert!(e_ours < 1e-2, "{m}x{k}x{n}: ours is off by {e_ours:e}");
+            assert!(
+                e_mps <= e_ours + 1e-6,
+                "{m}x{k}x{n}: MPS is off by {e_mps:e}, the simdgroup kernel by {e_ours:e}"
+            );
+            assert!(worst(&run(W16Kernel::Mps, None), &plain) < 1e-5);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&mps), bits(&run(W16Kernel::Mps, Some(&gb))));
         }
     }
 
@@ -1365,7 +2042,7 @@ mod tests {
         let gk = GpuTensor::upload(&k, seq, d).unwrap();
         let gv = GpuTensor::upload(&v, seq, d).unwrap();
         let b = Batch::new().unwrap();
-        let o = b.mha(&gq, &gk, &gv, nh);
+        let o = b.mha_with(&gq, &gk, &gv, nh, AttnKernel::Flash);
         b.finish().unwrap();
         approx(&o.download(), &cpu_mha(&q, &k, &v, seq, d, nh), 1e-3, "mha");
     }
@@ -1384,15 +2061,105 @@ mod tests {
         let gq = GpuTensor::upload(&q, seq, d).unwrap();
         let gk = GpuTensor::upload(&k, seq, d).unwrap();
         let gv = GpuTensor::upload(&v, seq, d).unwrap();
-        let b = Batch::new().unwrap();
-        let o = b.mha(&gq, &gk, &gv, nh);
-        b.finish().unwrap();
-        approx(
-            &o.download(),
-            &cpu_mha(&q, &k, &v, seq, d, nh),
-            1e-3,
-            "mha_flash",
-        );
+        let want = cpu_mha(&q, &k, &v, seq, d, nh);
+        for kernel in [AttnKernel::Flash, AttnKernel::FlashV1] {
+            let b = Batch::new().unwrap();
+            let o = b.mha_with(&gq, &gk, &gv, nh, kernel);
+            b.finish().unwrap();
+            approx(&o.download(), &want, 1e-3, &format!("mha {kernel:?}"));
+        }
+    }
+
+    /// Attention from MPS products against the CPU reference, for a head width
+    /// the flash kernel takes and one it does not; twice in one batch, since
+    /// every head of a batch shares one scores buffer.
+    #[test]
+    fn mha_mps_matches_cpu_and_repeats_or_unavailable() {
+        if !pipes().is_some_and(|p| p.mps) {
+            return;
+        }
+        for (seq, d, nh) in [(75usize, 192usize, 3usize), (33, 160, 2)] {
+            let q = noise(seq * d, 4, 3.0);
+            let k = noise(seq * d, 5, 3.0);
+            let v = noise(seq * d, 6, 2.0);
+            let gq = GpuTensor::upload(&q, seq, d).unwrap();
+            let gk = GpuTensor::upload(&k, seq, d).unwrap();
+            let gv = GpuTensor::upload(&v, seq, d).unwrap();
+            let b = Batch::new().unwrap();
+            let one = b.mha_mps(&gq, &gk, &gv, nh).expect("an MPS kernel");
+            let swapped = b.mha_mps(&gk, &gq, &gv, nh).expect("an MPS kernel");
+            let two = b.mha_mps(&gq, &gk, &gv, nh).expect("an MPS kernel");
+            b.finish().unwrap();
+            let one = one.download();
+            approx(&one, &cpu_mha(&q, &k, &v, seq, d, nh), 1e-5, "mha_mps");
+            approx(
+                &swapped.download(),
+                &cpu_mha(&k, &q, &v, seq, d, nh),
+                1e-5,
+                "mha_mps swapped",
+            );
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&one), bits(&two.download()));
+        }
+    }
+
+    /// An op that writes into a recycled buffer gives the bits it gives in a
+    /// new one, also when the buffer was full of NaN.
+    #[test]
+    fn a_recycled_buffer_leaves_no_trace_or_unavailable() {
+        type Op<'t> = (&'t str, Box<dyn Fn(&Batch) -> GpuTensor + 't>);
+        if !is_available() {
+            return;
+        }
+        let (seq, d, nh) = (70usize, 128usize, 2usize);
+        let up = |seed: u64| GpuTensor::upload(&noise(seq * d, seed, 3.0), seq, d).unwrap();
+        let (x, y, z) = (up(21), up(22), up(23));
+        let w = GpuWeightF16::upload(&noise(d * d, 24, 1.0), d, d).unwrap();
+        let row = GpuTensor::upload(&noise(d, 25, 1.0), 1, d).unwrap();
+        let mut ops: Vec<Op> = vec![
+            ("layernorm", Box::new(|b| b.layernorm(&x, &row, &row, 1e-5))),
+            ("gelu", Box::new(|b| b.gelu(&x, Some(&row)))),
+            ("add", Box::new(|b| b.add(&x, &y, Some(&row)))),
+            ("softmax", Box::new(|b| b.softmax(&x))),
+            ("im2col", Box::new(|b| b.im2col(&x, 3, 2, 1))),
+        ];
+        for kernel in [
+            W16Kernel::Mps,
+            W16Kernel::Sgh,
+            W16Kernel::Wide,
+            W16Kernel::V1,
+        ] {
+            let (x, w, row) = (&x, &w, &row);
+            ops.push((
+                "matmul_bias_w16",
+                Box::new(move |b| b.matmul_bias_w16_with(x, w, Some(row), kernel)),
+            ));
+        }
+        for kernel in [AttnKernel::Mps, AttnKernel::Flash, AttnKernel::FlashV1] {
+            let (x, y, z) = (&x, &y, &z);
+            ops.push(("mha", Box::new(move |b| b.mha_with(x, y, z, nh, kernel))));
+        }
+        for (name, op) in &ops {
+            let run = |spare: &Spare| {
+                let b = Batch::reusing(spare).unwrap();
+                let out = op(&b);
+                b.finish().unwrap();
+                out
+            };
+            let fresh = run(&Spare::default());
+            // One buffer of the output's size and one of a head's scores.
+            let spare = Spare::default();
+            for (rows, cols) in [(fresh.rows, fresh.cols), (seq, seq)] {
+                let nan = vec![f32::NAN; rows * cols];
+                spare.put(GpuTensor::upload(&nan, rows, cols).unwrap());
+            }
+            let reused = run(&spare);
+            // The output kept one; a head's scores went back.
+            assert_eq!(spare.0.borrow().len(), 1, "{name}");
+            let bits = |t: &GpuTensor| t.download().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert!(fresh.download().iter().all(|v| v.is_finite()), "{name}");
+            assert_eq!(bits(&fresh), bits(&reused), "{name}");
+        }
     }
 
     fn cpu_ln(x: &[f32], g: &[f32], be: &[f32], seq: usize, d: usize) -> Vec<f32> {
@@ -1460,7 +2227,7 @@ mod tests {
         let b1 = mk(dff, 0.005, 0.02);
         let w2 = mk(dff * d, 0.02, 0.15);
         let b2 = mk(d, 0.01, 0.03);
-        let lref = LayerWeightsRef {
+        let layer = || LayerWeightsRef {
             ln1_g: &ln1_g,
             ln1_b: &ln1_b,
             wq: &wq,
@@ -1479,24 +2246,30 @@ mod tests {
         };
         let x = mk(seq * d, 0.04, 0.6);
 
-        let enc = EncoderGpu::new(d, nh, dff, std::slice::from_ref(&lref)).unwrap();
-        let got = enc.forward(&x, seq).unwrap();
+        // One layer, then three, whose ops write into each other's buffers.
+        for n_layers in [1usize, 3] {
+            let layers: Vec<LayerWeightsRef> = (0..n_layers).map(|_| layer()).collect();
+            let enc = EncoderGpu::new(d, nh, dff, &layers).unwrap();
+            let got = enc.forward(&x, seq).unwrap();
 
-        // CPU reference layer (same op order as EncoderGpu::forward).
-        let n1 = cpu_ln(&x, &ln1_g, &ln1_b, seq, d);
-        let q = cpu_mmb(&n1, &wq, Some(&bq), seq, d, d);
-        let k = cpu_mmb(&n1, &wk, None, seq, d, d);
-        let v = cpu_mmb(&n1, &wv, Some(&bv), seq, d, d);
-        let attn = cpu_mha(&q, &k, &v, seq, d, nh);
-        let ao = cpu_mmb(&attn, &wo, Some(&bo), seq, d, d);
-        let x1 = cpu_add(&x, &ao);
-        let n2 = cpu_ln(&x1, &ln2_g, &ln2_b, seq, d);
-        let fc = cpu_mmb(&n2, &w1, Some(&b1), seq, d, dff);
-        let g = cpu_gelu(&fc);
-        let proj = cpu_mmb(&g, &w2, Some(&b2), seq, dff, d);
-        let want = cpu_add(&x1, &proj);
-
-        approx(&got, &want, 2e-2, "encoder_layer");
+            // CPU reference layers (same op order as EncoderGpu::forward).
+            let mut want = x.clone();
+            for _ in 0..n_layers {
+                let n1 = cpu_ln(&want, &ln1_g, &ln1_b, seq, d);
+                let q = cpu_mmb(&n1, &wq, Some(&bq), seq, d, d);
+                let k = cpu_mmb(&n1, &wk, None, seq, d, d);
+                let v = cpu_mmb(&n1, &wv, Some(&bv), seq, d, d);
+                let attn = cpu_mha(&q, &k, &v, seq, d, nh);
+                let ao = cpu_mmb(&attn, &wo, Some(&bo), seq, d, d);
+                let x1 = cpu_add(&want, &ao);
+                let n2 = cpu_ln(&x1, &ln2_g, &ln2_b, seq, d);
+                let fc = cpu_mmb(&n2, &w1, Some(&b1), seq, d, dff);
+                let g = cpu_gelu(&fc);
+                let proj = cpu_mmb(&g, &w2, Some(&b2), seq, dff, d);
+                want = cpu_add(&x1, &proj);
+            }
+            approx(&got, &want, 2e-2, "encoder layers");
+        }
     }
 
     /// A two-layer encoder with a conv stem (`n_mels = 8`, `d = 16`, 4 heads):
