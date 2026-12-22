@@ -6,7 +6,10 @@
 #![allow(unsafe_code)]
 
 pub mod compute;
-pub use compute::{ComputeContext, DeviceBuffer, Function, Grid, KernelArg, MathMode, Module, PinnedBuffer};
+pub use compute::{
+    AsKernelArg, ComputeContext, DeviceBuffer, Event, Function, Grid, KernelArg, MathMode, Module,
+    PinnedBuffer, Stream,
+};
 
 use std::ffi::{CStr, c_char, c_int};
 use std::fmt;
@@ -17,6 +20,11 @@ pub enum Error {
     Driver(String),
     Kernel(String),
     SizeOverflow(&'static str),
+    OutOfBounds {
+        offset: usize,
+        len: usize,
+        capacity: usize,
+    },
     BufferTooLarge { requested: usize, maximum: usize },
     Launch(String),
     Context(String),
@@ -29,6 +37,14 @@ impl fmt::Display for Error {
             Self::Driver(message) => write!(f, "CUDA driver: {message}"),
             Self::Kernel(message) => write!(f, "CUDA kernel: {message}"),
             Self::SizeOverflow(name) => write!(f, "CUDA {name} size overflow"),
+            Self::OutOfBounds {
+                offset,
+                len,
+                capacity,
+            } => write!(
+                f,
+                "CUDA buffer range [{offset}..{offset}+{len}] exceeds capacity {capacity}"
+            ),
             Self::BufferTooLarge { requested, maximum } => {
                 write!(f, "CUDA allocation {requested} exceeds maximum {maximum}")
             }
