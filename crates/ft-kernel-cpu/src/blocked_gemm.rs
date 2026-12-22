@@ -1,19 +1,23 @@
-//! `C = A B` for `f32` on processors with AVX2 and FMA, blocked as in BLIS, and
-//! attention on the same kernel.
+//! `C = A B` for `f32` on processors with AVX2, FMA and F16C, blocked as in BLIS,
+//! and attention on the same kernel.
 //!
 //! The kernel computes 6 rows by 16 columns at a time, the shape BLIS uses for
 //! Haswell and Zen 3, with the same depth and row blocks. `B` is packed once for
-//! all threads. The tasks take whole rows of `C`.
+//! all threads. The tasks take whole rows of `C`. `B` may be in half precision:
+//! it is widened as it is packed.
 //!
 //! Every value of `C` is a sum over blocks of [`DEPTH`] products that start at
 //! fixed places, so the result has the same bits at any number of threads. They
 //! are not the bits of `matrixmultiply`, which adds in another order.
 #![allow(unsafe_code)]
 
+use ft_core::Float16;
 use rayon::prelude::*;
 use std::arch::x86_64::{
-    __m256, _MM_HINT_T0, _mm_prefetch, _mm256_add_ps, _mm256_broadcast_ss, _mm256_fmadd_ps,
-    _mm256_load_ps, _mm256_loadu_ps, _mm256_setzero_ps, _mm256_storeu_ps,
+    __m256, _MM_HINT_T0, _mm_loadu_si128, _mm_prefetch, _mm256_add_ps, _mm256_broadcast_ss,
+    _mm256_cvtph_ps, _mm256_fmadd_ps, _mm256_load_ps, _mm256_loadu_ps, _mm256_permute2f128_ps,
+    _mm256_setzero_ps, _mm256_shuffle_ps, _mm256_store_ps, _mm256_storeu_ps, _mm256_unpackhi_ps,
+    _mm256_unpacklo_ps,
 };
 use std::cell::Cell;
 use std::mem::MaybeUninit;
@@ -43,11 +47,23 @@ const QUERIES: usize = 48;
 const LEAST_HEAD_WORK: usize = 1 << 20;
 /// Stands in for the rows that a last strip of fewer than [`ROWS`] lacks.
 static MISSING: [f32; DEPTH] = [0.0; DEPTH];
+/// Stands in for the columns that a last panel of fewer than [`COLUMNS`] lacks.
+static MISSING_HALVES: [Float16; DEPTH] = [Float16::ZERO; DEPTH];
 
-/// Proof that the processor has AVX2 and FMA.
+/// Proof that the processor has AVX2, FMA and F16C.
 #[derive(Clone, Copy)]
 pub(super) struct BlockedGemm {
     _private: (),
+}
+
+/// `B` as it lies in memory, without gaps.
+#[derive(Clone, Copy)]
+pub(super) enum Right<'a> {
+    /// `[k, n]`, row by row.
+    Rows(&'a [f32]),
+    /// `[k, n]`, column by column and in half precision, as a Whisper model file
+    /// has the weights of a layer.
+    HalfColumns(&'a [Float16]),
 }
 
 /// The size of each head of an attention.
@@ -77,8 +93,10 @@ thread_local! {
 
 impl BlockedGemm {
     pub(super) fn detect() -> Option<Self> {
-        (std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma"))
-            .then_some(Self { _private: () })
+        (std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c"))
+        .then_some(Self { _private: () })
     }
 
     /// Whether a product of `[m, k]` and `[k, n]` is large enough to gain.
@@ -101,19 +119,23 @@ impl BlockedGemm {
                 >= LEAST_HEAD_WORK
     }
 
-    /// Overwrite `c` with `a b`; all three are row-major without gaps.
+    /// Overwrite `c` with `a b`; `a` and `c` are row-major without gaps.
     pub(super) fn multiply(
         self,
         m: usize,
         k: usize,
         n: usize,
         a: &[f32],
-        b: &[f32],
+        b: Right<'_>,
         c: &mut [f32],
     ) {
         assert!(m > 0 && k > 0 && n > 0, "empty product");
         assert_eq!(a.len(), m * k, "left matrix size");
-        assert_eq!(b.len(), k * n, "right matrix size");
+        let b_len = match b {
+            Right::Rows(b) => b.len(),
+            Right::HalfColumns(b) => b.len(),
+        };
+        assert_eq!(b_len, k * n, "right matrix size");
         assert_eq!(c.len(), m * n, "output size");
         // About three tasks for each thread, so that a slow one can be made up for.
         let task_rows = m
@@ -126,11 +148,17 @@ impl BlockedGemm {
         space.clear();
         space.reserve_exact(panels * together.min(k));
         for start in (0..k).step_by(together) {
-            let b = &b[start * n..(start + together).min(k) * n];
-            let blocks = space.spare_capacity_mut()[..panels * (b.len() / n)]
+            let blocks = space.spare_capacity_mut()[..panels * together.min(k - start)]
                 .par_chunks_mut(panels * DEPTH)
-                .zip(b.par_chunks(DEPTH * n))
-                .map(|(space, b)| pack(space, b, n))
+                .enumerate()
+                .map(|(index, space)| {
+                    let first = start + index * DEPTH;
+                    let depth = space.len() / panels;
+                    match b {
+                        Right::Rows(b) => pack(space, &b[first * n..(first + depth) * n], n),
+                        Right::HalfColumns(b) => self.pack_half_columns(space, b, k, first),
+                    }
+                })
                 .collect::<Vec<_>>();
             c.par_chunks_mut(task_rows * n)
                 .zip(a.par_chunks(task_rows * k))
@@ -225,6 +253,38 @@ impl BlockedGemm {
                         }
                     });
             });
+    }
+
+    /// Pack the rows of `B` from `first` on, as many as `space` has room for, like
+    /// [`pack`]. The columns of `B` lie one after the other, `k` values each.
+    fn pack_half_columns<'a>(
+        self,
+        space: &'a mut [MaybeUninit<PanelRow>],
+        b: &[Float16],
+        k: usize,
+        first: usize,
+    ) -> &'a [PanelRow] {
+        let panels = (b.len() / k).div_ceil(COLUMNS);
+        let depth = space.len() / panels;
+        assert_eq!(space.len(), panels * depth, "packing space");
+        space
+            .par_chunks_mut(PANELS_PER_TASK * depth)
+            .zip(b.par_chunks(PANELS_PER_TASK * COLUMNS * k))
+            .for_each(|(panels, columns)| {
+                let columns = columns.chunks(COLUMNS * k);
+                for (panel, present) in panels.chunks_exact_mut(depth).zip(columns) {
+                    let mut columns = [&MISSING_HALVES[..depth]; COLUMNS];
+                    for (column, present) in columns.iter_mut().zip(present.chunks_exact(k)) {
+                        *column = &present[first..first + depth];
+                    }
+                    // SAFETY: `self` proves AVX2 and F16C.
+                    unsafe { widen_columns(&columns, panel) };
+                }
+            });
+        // SAFETY: `space` holds `depth` rows for each panel, there are as many
+        // panels as groups of COLUMNS columns in `b`, and `widen_columns` writes
+        // every row of a panel.
+        unsafe { space.assume_init_ref() }
     }
 
     /// `c = a b`, or `c += a b` if `add`, for some rows of `A` and of `C`, which
@@ -323,6 +383,61 @@ fn pack_transposed<'a>(
     unsafe { space.assume_init_ref() }
 }
 
+/// Write every row of a panel from its columns, which are at least as long.
+///
+/// # Safety
+///
+/// The processor has AVX2 and F16C.
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn widen_columns(columns: &[&[Float16]; COLUMNS], panel: &mut [MaybeUninit<PanelRow>]) {
+    let (blocks, rest) = panel.as_chunks_mut::<8>();
+    let whole = 8 * blocks.len();
+    for (half, columns) in columns.chunks_exact(8).enumerate() {
+        for (index, block) in blocks.iter_mut().enumerate() {
+            let mut wide = [_mm256_setzero_ps(); 8];
+            for (wide, column) in wide.iter_mut().zip(columns) {
+                let values = &column[8 * index..8 * index + 8];
+                // SAFETY: `values` are eight values of two bytes each.
+                *wide = _mm256_cvtph_ps(unsafe { _mm_loadu_si128(values.as_ptr().cast()) });
+            }
+            for (row, values) in block.iter_mut().zip(transposed(wide)) {
+                // SAFETY: a row has 16 values and the alignment of `PanelRow`, and
+                // `half` is 0 or 1.
+                unsafe { _mm256_store_ps(row.as_mut_ptr().cast::<f32>().add(8 * half), values) };
+            }
+        }
+    }
+    for (row, at) in rest.iter_mut().zip(whole..) {
+        row.write(PanelRow(columns.map(|column| column[at].to_f32())));
+    }
+}
+
+/// The transpose of eight rows of eight values.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn transposed(rows: [__m256; 8]) -> [__m256; 8] {
+    // Pairs of rows, then groups of four, then all eight. Each step works on the
+    // two halves of a register by themselves.
+    let mut pairs = rows;
+    for (pair, rows) in pairs.chunks_exact_mut(2).zip(rows.chunks_exact(2)) {
+        pair[0] = _mm256_unpacklo_ps(rows[0], rows[1]);
+        pair[1] = _mm256_unpackhi_ps(rows[0], rows[1]);
+    }
+    let mut fours = pairs;
+    for (four, pairs) in fours.chunks_exact_mut(4).zip(pairs.chunks_exact(4)) {
+        four[0] = _mm256_shuffle_ps::<0b01_00_01_00>(pairs[0], pairs[2]);
+        four[1] = _mm256_shuffle_ps::<0b11_10_11_10>(pairs[0], pairs[2]);
+        four[2] = _mm256_shuffle_ps::<0b01_00_01_00>(pairs[1], pairs[3]);
+        four[3] = _mm256_shuffle_ps::<0b11_10_11_10>(pairs[1], pairs[3]);
+    }
+    let mut all = fours;
+    for index in 0..4 {
+        all[index] = _mm256_permute2f128_ps::<0x20>(fours[index], fours[index + 4]);
+        all[index + 4] = _mm256_permute2f128_ps::<0x31>(fours[index], fours[index + 4]);
+    }
+    all
+}
+
 /// `c = a b`, or `c += a b` if `add`, for [`ROWS`] rows and [`COLUMNS`] columns.
 ///
 /// # Safety
@@ -374,7 +489,11 @@ unsafe fn kernel(a: &[&[f32]; ROWS], b: &[PanelRow], c: *mut f32, stride: usize,
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockedGemm, COLUMNS, DEPTH, HeadShape, MOST_PACKED, MOST_ROWS, QUERIES};
+    use super::{
+        BlockedGemm, COLUMNS, DEPTH, HeadShape, MOST_PACKED, MOST_ROWS, PANELS_PER_TASK, QUERIES,
+        Right,
+    };
+    use ft_core::Float16;
 
     /// Values between -1 and 1 without a pattern.
     fn noise(seed: u64, length: usize) -> Vec<f32> {
@@ -402,6 +521,17 @@ mod tests {
     }
 
     fn product(threads: usize, m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
+        product_with(threads, m, k, n, a, Right::Rows(b))
+    }
+
+    fn product_with(
+        threads: usize,
+        m: usize,
+        k: usize,
+        n: usize,
+        a: &[f32],
+        b: Right<'_>,
+    ) -> Vec<f32> {
         let gemm = BlockedGemm::detect().expect("the caller asked before");
         // What the output held before must not matter.
         let mut c = vec![f32::NAN; m * n];
@@ -468,6 +598,41 @@ mod tests {
         let single = bits(product(1, m, k, n, &a, &b));
         assert_eq!(single, bits(product(2, m, k, n, &a, &b)));
         assert_eq!(single, bits(product(7, m, k, n, &a, &b)));
+    }
+
+    #[test]
+    fn half_columns_give_the_bits_of_the_widened_matrix() {
+        if BlockedGemm::detect().is_none() {
+            return;
+        }
+        for (m, k, n) in [
+            (1, 1, 1),
+            (6, 8, 16),
+            (5, 7, 15),
+            (24, DEPTH, 32),
+            (25, DEPTH + 9, 33),
+            // More panels than one task packs.
+            (13, 2 * DEPTH + 15, (PANELS_PER_TASK + 1) * COLUMNS + 3),
+            // Two blocks are packed together, the rest after them.
+            (7, 2 * DEPTH + 12, MOST_PACKED / (2 * DEPTH) * COLUMNS),
+        ] {
+            let a = noise(8, m * k);
+            let mut columns = noise(9, k * n)
+                .into_iter()
+                .map(Float16::from_f32)
+                .collect::<Vec<_>>();
+            // A half too small for the usual exponents keeps its value as well.
+            columns[0] = Float16::from_bits(1);
+            let mut rows = vec![f32::NAN; k * n];
+            for (index, half) in columns.iter().enumerate() {
+                rows[index % k * n + index / k] = half.to_f32();
+            }
+            let widened = bits(product(3, m, k, n, &a, &rows));
+            for threads in [1, 5] {
+                let half = product_with(threads, m, k, n, &a, Right::HalfColumns(&columns));
+                assert_eq!(bits(half), widened, "[{m},{k}] x [{k},{n}]");
+            }
+        }
     }
 
     /// `softmax` in the plainest form.

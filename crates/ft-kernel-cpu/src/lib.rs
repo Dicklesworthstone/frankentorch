@@ -7076,7 +7076,7 @@ fn softmax_row_f32(row: &mut [f32], limit: usize, scale: f32, poly: bool) {
 
 /// [`sdpa_forward_f32`] without a mask, by the fastest route there is.
 ///
-/// On x86 processors with AVX2 and FMA, large heads take the kernel of
+/// On x86 processors with AVX2, FMA and F16C, large heads take the kernel of
 /// [`matmul_f32_fastest`], which packs the keys and values once for all queries.
 /// The results have the same bits at any number of threads, but not those of
 /// [`sdpa_forward_f32`]. Everything else takes that function.
@@ -48442,10 +48442,10 @@ pub fn matmul_tensor_contiguous_f32_into(
 /// Overwrite `c` with the product of `a`, `[m, k]`, and `b`, `[k, n]`, by the
 /// fastest route there is. All three are row-major without gaps.
 ///
-/// On x86 processors with AVX2 and FMA, large products take a kernel of this
-/// crate that packs `b` once for all threads. Its results have the same bits at
-/// any number of threads, but not those of [`matmul_tensor_contiguous_f32`], which
-/// adds in another order. Everything else takes that function's route.
+/// On x86 processors with AVX2, FMA and F16C, large products take a kernel of
+/// this crate that packs `b` once for all threads. Its results have the same bits
+/// at any number of threads, but not those of [`matmul_tensor_contiguous_f32`],
+/// which adds in another order. Everything else takes that function's route.
 ///
 /// # Panics
 ///
@@ -48458,10 +48458,57 @@ pub fn matmul_f32_fastest(m: usize, k: usize, n: usize, a: &[f32], b: &[f32], c:
     if blocked_gemm::BlockedGemm::suits(m, k, n)
         && let Some(gemm) = blocked_gemm::BlockedGemm::detect()
     {
-        gemm.multiply(m, k, n, a, b, c);
+        gemm.multiply(m, k, n, a, blocked_gemm::Right::Rows(b), c);
         return;
     }
     gemm::sgemm_reused_output(m, k, n, a, b, c);
+}
+
+/// Whether [`matmul_f32_by_half_columns`] has a kernel for this processor.
+#[must_use]
+pub fn has_half_columns_kernel() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        blocked_gemm::BlockedGemm::detect().is_some()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Overwrite `c` with the product of `a`, `[m, k]`, and `b`, `[k, n]`, where `b`
+/// lies column by column and in half precision: the weights of a layer as a file
+/// stores them, `[outputs, inputs]`. `a` and `c` are row-major; nothing has gaps.
+///
+/// The weights are widened as they are packed, so no `f32` copy of them has to
+/// exist. For products of the size [`matmul_f32_fastest`] gives to this crate's
+/// kernel, the results have the same bits as there.
+///
+/// Returns `false` and leaves `c` alone if [`has_half_columns_kernel`] does.
+///
+/// # Panics
+///
+/// If a slice does not have the length its shape asks for, or a size is zero.
+#[must_use]
+pub fn matmul_f32_by_half_columns(
+    m: usize,
+    k: usize,
+    n: usize,
+    a: &[f32],
+    b: &[ft_core::Float16],
+    c: &mut [f32],
+) -> bool {
+    assert!(m > 0 && k > 0 && n > 0, "empty product");
+    assert_eq!(Some(a.len()), m.checked_mul(k), "left matrix size");
+    assert_eq!(Some(b.len()), k.checked_mul(n), "right matrix size");
+    assert_eq!(Some(c.len()), m.checked_mul(n), "output size");
+    #[cfg(target_arch = "x86_64")]
+    if let Some(gemm) = blocked_gemm::BlockedGemm::detect() {
+        gemm.multiply(m, k, n, a, blocked_gemm::Right::HalfColumns(b), c);
+        return true;
+    }
+    false
 }
 
 /// Quantize a row-major weight matrix `w` of shape `[out, in_]` (PyTorch
