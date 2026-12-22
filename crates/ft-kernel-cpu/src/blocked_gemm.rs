@@ -15,6 +15,7 @@ use std::arch::x86_64::{
     __m256, _MM_HINT_T0, _mm_prefetch, _mm256_add_ps, _mm256_broadcast_ss, _mm256_fmadd_ps,
     _mm256_load_ps, _mm256_loadu_ps, _mm256_setzero_ps, _mm256_storeu_ps,
 };
+use std::cell::Cell;
 use std::mem::MaybeUninit;
 
 /// Rows of the kernel. Its sums take twelve registers of the sixteen, a row of
@@ -63,6 +64,17 @@ pub(super) struct HeadShape {
 #[repr(C, align(64))]
 struct PanelRow([f32; COLUMNS]);
 
+/// The most panel rows packed at once, 8 MiB, unless one block needs more. The
+/// threads meet after packing and after multiplying, so fewer rounds waste less
+/// of their time; more than this no longer fits into a shared cache.
+const MOST_PACKED: usize = (8 << 20) / size_of::<PanelRow>();
+
+thread_local! {
+    /// Empty between products. Kept, because the system would hand out and clear
+    /// this much memory anew for every product.
+    static PACKING_SPACE: Cell<Vec<PanelRow>> = const { Cell::new(Vec::new()) };
+}
+
 impl BlockedGemm {
     pub(super) fn detect() -> Option<Self> {
         (std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma"))
@@ -109,25 +121,35 @@ impl BlockedGemm {
             .next_multiple_of(ROWS)
             .clamp(FEWEST_ROWS, MOST_ROWS);
         let panels = n.div_ceil(COLUMNS);
-        let mut space = Vec::with_capacity(panels * DEPTH.min(k));
-        for first in (0..k).step_by(DEPTH) {
-            let depth = DEPTH.min(k - first);
-            let packed_b = pack(
-                &mut space.spare_capacity_mut()[..panels * depth],
-                &b[first * n..(first + depth) * n],
-                n,
-            );
+        let together = (MOST_PACKED / (panels * DEPTH)).max(1) * DEPTH;
+        let mut space = PACKING_SPACE.take();
+        space.clear();
+        space.reserve_exact(panels * together.min(k));
+        for start in (0..k).step_by(together) {
+            let b = &b[start * n..(start + together).min(k) * n];
+            let blocks = space.spare_capacity_mut()[..panels * (b.len() / n)]
+                .par_chunks_mut(panels * DEPTH)
+                .zip(b.par_chunks(DEPTH * n))
+                .map(|(space, b)| pack(space, b, n))
+                .collect::<Vec<_>>();
             c.par_chunks_mut(task_rows * n)
                 .zip(a.par_chunks(task_rows * k))
                 .for_each_init(Vec::new, |near, (c, a)| {
-                    // Rows of a wide matrix lie so far apart that they compete
-                    // for the same places in the cache. Copied, they do not.
-                    near.clear();
-                    for row in a.chunks_exact(k) {
-                        near.extend_from_slice(&row[first..first + depth]);
+                    for (index, packed_b) in blocks.iter().enumerate() {
+                        let first = start + index * DEPTH;
+                        let depth = packed_b.len() / panels;
+                        // Rows of a wide matrix lie so far apart that they compete
+                        // for the same places in the cache. Copied, they do not.
+                        near.clear();
+                        for row in a.chunks_exact(k) {
+                            near.extend_from_slice(&row[first..first + depth]);
+                        }
+                        self.multiply_rows(near.chunks_exact(depth), packed_b, c, n, first > 0);
                     }
-                    self.multiply_rows(near.chunks_exact(depth), packed_b, c, n, first > 0);
                 });
+        }
+        if space.capacity() <= MOST_PACKED {
+            PACKING_SPACE.set(space);
         }
     }
 
@@ -352,7 +374,7 @@ unsafe fn kernel(a: &[&[f32]; ROWS], b: &[PanelRow], c: *mut f32, stride: usize,
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockedGemm, DEPTH, HeadShape, MOST_ROWS, QUERIES};
+    use super::{BlockedGemm, COLUMNS, DEPTH, HeadShape, MOST_PACKED, MOST_ROWS, QUERIES};
 
     /// Values between -1 and 1 without a pattern.
     fn noise(seed: u64, length: usize) -> Vec<f32> {
@@ -413,6 +435,8 @@ mod tests {
             (25, DEPTH + 1, 33),
             (61, 2 * DEPTH + 3, 129),
             (MOST_ROWS + 1, 40, 300),
+            // Two blocks are packed together, the rest after them.
+            (7, 3 * DEPTH + 3, MOST_PACKED / (2 * DEPTH) * COLUMNS),
         ] {
             let a = noise(1, m * k);
             let b = noise(2, k * n);
