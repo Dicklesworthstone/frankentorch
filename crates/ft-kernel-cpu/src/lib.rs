@@ -25,6 +25,8 @@ use std::fmt;
 use std::simd::Simd;
 
 #[cfg(target_arch = "x86_64")]
+mod blocked_gemm;
+#[cfg(target_arch = "x86_64")]
 mod dynamic_int8_x86;
 mod masked_conv2d;
 
@@ -6590,6 +6592,92 @@ pub fn sdpa_forward_masked_gqa_f64(
     out
 }
 
+/// `x.exp()`, without the C library where that is slow.
+///
+/// Rust programs for Windows that are built with MinGW get `expf` from MinGW, an
+/// x87 routine (`frndint`, `f2xm1`, `fscale`) that takes tens of nanoseconds a
+/// call. Other C libraries need 2 or 3. In a softmax over attention scores that
+/// is enough to double the time of the whole layer. There this is
+/// [`exp_f32_table`]; everywhere else it is `f32::exp`, bit for bit.
+#[inline]
+#[must_use]
+pub fn exp_f32(x: f32) -> f32 {
+    if cfg!(all(windows, target_env = "gnu")) {
+        exp_f32_table(x)
+    } else {
+        x.exp()
+    }
+}
+
+/// `exp` for `f32` after `expf` of Arm's optimized-routines (MIT license,
+/// copyright Arm Limited), which glibc and musl use as well: with
+/// `x * 32 / ln 2 = k + r`, a table gives `2^(k/32)` and a cubic `2^(r/32)`.
+/// Never more than one step from the correctly rounded value.
+#[inline]
+fn exp_f32_table(x: f32) -> f32 {
+    /// The bits of `2^(i/32)` less `i << 47`, so that adding `k << 47` for any
+    /// `k` whose last five bits are `i` gives the bits of `2^(k/32)`.
+    const TABLE: [u64; 32] = [
+        0x3ff0_0000_0000_0000,
+        0x3fef_d9b0_d315_8574,
+        0x3fef_b558_6cf9_890f,
+        0x3fef_9301_d012_5b51,
+        0x3fef_72b8_3c7d_517b,
+        0x3fef_5487_3168_b9aa,
+        0x3fef_387a_6e75_6238,
+        0x3fef_1e9d_f51f_dee1,
+        0x3fef_06fe_0a31_b715,
+        0x3fee_f1a7_373a_a9cb,
+        0x3fee_dea6_4c12_3422,
+        0x3fee_ce08_6061_892d,
+        0x3fee_bfda_d536_2a27,
+        0x3fee_b42b_569d_4f82,
+        0x3fee_ab07_dd48_5429,
+        0x3fee_a47e_b03a_5585,
+        0x3fee_a09e_667f_3bcd,
+        0x3fee_9f75_e8ec_5f74,
+        0x3fee_a114_73eb_0187,
+        0x3fee_a589_994c_ce13,
+        0x3fee_ace5_422a_a0db,
+        0x3fee_b737_b0cd_c5e5,
+        0x3fee_c491_82a3_f090,
+        0x3fee_d503_b23e_255d,
+        0x3fee_e89f_995a_d3ad,
+        0x3fee_ff76_f2fb_5e47,
+        0x3fef_199b_dd85_529c,
+        0x3fef_3720_dcef_9069,
+        0x3fef_5818_dcfb_a487,
+        0x3fef_7c97_337b_9b5f,
+        0x3fef_a4af_a2a4_90da,
+        0x3fef_d076_5b6e_4540,
+    ];
+    /// `32 / ln 2`.
+    const SCALE: f64 = f64::from_bits(0x3ff7_1547_652b_82fe) * 32.0;
+    /// `1.5 * 2^52`: a small number added to it is rounded to an integer, which
+    /// is then in the low bits.
+    const SHIFT: f64 = 6_755_399_441_055_744.0;
+    const C0: f64 = f64::from_bits(0x3fac_6af8_4b91_2394) / 32_768.0;
+    const C1: f64 = f64::from_bits(0x3fce_bfce_50fa_c4f3) / 1_024.0;
+    const C2: f64 = f64::from_bits(0x3fe6_2e42_ff0c_52d6) / 32.0;
+    /// `ln 2^128`: above it the result is infinite.
+    const HIGHEST: f32 = f32::from_bits(0x42b1_7217);
+    /// `ln 2^-150`: below it the result is zero.
+    const LOWEST: f32 = f32::from_bits(0xc2cf_f1b4);
+
+    if x > HIGHEST {
+        return f32::INFINITY;
+    }
+    if x < LOWEST {
+        return 0.0;
+    }
+    let z = SCALE * f64::from(x);
+    let shifted = z + SHIFT;
+    let k = shifted.to_bits();
+    let r = z - (shifted - SHIFT);
+    let power = f64::from_bits(TABLE[(k % 32) as usize].wrapping_add(k << 47));
+    (((C0 * r + C1) * (r * r) + (C2 * r + 1.0)) * power) as f32
+}
+
 /// Opt-in: replace [`sdpa_forward_f32`]'s scalar `libm` softmax with an 8-lane
 /// polynomial one (`FT_SDPA_POLY_EXP=1`). Probed once, cached.
 ///
@@ -6910,7 +6998,7 @@ fn softmax_row_f32_poly(row: &mut [f32], limit: usize, scale: f32) {
         // Degenerate row: reproduce the scalar kernel's own behaviour exactly.
         let mut sum = 0.0f32;
         for s in row.iter_mut().take(limit) {
-            let e = (*s - m).exp();
+            let e = exp_f32(*s - m);
             *s = e;
             sum += e;
         }
@@ -6937,7 +7025,7 @@ fn softmax_row_f32_poly(row: &mut [f32], limit: usize, scale: f32) {
     }
     let mut sum: f32 = vsum.to_array().iter().sum();
     for s in row[i..limit].iter_mut() {
-        let e = (*s - m).exp();
+        let e = exp_f32(*s - m);
         *s = e;
         sum += e;
     }
@@ -6956,6 +7044,78 @@ fn softmax_row_f32_poly(row: &mut [f32], limit: usize, scale: f32) {
     for s in row.iter_mut().skip(limit) {
         *s = 0.0;
     }
+}
+
+/// `softmax(scale * row[..limit])` in place, zeroing `row[limit..]`, with the
+/// vector `exp` if `poly`.
+fn softmax_row_f32(row: &mut [f32], limit: usize, scale: f32, poly: bool) {
+    if poly {
+        softmax_row_f32_poly(row, limit, scale);
+        return;
+    }
+    let mut m = f32::NEG_INFINITY;
+    for s in row.iter_mut().take(limit) {
+        *s *= scale;
+        if *s > m {
+            m = *s;
+        }
+    }
+    let mut sum = 0.0f32;
+    for s in row.iter_mut().take(limit) {
+        let e = exp_f32(*s - m);
+        *s = e;
+        sum += e;
+    }
+    for s in row.iter_mut().take(limit) {
+        *s /= sum;
+    }
+    for s in row.iter_mut().skip(limit) {
+        *s = 0.0;
+    }
+}
+
+/// [`sdpa_forward_f32`] without a mask, by the fastest route there is.
+///
+/// On x86 processors with AVX2 and FMA, large heads take the kernel of
+/// [`matmul_f32_fastest`], which packs the keys and values once for all queries.
+/// The results have the same bits at any number of threads, but not those of
+/// [`sdpa_forward_f32`]. Everything else takes that function.
+///
+/// # Panics
+///
+/// If a slice does not have the length its shape asks for.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn sdpa_forward_f32_fastest(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    num_bh: usize,
+    seq_q: usize,
+    seq_k: usize,
+    d_k: usize,
+    d_v: usize,
+    scale: f32,
+) -> Vec<f32> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let head = blocked_gemm::HeadShape {
+            queries: seq_q,
+            keys: seq_k,
+            key_width: d_k,
+            value_width: d_v,
+        };
+        if blocked_gemm::BlockedGemm::suits_attention(head)
+            && let Some(gemm) = blocked_gemm::BlockedGemm::detect()
+        {
+            let poly = sdpa_poly_exp_enabled();
+            let mut out = vec![0.0f32; num_bh * seq_q * d_v];
+            let softmax = |row: &mut [f32]| softmax_row_f32(row, seq_k, scale, poly);
+            gemm.attention(head, q, k, v, &softmax, &mut out);
+            return out;
+        }
+    }
+    sdpa_forward_f32(q, k, v, num_bh, seq_q, seq_k, d_k, d_v, scale, false)
 }
 
 /// f32 mirror of [`sdpa_forward_f64`] (the common transformer inference dtype):
@@ -6996,30 +7156,7 @@ pub fn sdpa_forward_f32(
         for r in 0..br {
             let qi = q0 + r;
             let limit = if causal { (qi + 1).min(seq_k) } else { seq_k };
-            let row = &mut sc[r * seq_k..(r + 1) * seq_k];
-            if poly {
-                softmax_row_f32_poly(row, limit, scale);
-                continue;
-            }
-            let mut m = f32::NEG_INFINITY;
-            for s in row.iter_mut().take(limit) {
-                *s *= scale;
-                if *s > m {
-                    m = *s;
-                }
-            }
-            let mut sum = 0.0f32;
-            for s in row.iter_mut().take(limit) {
-                let e = (*s - m).exp();
-                *s = e;
-                sum += e;
-            }
-            for s in row.iter_mut().take(limit) {
-                *s /= sum;
-            }
-            for s in row.iter_mut().skip(limit) {
-                *s = 0.0;
-            }
+            softmax_row_f32(&mut sc[r * seq_k..(r + 1) * seq_k], limit, scale, poly);
         }
         gemm::sgemm(br, seq_k, d_v, &sc, vh, o_block);
     };
@@ -7304,7 +7441,7 @@ pub fn sdpa_backward_f32(
                 }
                 let mut sum = 0.0f32;
                 for s in row.iter_mut().take(limit) {
-                    let e = (*s - m).exp();
+                    let e = exp_f32(*s - m);
                     *s = e;
                     sum += e;
                 }
@@ -7425,7 +7562,7 @@ pub fn sdpa_backward_f32_unit_dout(
                 }
                 let mut sum = 0.0f32;
                 for s in row.iter_mut().take(limit) {
-                    let e = (*s - m).exp();
+                    let e = exp_f32(*s - m);
                     *s = e;
                     sum += e;
                 }
@@ -22907,7 +23044,7 @@ fn log_softmax_row_norm_f64(row: &[f64]) -> (f64, f64) {
 /// f32 mirror of [`log_softmax_row_norm_f64`] (collapse margin ~16.6 in f32).
 fn log_softmax_row_norm_f32(row: &[f32]) -> (f32, f32) {
     let max_val = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let shifted_exp = |x: f32| (x - max_val).exp();
+    let shifted_exp = |x: f32| exp_f32(x - max_val);
     let log_norm = match row.iter().position(|&x| x == max_val) {
         Some(i) if max_val.is_finite() => (pairwise_sum_map_f32(&row[..i], shifted_exp)
             + pairwise_sum_map_f32(&row[i + 1..], shifted_exp))
@@ -47451,7 +47588,7 @@ fn gelu_value_f32(x: f32) -> f32 {
 }
 
 fn silu_value_f32(x: f32) -> f32 {
-    x / (1.0f32 + (-x).exp())
+    x / (1.0f32 + exp_f32(-x))
 }
 
 fn leaky_relu_value_f32(x: f32) -> f32 {
@@ -47500,7 +47637,11 @@ fn hardtanh_value_f32(x: f32) -> f32 {
 fn softplus_value_f32(x: f32) -> f32 {
     // Mirrors softplus_value (f64): only the upper threshold is needed;
     // log1p(exp(x)) is precise for negative x and decays smoothly.
-    if x > 20.0f32 { x } else { x.exp().ln_1p() }
+    if x > 20.0f32 {
+        x
+    } else {
+        exp_f32(x).ln_1p()
+    }
 }
 
 fn mish_value_f32(x: f32) -> f32 {
@@ -47545,7 +47686,7 @@ macro_rules! define_unary_f32 {
     };
 }
 
-define_unary_f32!(exp_tensor_contiguous_f32, f32::exp, PARALLEL_THRESHOLD);
+define_unary_f32!(exp_tensor_contiguous_f32, exp_f32, PARALLEL_THRESHOLD);
 define_unary_f32!(log_tensor_contiguous_f32, f32::ln, PARALLEL_THRESHOLD);
 pub fn relu_tensor_contiguous_f32(
     input: &[f32],
@@ -47556,7 +47697,7 @@ pub fn relu_tensor_contiguous_f32(
 }
 define_unary_f32!(
     sigmoid_tensor_contiguous_f32,
-    |v: f32| 1.0f32 / (1.0f32 + (-v).exp()),
+    |v: f32| 1.0f32 / (1.0f32 + exp_f32(-v)),
     PARALLEL_THRESHOLD
 );
 define_unary_f32!(tanh_tensor_contiguous_f32, f32::tanh, PARALLEL_THRESHOLD);
@@ -48296,6 +48437,31 @@ pub fn matmul_tensor_contiguous_f32_into(
     }
 
     Ok(())
+}
+
+/// Overwrite `c` with the product of `a`, `[m, k]`, and `b`, `[k, n]`, by the
+/// fastest route there is. All three are row-major without gaps.
+///
+/// On x86 processors with AVX2 and FMA, large products take a kernel of this
+/// crate that packs `b` once for all threads. Its results have the same bits at
+/// any number of threads, but not those of [`matmul_tensor_contiguous_f32`], which
+/// adds in another order. Everything else takes that function's route.
+///
+/// # Panics
+///
+/// If a slice does not have the length its shape asks for.
+pub fn matmul_f32_fastest(m: usize, k: usize, n: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
+    assert_eq!(Some(a.len()), m.checked_mul(k), "left matrix size");
+    assert_eq!(Some(b.len()), k.checked_mul(n), "right matrix size");
+    assert_eq!(Some(c.len()), m.checked_mul(n), "output size");
+    #[cfg(target_arch = "x86_64")]
+    if blocked_gemm::BlockedGemm::suits(m, k, n)
+        && let Some(gemm) = blocked_gemm::BlockedGemm::detect()
+    {
+        gemm.multiply(m, k, n, a, b, c);
+        return;
+    }
+    gemm::sgemm_reused_output(m, k, n, a, b, c);
 }
 
 /// Quantize a row-major weight matrix `w` of shape `[out, in_]` (PyTorch
@@ -49822,7 +49988,7 @@ pub fn softmax_dim_tensor_contiguous_f32(
         let process = |out_slice: &mut [f32], in_slice: &[f32]| {
             let max_val = in_slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             for (out, &x) in out_slice.iter_mut().zip(in_slice.iter()) {
-                *out = (x - max_val).exp();
+                *out = exp_f32(x - max_val);
             }
             let sum = pairwise_sum_f32(out_slice);
             for v in out_slice {
@@ -49851,7 +50017,7 @@ pub fn softmax_dim_tensor_contiguous_f32(
             }
             let max_val = scratch.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             for v in scratch.iter_mut() {
-                *v = (*v - max_val).exp();
+                *v = exp_f32(*v - max_val);
             }
             let sum = pairwise_sum_f32(scratch);
             for (r, &exp_x) in scratch.iter().enumerate() {
@@ -49989,7 +50155,7 @@ fn softmax_dim_block_transpose_trick_f32(
             }
             let max_val = trow.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             for v in trow.iter_mut() {
-                *v = (*v - max_val).exp();
+                *v = exp_f32(*v - max_val);
             }
             let sum = pairwise_sum_f32(trow);
             for v in trow.iter_mut() {
@@ -58998,6 +59164,38 @@ mod tests {
         assert_eq!(crate::sdpa_br_pick(1500, 4, 16), crate::SDPA_BR_SMALL);
         // short sequences never coarsen below the floor
         assert_eq!(crate::sdpa_br_pick(96, 4, 16), crate::SDPA_BR_SMALL);
+    }
+
+    /// The table version of `exp` against `f64::exp` rounded to `f32`: every
+    /// 1,021st value of the whole range, both signs, and the ends by hand.
+    #[test]
+    fn exp_f32_table_is_within_one_step_of_the_rounded_value() {
+        use super::exp_f32_table;
+
+        let (mut tried, mut off) = (0_u32, 0_u32);
+        for end in [89.0_f32, -104.0] {
+            for bits in (0.0_f32.copysign(end).to_bits()..=end.to_bits()).step_by(1021) {
+                let x = f32::from_bits(bits);
+                let got = exp_f32_table(x);
+                let want = f64::from(x).exp() as f32;
+                let steps = got.to_bits().abs_diff(want.to_bits());
+                assert!(steps <= 1, "exp({x:e}) is {got:e}, expected {want:e}");
+                tried += 1;
+                off += steps;
+            }
+        }
+        assert!(tried > 2_000_000);
+        assert!(off < tried / 500, "{off} of {tried} are not rounded correctly");
+
+        assert_eq!(exp_f32_table(0.0), 1.0);
+        assert_eq!(exp_f32_table(-0.0), 1.0);
+        assert_eq!(exp_f32_table(f32::INFINITY), f32::INFINITY);
+        assert_eq!(exp_f32_table(f32::MAX), f32::INFINITY);
+        assert_eq!(exp_f32_table(f32::NEG_INFINITY).to_bits(), 0);
+        assert_eq!(exp_f32_table(f32::MIN).to_bits(), 0);
+        assert!(exp_f32_table(f32::NAN).is_nan());
+        // The smallest results are subnormal, not zero.
+        assert_eq!(exp_f32_table(-103.0).to_bits(), 1);
     }
 
     /// The `FT_SDPA_POLY_EXP` row softmax must agree with the scalar one it
