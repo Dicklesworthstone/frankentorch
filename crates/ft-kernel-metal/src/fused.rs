@@ -611,12 +611,19 @@ pub fn encoder_rounding(head_dim: usize) -> Option<EncoderRounding> {
     })
 }
 
+/// The default device. Buffers need no more than this, so weights can be
+/// uploaded while another thread compiles the kernels of [`pipes`].
+fn device() -> Option<&'static Device> {
+    static DEVICE: OnceLock<Option<Device>> = OnceLock::new();
+    DEVICE.get_or_init(Device::system_default).as_ref()
+}
+
 static PIPES: OnceLock<Option<Pipes>> = OnceLock::new();
 
 fn pipes() -> Option<&'static Pipes> {
     PIPES
         .get_or_init(|| {
-            let device = Device::system_default()?;
+            let device = device()?.clone();
             let lib = device
                 .new_library_with_source(SRC, &CompileOptions::new())
                 .ok()?;
@@ -653,6 +660,7 @@ fn pipes() -> Option<&'static Pipes> {
 }
 
 /// A `[rows, cols]` row-major f32 tensor resident in GPU (unified) memory.
+#[derive(Debug)]
 pub struct GpuTensor {
     buf: Buffer,
     pub rows: usize,
@@ -662,7 +670,7 @@ pub struct GpuTensor {
 impl GpuTensor {
     /// Upload a row-major `[rows, cols]` slice to a resident GPU buffer.
     pub fn upload(data: &[f32], rows: usize, cols: usize) -> Result<GpuTensor, Error> {
-        let p = pipes().ok_or(Error::Unavailable)?;
+        let device = device().ok_or(Error::Unavailable)?;
         if data.len() != rows * cols {
             return Err(Error::Kernel(format!(
                 "upload shape: {} != {rows}x{cols}",
@@ -670,7 +678,7 @@ impl GpuTensor {
             )));
         }
         Ok(GpuTensor {
-            buf: p.device.new_buffer_with_data(
+            buf: device.new_buffer_with_data(
                 data.as_ptr() as *const _,
                 (data.len() * 4).max(4) as u64,
                 SHARED,
@@ -713,6 +721,7 @@ impl GpuTensor {
 /// weights: uploaded once via f32→f16 conversion (bit-identical to the
 /// per-tile conversion the f32-operand kernels perform), halving resident
 /// weight bytes and per-window weight bandwidth.
+#[derive(Debug)]
 pub struct GpuWeightF16 {
     buf: Buffer,
     pub rows: usize,
@@ -722,21 +731,78 @@ pub struct GpuWeightF16 {
 impl GpuWeightF16 {
     /// Convert a row-major f32 slice to f16 and upload it once.
     pub fn upload(data: &[f32], rows: usize, cols: usize) -> Result<GpuWeightF16, Error> {
-        let p = pipes().ok_or(Error::Unavailable)?;
         if data.len() != rows * cols {
             return Err(Error::Kernel(format!(
                 "upload_f16 shape: {} != {rows}x{cols}",
                 data.len()
             )));
         }
-        let buf = p.device.new_buffer((data.len() * 2).max(4) as u64, SHARED);
-        // SAFETY: a new shared buffer of at least that many f16, page aligned
-        // and zeroed, that neither the GPU nor anyone else uses yet.
-        let halves = unsafe {
-            std::slice::from_raw_parts_mut(buf.contents().cast::<half::f16>(), data.len())
-        };
-        halves.convert_from_f32_slice(data);
+        Self::filled(rows, cols, |halves| halves.convert_from_f32_slice(data))
+    }
+
+    /// Upload the transpose of a row-major `[rows, cols]` matrix of
+    /// little-endian f16, the layout checkpoints store, as `[cols, rows]`. The
+    /// values are copied bit for bit, with no f32 copy in between.
+    pub fn upload_transposed(raw: &[u8], rows: usize, cols: usize) -> Result<GpuWeightF16, Error> {
+        if raw.len() != rows * cols * 2 {
+            return Err(Error::Kernel(format!(
+                "upload_transposed shape: {} bytes != {rows}x{cols} f16",
+                raw.len()
+            )));
+        }
+        const TILE: usize = 64;
+        let (values, _) = raw.as_chunks::<2>();
+        Self::filled(cols, rows, |halves| {
+            // Tiles keep both the rows read and the rows written in cache.
+            for r0 in (0..rows).step_by(TILE) {
+                let tile_rows = r0..(r0 + TILE).min(rows);
+                for c0 in (0..cols).step_by(TILE) {
+                    for c in c0..(c0 + TILE).min(cols) {
+                        let out = &mut halves[c * rows..][tile_rows.clone()];
+                        for (o, r) in out.iter_mut().zip(tile_rows.clone()) {
+                            *o = half::f16::from_le_bytes(values[r * cols + c]);
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    /// A new `[rows, cols]` tensor holding what `fill` writes.
+    fn filled(
+        rows: usize,
+        cols: usize,
+        fill: impl FnOnce(&mut [half::f16]),
+    ) -> Result<GpuWeightF16, Error> {
+        let device = device().ok_or(Error::Unavailable)?;
+        let n = rows * cols;
+        let buf = device.new_buffer((n * 2).max(4) as u64, SHARED);
+        let contents = buf.contents().cast::<half::f16>();
+        if contents.is_null() {
+            return Err(Error::Kernel(format!(
+                "no memory for a {rows}x{cols} f16 tensor"
+            )));
+        }
+        // SAFETY: a new shared buffer of at least `n` f16, page aligned and
+        // zeroed, that neither the GPU nor anyone else uses yet.
+        fill(unsafe { std::slice::from_raw_parts_mut(contents, n) });
         Ok(GpuWeightF16 { buf, rows, cols })
+    }
+
+    /// This tensor as row-major f32, which holds every f16 exactly.
+    #[must_use]
+    pub fn download(&self) -> Vec<f32> {
+        // SAFETY: the buffer is this long, holds f16 since [`Self::filled`], and
+        // nothing writes to it after that: the GPU only reads weights.
+        let halves = unsafe {
+            std::slice::from_raw_parts(
+                self.buf.contents().cast::<half::f16>(),
+                self.buf.length() as usize / 2,
+            )
+        };
+        let mut out = vec![0.0; self.rows * self.cols];
+        halves[..out.len()].convert_to_f32_slice(&mut out);
+        out
     }
 
     /// The whole tensor, for an [`mps::Product`].
@@ -1458,27 +1524,58 @@ impl<'a> Batch<'a> {
 pub const LN_EPS: f32 = 1e-5;
 
 /// One encoder layer's weights, resident on the GPU. Attention weights `wq/wk/wv/wo`
-/// and MLP `w1/w2` are `[in, out]` row-major (pre-transposed, ready for `x @ w`).
-struct LayerWeightsGpu {
-    ln1_g: GpuTensor,
-    ln1_b: GpuTensor,
+/// and MLP `w1/w2` are `[in, out]` row-major (pre-transposed, ready for `x @ w`),
+/// norms and biases `[1, n]`. The memory is shared with the CPU, which can read
+/// everything back with `download`.
+#[derive(Debug)]
+pub struct LayerWeightsGpu {
+    pub ln1_g: GpuTensor,
+    pub ln1_b: GpuTensor,
     // The six large projection weights are resident as f16 (bit-identical to
     // the per-tile f32->f16 conversion the GEMM kernels perform, at half the
     // resident bytes and per-window bandwidth). Norm params and biases stay
     // f32 — they participate in f32 arithmetic.
-    wq: GpuWeightF16,
-    bq: GpuTensor,
-    wk: GpuWeightF16,
-    wv: GpuWeightF16,
-    bv: GpuTensor,
-    wo: GpuWeightF16,
-    bo: GpuTensor,
-    ln2_g: GpuTensor,
-    ln2_b: GpuTensor,
-    w1: GpuWeightF16,
-    b1: GpuTensor,
-    w2: GpuWeightF16,
-    b2: GpuTensor,
+    pub wq: GpuWeightF16,
+    pub bq: GpuTensor,
+    pub wk: GpuWeightF16,
+    pub wv: GpuWeightF16,
+    pub bv: GpuTensor,
+    pub wo: GpuWeightF16,
+    pub bo: GpuTensor,
+    pub ln2_g: GpuTensor,
+    pub ln2_b: GpuTensor,
+    pub w1: GpuWeightF16,
+    pub b1: GpuTensor,
+    pub w2: GpuWeightF16,
+    pub b2: GpuTensor,
+}
+
+impl LayerWeightsGpu {
+    /// The f16 weights and the f32 norms and biases.
+    fn tensors(&self) -> ([&GpuWeightF16; 6], [&GpuTensor; 9]) {
+        (
+            [&self.wq, &self.wk, &self.wv, &self.wo, &self.w1, &self.w2],
+            [
+                &self.ln1_g,
+                &self.ln1_b,
+                &self.bq,
+                &self.bv,
+                &self.bo,
+                &self.ln2_g,
+                &self.ln2_b,
+                &self.b1,
+                &self.b2,
+            ],
+        )
+    }
+
+    /// Whether the tensors have the shapes a layer of width `d` with an MLP of
+    /// width `d_ff` has.
+    fn fits(&self, d: usize, d_ff: usize) -> bool {
+        let (weights, vectors) = self.tensors();
+        weights.map(|w| (w.rows, w.cols)) == [(d, d), (d, d), (d, d), (d, d), (d, d_ff), (d_ff, d)]
+            && vectors.map(|v| (v.rows, v.cols)) == [d, d, d, d, d, d, d, d_ff, d].map(|n| (1, n))
+    }
 }
 
 /// Borrowed weights for one encoder layer (row-major; `wk` has no key bias, per
@@ -1505,6 +1602,7 @@ pub struct LayerWeightsRef<'a> {
 /// [`forward`](EncoderGpu::forward) runs every layer on the GPU with the
 /// activations resident between layers — one command buffer (one sync) per layer,
 /// replacing the CPU↔GPU ping-pong of the GEMM-only path.
+#[derive(Debug)]
 pub struct EncoderGpu {
     layers: Vec<LayerWeightsGpu>,
     d_model: usize,
@@ -1524,6 +1622,7 @@ pub struct StemWeightsRef<'a> {
 }
 
 /// GPU-resident conv stem: conv weights as f16, biases + pos embedding f32.
+#[derive(Debug)]
 struct StemGpu {
     n_mels: usize,
     n_ctx_cap: usize,
@@ -1590,12 +1689,56 @@ impl EncoderGpu {
         for part in parts {
             uploaded.extend(part?);
         }
+        Self::from_layers(d_model, n_heads, d_ff, uploaded)
+    }
+
+    /// An encoder of layers that are on the GPU already. A loader that fills
+    /// them one by one from a checkpoint never holds the weights twice.
+    pub fn from_layers(
+        d_model: usize,
+        n_heads: usize,
+        d_ff: usize,
+        layers: Vec<LayerWeightsGpu>,
+    ) -> Result<EncoderGpu, Error> {
+        if let Some(i) = layers.iter().position(|l| !l.fits(d_model, d_ff)) {
+            return Err(Error::Kernel(format!(
+                "encoder layer {i} does not have the shapes of d_model {d_model}, d_ff {d_ff}"
+            )));
+        }
         Ok(EncoderGpu {
-            layers: uploaded,
+            layers,
             d_model,
             n_heads,
             stem: None,
         })
+    }
+
+    /// The layers' weights, for a caller that has to compute without the GPU.
+    #[must_use]
+    pub fn layers(&self) -> &[LayerWeightsGpu] {
+        &self.layers
+    }
+
+    /// Bytes of shared memory the weights take, the stem's included.
+    #[must_use]
+    pub fn weight_bytes(&self) -> usize {
+        let of_layers = self.layers.iter().flat_map(|l| {
+            let (weights, vectors) = l.tensors();
+            weights
+                .map(|w| w.buf.length())
+                .into_iter()
+                .chain(vectors.map(|v| v.buf.length()))
+        });
+        let of_stem = self.stem.iter().flat_map(|s| {
+            [
+                s.conv1_wt.buf.length(),
+                s.conv1_b.buf.length(),
+                s.conv2_wt.buf.length(),
+                s.conv2_b.buf.length(),
+                s.pos_emb.buf.length(),
+            ]
+        });
+        usize::try_from(of_layers.chain(of_stem).sum::<u64>()).unwrap_or(usize::MAX)
     }
 
     /// Upload the conv stem + positional embedding so
@@ -2270,6 +2413,99 @@ mod tests {
             }
             approx(&got, &want, 2e-2, "encoder layers");
         }
+    }
+
+    /// Layers filled from a checkpoint's own f16 `[out, in]` bytes: the same
+    /// encoder as from f32 `[in, out]` slices, and the CPU reads back exactly
+    /// what the checkpoint holds.
+    #[test]
+    fn layers_from_checkpoint_f16_match_an_f32_upload_or_unavailable() {
+        if !is_available() {
+            return;
+        }
+        // Wider than one tile of the transpose, and no multiple of it.
+        let (seq, d, dff) = (10usize, 80usize, 150usize);
+        let halves = |n: usize, seed: u64| -> Vec<f32> {
+            noise(n, seed, 0.2)
+                .iter()
+                .map(|&v| half::f16::from_f32(v).to_f32())
+                .collect()
+        };
+        let stored = |w: &[f32], inp: usize, out: usize| -> Vec<u8> {
+            (0..out)
+                .flat_map(|o| (0..inp).map(move |i| i * out + o))
+                .flat_map(|at| half::f16::from_f32(w[at]).to_le_bytes())
+                .collect()
+        };
+        let square: Vec<Vec<f32>> = (1..5).map(|seed| halves(d * d, seed)).collect();
+        let (w1, w2) = (halves(d * dff, 5), halves(dff * d, 6));
+        let (gain, shift, bias) = (vec![1.0f32; d], vec![0.0f32; d], noise(d, 7, 0.1));
+        let b1 = noise(dff, 8, 0.1);
+
+        let vector = |v: &[f32]| GpuTensor::upload(v, 1, v.len()).unwrap();
+        let matrix = |w: &[f32], inp: usize, out: usize| {
+            let w = GpuWeightF16::upload_transposed(&stored(w, inp, out), out, inp).unwrap();
+            assert_eq!((w.rows, w.cols), (inp, out));
+            w
+        };
+        let layer = || LayerWeightsGpu {
+            ln1_g: vector(&gain),
+            ln1_b: vector(&shift),
+            wq: matrix(&square[0], d, d),
+            bq: vector(&bias),
+            wk: matrix(&square[1], d, d),
+            wv: matrix(&square[2], d, d),
+            bv: vector(&bias),
+            wo: matrix(&square[3], d, d),
+            bo: vector(&bias),
+            ln2_g: vector(&gain),
+            ln2_b: vector(&shift),
+            w1: matrix(&w1, d, dff),
+            b1: vector(&b1),
+            w2: matrix(&w2, dff, d),
+            b2: vector(&bias),
+        };
+        let filled = EncoderGpu::from_layers(d, 4, dff, vec![layer(), layer()]).unwrap();
+        for l in filled.layers() {
+            assert_eq!(l.wq.download(), square[0]);
+            assert_eq!(l.w1.download(), w1);
+            assert_eq!(l.w2.download(), w2);
+            assert_eq!(l.b1.download(), b1);
+        }
+        let halves_per_layer = 4 * d * d + 2 * d * dff;
+        let floats_per_layer = 8 * d + dff;
+        assert_eq!(
+            filled.weight_bytes(),
+            2 * (2 * halves_per_layer + 4 * floats_per_layer)
+        );
+
+        let borrowed = || LayerWeightsRef {
+            ln1_g: &gain,
+            ln1_b: &shift,
+            wq: &square[0],
+            bq: &bias,
+            wk: &square[1],
+            wv: &square[2],
+            bv: &bias,
+            wo: &square[3],
+            bo: &bias,
+            ln2_g: &gain,
+            ln2_b: &shift,
+            w1: &w1,
+            b1: &b1,
+            w2: &w2,
+            b2: &bias,
+        };
+        let uploaded = EncoderGpu::new(d, 4, dff, &[borrowed(), borrowed()]).unwrap();
+        let x = noise(seq * d, 9, 2.0);
+        assert_eq!(
+            filled.forward(&x, seq).unwrap(),
+            uploaded.forward(&x, seq).unwrap()
+        );
+
+        // Layers of another width are refused before the GPU sees them.
+        assert!(EncoderGpu::from_layers(d, 4, dff + 1, vec![layer()]).is_err());
+        assert!(GpuWeightF16::upload_transposed(&[0; 6], 2, 2).is_err());
     }
 
     /// A two-layer encoder with a conv stem (`n_mels = 8`, `d = 16`, 4 heads):
