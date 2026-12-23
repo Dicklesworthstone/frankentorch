@@ -392,7 +392,7 @@ fn pack_transposed<'a>(
 unsafe fn widen_columns(columns: &[&[Float16]; COLUMNS], panel: &mut [MaybeUninit<PanelRow>]) {
     let (blocks, rest) = panel.as_chunks_mut::<8>();
     let whole = 8 * blocks.len();
-    for (half, columns) in columns.chunks_exact(8).enumerate() {
+    for (half, columns) in columns.as_chunks::<8>().0.iter().enumerate() {
         for (index, block) in blocks.iter_mut().enumerate() {
             let mut wide = [_mm256_setzero_ps(); 8];
             for (wide, column) in wide.iter_mut().zip(columns) {
@@ -419,12 +419,14 @@ fn transposed(rows: [__m256; 8]) -> [__m256; 8] {
     // Pairs of rows, then groups of four, then all eight. Each step works on the
     // two halves of a register by themselves.
     let mut pairs = rows;
-    for (pair, rows) in pairs.chunks_exact_mut(2).zip(rows.chunks_exact(2)) {
+    let rows = rows.as_chunks::<2>().0;
+    for (pair, rows) in pairs.as_chunks_mut::<2>().0.iter_mut().zip(rows) {
         pair[0] = _mm256_unpacklo_ps(rows[0], rows[1]);
         pair[1] = _mm256_unpackhi_ps(rows[0], rows[1]);
     }
     let mut fours = pairs;
-    for (four, pairs) in fours.chunks_exact_mut(4).zip(pairs.chunks_exact(4)) {
+    let pairs = pairs.as_chunks::<4>().0;
+    for (four, pairs) in fours.as_chunks_mut::<4>().0.iter_mut().zip(pairs) {
         four[0] = _mm256_shuffle_ps::<0b01_00_01_00>(pairs[0], pairs[2]);
         four[1] = _mm256_shuffle_ps::<0b11_10_11_10>(pairs[0], pairs[2]);
         four[2] = _mm256_shuffle_ps::<0b01_00_01_00>(pairs[1], pairs[3]);

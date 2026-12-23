@@ -6609,15 +6609,13 @@ pub fn exp_f32(x: f32) -> f32 {
     }
 }
 
-/// `exp` for `f32` after `expf` of Arm's optimized-routines (MIT license,
-/// copyright Arm Limited), which glibc and musl use as well: with
-/// `x * 32 / ln 2 = k + r`, a table gives `2^(k/32)` and a cubic `2^(r/32)`.
-/// Never more than one step from the correctly rounded value.
-#[inline]
-fn exp_f32_table(x: f32) -> f32 {
+/// The numbers of `expf` in Arm's optimized-routines (MIT license, copyright Arm
+/// Limited), which glibc and musl use as well: with `x * 32 / ln 2 = k + r`, a
+/// table gives `2^(k/32)` and a cubic `2^(r/32)`.
+mod expf {
     /// The bits of `2^(i/32)` less `i << 47`, so that adding `k << 47` for any
     /// `k` whose last five bits are `i` gives the bits of `2^(k/32)`.
-    const TABLE: [u64; 32] = [
+    pub(super) const TABLE: [u64; 32] = [
         0x3ff0_0000_0000_0000,
         0x3fef_d9b0_d315_8574,
         0x3fef_b558_6cf9_890f,
@@ -6652,17 +6650,24 @@ fn exp_f32_table(x: f32) -> f32 {
         0x3fef_d076_5b6e_4540,
     ];
     /// `32 / ln 2`.
-    const SCALE: f64 = f64::from_bits(0x3ff7_1547_652b_82fe) * 32.0;
+    pub(super) const SCALE: f64 = f64::from_bits(0x3ff7_1547_652b_82fe) * 32.0;
     /// `1.5 * 2^52`: a small number added to it is rounded to an integer, which
     /// is then in the low bits.
-    const SHIFT: f64 = 6_755_399_441_055_744.0;
-    const C0: f64 = f64::from_bits(0x3fac_6af8_4b91_2394) / 32_768.0;
-    const C1: f64 = f64::from_bits(0x3fce_bfce_50fa_c4f3) / 1_024.0;
-    const C2: f64 = f64::from_bits(0x3fe6_2e42_ff0c_52d6) / 32.0;
+    pub(super) const SHIFT: f64 = 6_755_399_441_055_744.0;
+    pub(super) const C0: f64 = f64::from_bits(0x3fac_6af8_4b91_2394) / 32_768.0;
+    pub(super) const C1: f64 = f64::from_bits(0x3fce_bfce_50fa_c4f3) / 1_024.0;
+    pub(super) const C2: f64 = f64::from_bits(0x3fe6_2e42_ff0c_52d6) / 32.0;
     /// `ln 2^128`: above it the result is infinite.
-    const HIGHEST: f32 = f32::from_bits(0x42b1_7217);
+    pub(super) const HIGHEST: f32 = f32::from_bits(0x42b1_7217);
     /// `ln 2^-150`: below it the result is zero.
-    const LOWEST: f32 = f32::from_bits(0xc2cf_f1b4);
+    pub(super) const LOWEST: f32 = f32::from_bits(0xc2cf_f1b4);
+}
+
+/// `exp` for `f32` with the numbers of [`expf`]. Never more than one step from
+/// the correctly rounded value.
+#[inline]
+fn exp_f32_table(x: f32) -> f32 {
+    use expf::{C0, C1, C2, HIGHEST, LOWEST, SCALE, SHIFT, TABLE};
 
     if x > HIGHEST {
         return f32::INFINITY;
@@ -6676,6 +6681,112 @@ fn exp_f32_table(x: f32) -> f32 {
     let r = z - (shifted - SHIFT);
     let power = f64::from_bits(TABLE[(k % 32) as usize].wrapping_add(k << 47));
     (((C0 * r + C1) * (r * r) + (C2 * r + 1.0)) * power) as f32
+}
+
+/// Replace every value by [`exp_f32`]`(value - most)` and return the sum of the
+/// results, added from the first to the last.
+///
+/// That is the costly part of a softmax, with [`largest_f32`] of its scores as
+/// `most`. x86 processors with AVX2 and FMA compute eight values at a time. The
+/// steps are those of glibc's `expf` for such processors, so with glibc the
+/// result has the bits that one call after the other would give. With another C
+/// library a value may differ in its last bit.
+#[must_use]
+#[allow(unsafe_code)]
+pub fn exp_and_sum_f32(values: &mut [f32], most: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: the processor has AVX2 and FMA.
+        return unsafe { exp_and_sum_f32_avx2(values, most) };
+    }
+    exp_and_sum_f32_scalar(values, most, 0.0)
+}
+
+/// [`exp_and_sum_f32`] one value at a time, for the values after those that add
+/// up to `sum`.
+fn exp_and_sum_f32_scalar(values: &mut [f32], most: f32, mut sum: f32) -> f32 {
+    for value in values {
+        *value = exp_f32(*value - most);
+        sum += *value;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_code)]
+fn exp_and_sum_f32_avx2(values: &mut [f32], most: f32) -> f32 {
+    use expf::{C0, C1, C2, HIGHEST, LOWEST, SCALE, SHIFT, TABLE};
+    use std::arch::x86_64::{
+        __m128, _CMP_GT_OQ, _CMP_LT_OQ, _mm256_add_epi64, _mm256_blendv_ps, _mm256_castpd_si256,
+        _mm256_castps256_ps128, _mm256_castsi256_pd, _mm256_cmp_ps, _mm256_cvtpd_ps,
+        _mm256_cvtps_pd, _mm256_extract_epi64, _mm256_extractf128_ps, _mm256_fmadd_pd,
+        _mm256_fmsub_pd, _mm256_loadu_ps, _mm256_mul_pd, _mm256_set_epi64x, _mm256_set_m128,
+        _mm256_set1_pd, _mm256_set1_ps, _mm256_setzero_ps, _mm256_slli_epi64, _mm256_storeu_ps,
+        _mm256_sub_pd, _mm256_sub_ps,
+    };
+
+    let scale = _mm256_set1_pd(SCALE);
+    let shift = _mm256_set1_pd(SHIFT);
+    let entry = |k: i64| TABLE[(k.cast_unsigned() % 32) as usize].cast_signed();
+    // The steps of `exp_f32_table`, with each product and sum rounded once.
+    let exp_of_four = |x: __m128| {
+        let x = _mm256_cvtps_pd(x);
+        let shifted = _mm256_fmadd_pd(scale, x, shift);
+        let k = _mm256_castpd_si256(shifted);
+        let r = _mm256_fmsub_pd(scale, x, _mm256_sub_pd(shifted, shift));
+        let entries = _mm256_set_epi64x(
+            entry(_mm256_extract_epi64::<3>(k)),
+            entry(_mm256_extract_epi64::<2>(k)),
+            entry(_mm256_extract_epi64::<1>(k)),
+            entry(_mm256_extract_epi64::<0>(k)),
+        );
+        let power = _mm256_castsi256_pd(_mm256_add_epi64(entries, _mm256_slli_epi64::<47>(k)));
+        let high = _mm256_fmadd_pd(_mm256_set1_pd(C0), r, _mm256_set1_pd(C1));
+        let low = _mm256_fmadd_pd(_mm256_set1_pd(C2), r, _mm256_set1_pd(1.0));
+        let cubic = _mm256_fmadd_pd(high, _mm256_mul_pd(r, r), low);
+        _mm256_cvtpd_ps(_mm256_mul_pd(cubic, power))
+    };
+
+    let mut sum = 0.0f32;
+    let (eights, rest) = values.as_chunks_mut::<8>();
+    for eight in eights {
+        // SAFETY: `eight` has the eight values that are read.
+        let x = _mm256_sub_ps(
+            unsafe { _mm256_loadu_ps(eight.as_ptr()) },
+            _mm256_set1_ps(most),
+        );
+        let result = _mm256_set_m128(
+            exp_of_four(_mm256_extractf128_ps::<1>(x)),
+            exp_of_four(_mm256_castps256_ps128(x)),
+        );
+        let too_low = _mm256_cmp_ps::<_CMP_LT_OQ>(x, _mm256_set1_ps(LOWEST));
+        let too_high = _mm256_cmp_ps::<_CMP_GT_OQ>(x, _mm256_set1_ps(HIGHEST));
+        let result = _mm256_blendv_ps(result, _mm256_setzero_ps(), too_low);
+        let result = _mm256_blendv_ps(result, _mm256_set1_ps(f32::INFINITY), too_high);
+        // SAFETY: `eight` has room for the eight values that are written.
+        unsafe { _mm256_storeu_ps(eight.as_mut_ptr(), result) };
+        for &value in &*eight {
+            sum += value;
+        }
+    }
+    exp_and_sum_f32_scalar(rest, most, sum)
+}
+
+/// The largest value, or `-inf` if there is none. `NaN` is passed over.
+#[must_use]
+pub fn largest_f32(values: &[f32]) -> f32 {
+    let larger = |a: f32, b: f32| if b > a { b } else { a };
+    let mut most = [f32::NEG_INFINITY; 8];
+    let (eights, rest) = values.as_chunks::<8>();
+    for eight in eights {
+        for (most, &value) in most.iter_mut().zip(eight) {
+            *most = larger(*most, value);
+        }
+    }
+    most.iter()
+        .chain(rest)
+        .fold(f32::NEG_INFINITY, |a, &b| larger(a, b))
 }
 
 /// Opt-in: replace [`sdpa_forward_f32`]'s scalar `libm` softmax with an 8-lane
@@ -7053,25 +7164,16 @@ fn softmax_row_f32(row: &mut [f32], limit: usize, scale: f32, poly: bool) {
         softmax_row_f32_poly(row, limit, scale);
         return;
     }
-    let mut m = f32::NEG_INFINITY;
-    for s in row.iter_mut().take(limit) {
+    let (scores, masked) = row.split_at_mut(limit);
+    for s in &mut *scores {
         *s *= scale;
-        if *s > m {
-            m = *s;
-        }
     }
-    let mut sum = 0.0f32;
-    for s in row.iter_mut().take(limit) {
-        let e = exp_f32(*s - m);
-        *s = e;
-        sum += e;
-    }
-    for s in row.iter_mut().take(limit) {
+    let most = largest_f32(scores);
+    let sum = exp_and_sum_f32(scores, most);
+    for s in scores {
         *s /= sum;
     }
-    for s in row.iter_mut().skip(limit) {
-        *s = 0.0;
-    }
+    masked.fill(0.0);
 }
 
 /// [`sdpa_forward_f32`] without a mask, by the fastest route there is.
@@ -59243,6 +59345,79 @@ mod tests {
         assert!(exp_f32_table(f32::NAN).is_nan());
         // The smallest results are subnormal, not zero.
         assert_eq!(exp_f32_table(-103.0).to_bits(), 1);
+    }
+
+    /// Eight values at a time give the bits of one call after the other: every
+    /// 1,021st value of the whole range in rows of all lengths, and the ends and
+    /// `NaN` in every place of a row.
+    #[test]
+    fn exp_and_sum_f32_has_the_bits_of_single_calls() {
+        use super::{exp_and_sum_f32, exp_f32, exp_f32_table, largest_f32};
+
+        // The C library of macOS has another `expf` than the vector version.
+        let single = if cfg!(all(target_arch = "x86_64", target_vendor = "apple")) {
+            exp_f32_table
+        } else {
+            exp_f32
+        };
+        let check = |values: &[f32], most: f32| {
+            let mut got = values.to_vec();
+            let got_sum = exp_and_sum_f32(&mut got, most);
+            let mut want_sum = 0.0f32;
+            for (&value, got) in values.iter().zip(got) {
+                let want = single(value - most);
+                want_sum += want;
+                assert!(
+                    got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                    "exp({value:e} - {most:e}) is {got:e}, one call gives {want:e}"
+                );
+            }
+            assert!(
+                got_sum.to_bits() == want_sum.to_bits() || (got_sum.is_nan() && want_sum.is_nan()),
+                "sum of {}: {got_sum:e} for {want_sum:e}",
+                values.len()
+            );
+        };
+
+        for end in [89.0_f32, -104.0] {
+            let all = (0.0_f32.copysign(end).to_bits()..=end.to_bits())
+                .step_by(1021)
+                .map(f32::from_bits)
+                .collect::<Vec<_>>();
+            check(&all, 0.0);
+            check(&all, 1.75);
+        }
+        for len in 0..40_u32 {
+            let row = (0..len)
+                .map(|i| (i * 37 % 101) as f32 * -0.31)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                largest_f32(&row),
+                row.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+            );
+            check(&row, largest_f32(&row));
+        }
+        let special = [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::MAX,
+            f32::MIN,
+            -0.0,
+            -103.0,
+            -103.98,
+        ];
+        for value in special {
+            for place in 0..11 {
+                let mut row = [-1.5f32; 11];
+                row[place] = value;
+                check(&row, 0.0);
+                let most = if value > -1.5 { value } else { -1.5 };
+                assert_eq!(largest_f32(&row), most);
+            }
+            check(&[value; 11], value);
+        }
+        assert_eq!(largest_f32(&[f32::NAN; 9]), f32::NEG_INFINITY);
     }
 
     /// The `FT_SDPA_POLY_EXP` row softmax must agree with the scalar one it
